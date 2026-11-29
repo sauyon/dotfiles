@@ -491,8 +491,19 @@ in
   # the CLI alone: the runtime `serve` launches is the same nix-built Electron
   # via ORCA_APP_EXECUTABLE, but nothing here starts a desktop session —
   # serve runs it under its own Xvfb with no DISPLAY.
+  #
+  # Linux Computer Use (`orca-ide computer`, computer-use-linux/runtime.py)
+  # also shells out to session-specific CLI tools on PATH (host-side PyGObject
+  # and GI typelibs live in system/packages):
+  #   - Desktop Wayland (Hyprland): `grim` for window screenshots (`hyprshot`
+  #     only references it by store path, same as `wl-clipboard` in home.nix,
+  #     which already supplies `wl-copy`/`wl-paste`).
+  #   - Headless serve (Xvfb X11): `xdotool` (hotkeys, modified clicks,
+  #     synthetic Unicode typing, X11 window search/focus) and `xclip`
+  #     (`pasteText`, since `wl-clipboard` is Wayland-only).
   home.packages =
-    lib.optionals (!isDarwin && isDesktop) [ orcaGui ]
+    lib.optionals (!isDarwin && isDesktop) [ orcaGui pkgs.grim ]
+    ++ lib.optionals isServeHost [ pkgs.xdotool pkgs.xclip ]
     ++ lib.optionals hasOrca [ orcaCli ];
 
   home.file = lib.mkIf hasOrca (lib.listToAttrs (lib.concatMap (dir:

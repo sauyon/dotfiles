@@ -182,14 +182,16 @@ outside() {
 }
 
 got=$(outside "$CLI/bin/orca" --version 2>&1)
-if printf '%s' "$got" | grep -qwF "$want_version"; then pass "orca --version reports $want_version outside Orca"
+if grep -qwF "$want_version" <<<"$got"; then pass "orca --version reports $want_version outside Orca"
 else fail "orca --version" "got '$got', want $want_version"; fi
 
 # What every skill stub runs, under both names the stubs choose between.
+# Here-string, not a pipe: `grep -q` exits on the first match, which SIGPIPEs
+# `printf` on a 43 KiB guide and fails the pipeline under `set -o pipefail`.
 for b in orca-ide orca; do
   got=$(outside "$CLI/bin/$b" skills get orca-cli 2>&1)
-  if printf '%s' "$got" | grep -q '^# Orca CLI'; then pass "$b skills get orca-cli prints the guide outside Orca"
-  else fail "$b skills get" "$(printf '%s' "$got" | head -3)"; fi
+  if grep -q '^# Orca CLI' <<<"$got"; then pass "$b skills get orca-cli prints the guide outside Orca"
+  else fail "$b skills get" "$(head -3 <<<"$got")"; fi
 done
 
 # A CLI failure is the CLI's exit status, not swallowed by a wrapper.
@@ -286,6 +288,34 @@ if [ "$serve_hosts" -gt 0 ]; then
 else
   fail "orca-serve hosts" "no host defines systemd.user.services.orca-serve"
 fi
+
+# Fleet-wide Computer Use CLI helpers (eval-only, --max-jobs 0): desktop Linux
+# Orca hosts need grim (Wayland screenshots) and wl-clipboard (pasteText);
+# headless orca-serve hosts run under Xvfb (X11) and need xdotool (hotkeys,
+# modified clicks, Unicode typing, window focus) and xclip (pasteText);
+# non-Orca hosts get none of them.
+cu_pkgs='[ "grim" "wl-clipboard" "xdotool" "xclip" ]'
+for spec in \
+  "utsuho|grim wl-clipboard" \
+  "shiori|grim wl-clipboard" \
+  "fujiwara|xdotool xclip" \
+  "chiyari|" \
+  "kyuusaku|" \
+  "mari|"; do
+  h=${spec%%|*}; want_pkgs=${spec#*|}
+  got=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.$h.config.home.packages" --apply "
+    ps: let
+      want = $cu_pkgs;
+      names = map (p: p.pname or \"\") ps;
+      present = builtins.filter (n: builtins.elem n names) want;
+    in builtins.concatStringsSep \" \" present
+  " 2>/dev/null) || { fail "$h computer-use CLI helpers" "eval failed"; continue; }
+  if [ "$got" = "$want_pkgs" ]; then
+    pass "$h computer-use CLI helpers: ${got:-none}"
+  else
+    fail "$h computer-use CLI helpers" "got '${got:-none}', want '${want_pkgs:-none}'"
+  fi
+done
 
 printf '\n%d/%d passed\n' "$((n-fails))" "$n"
 [ "$fails" -eq 0 ]

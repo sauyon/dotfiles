@@ -107,6 +107,13 @@ check "host name is used literally, not as a pattern" \
 check "the real shared list wants pkgfile" 1 \
   "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx pkgfile)"
 
+# Orca Linux Computer Use (computer-sidecar.js -> computer-use-linux/runtime.py)
+# invokes /usr/bin/python3 for PyGObject + host GI typelibs + at-spi-dbus-bus.
+for p in python-gobject at-spi2-core gtk3 gdk-pixbuf2; do
+  check "the real shared list wants $p" 1 \
+    "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx "$p")"
+done
+
 # ── pacman_ensure_include ────────────────────────────────────────────────────
 
 INC='Include = /etc/pacman.d/conf.d/*.conf'

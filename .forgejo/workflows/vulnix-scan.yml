@@ -19,6 +19,8 @@ jobs:
     runs-on: privileged
     container:
       image: nixos/nix@sha256:1a711b619c8a713eff32c3f8d8781b3b4d0130cb91c0a57f67e87abfeeb90b01
+      volumes:
+        - /nix:/nix
     env:
       NIX_CONFIG: |
         experimental-features = nix-command flakes

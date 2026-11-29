@@ -105,10 +105,8 @@ eval runs on a commit that may never reach `master`, and letting it populate the
 cache would mean paths built from abandoned work outliving the branch they came
 from.
 
-It also cancels in-progress runs on a new push, unlike `nix-home.yml`. A
-discarded closure build wastes twenty minutes someone is waiting on; a
-superseded eval is just a stale answer, and `hmeval` is already watching the
-newer run.
+Like `nix-home.yml`, it cancels in-progress runs on a new push so superseded
+runs do not queue up behind stale commits.
 
 ## tests/ and the runner's hostname
 

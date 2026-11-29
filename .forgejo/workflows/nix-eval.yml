@@ -15,9 +15,8 @@ on:
     branches: ["eval/**"]
   workflow_dispatch:
 
-# Unlike nix-home.yml, this one cancels. A closure build that gets discarded
-# wastes twenty minutes of work someone is waiting on; a superseded eval is
-# just a stale answer, and `hmeval` is already watching the newer run.
+# Cancel superseded evals: a stale eval is wasted work and `hmeval` is already
+# watching the newer run.
 concurrency:
   group: nix-eval-${{ github.ref }}
   cancel-in-progress: true
@@ -31,6 +30,8 @@ jobs:
     runs-on: privileged
     container:
       image: nixos/nix@sha256:1a711b619c8a713eff32c3f8d8781b3b4d0130cb91c0a57f67e87abfeeb90b01
+      volumes:
+        - /nix:/nix
     env:
       NIX_CONFIG: |
         experimental-features = nix-command flakes

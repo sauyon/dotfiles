@@ -60,11 +60,11 @@ linux-firmware
 
 # system services
 polkit
+# Owns the `tss` group (sysusers.d) and /dev/tpmrm0 udev rules; the CLI tools
+# (`tpm2-tools`) are user-level and live in home.nix.
 tpm2-tss
-tpm2-tools
 bluez
 bluez-utils
-bluetui
 fwupd
 power-profiles-daemon
 
@@ -83,18 +83,3 @@ fprintd
 # is refreshed by a system timer, which deploy enables right after this list is
 # converged. There is no nixpkgs build of it to reach for either.
 pkgfile
-
-# Orca Linux Computer Use (computer-sidecar.js -> computer-use-linux/runtime.py)
-# invokes /usr/bin/python3 to load PyGObject and GObject Introspection typelibs
-# (Atspi 2.0, Gdk 3.0, GdkX11 3.0, GdkPixbuf 2.0) out of /usr/lib/girepository-1.0,
-# and talks to at-spi-dbus-bus.service. Host-side because computer-sidecar.js is
-# sha256-pinned in orcad-template.json and hardcodes /usr/bin/python3 as its
-# fallback interpreter, and putting a Nix python3 on global PATH would shadow
-# mise's python. Without python-gobject, at-spi2-core's gi/overrides directory
-# still makes `import gi` succeed as an empty namespace package and runtime.py
-# crashes on `gi.require_version`. Listed explicitly rather than relying on
-# transitive deps so removing an unrelated package cannot drop them.
-python-gobject
-at-spi2-core
-gtk3
-gdk-pixbuf2

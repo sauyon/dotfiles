@@ -4241,7 +4241,7 @@ in
   # through config.lib.nixGL.wrap even after the shim learned to refuse it.
   targets.genericLinux.nixGL.defaultWrapper = lib.mkIf (!isDarwin && isDesktop) glWrapper;
 
-  wayland.windowManager.hyprland = lib.optionalAttrs (!isDarwin && isDesktop) (import ./hyprland.nix { inherit pkgs config edgeGap laptopScale hyprDpmsPhysical; });
+  wayland.windowManager.hyprland = lib.optionalAttrs (!isDarwin && isDesktop) (import ./hyprland.nix { inherit pkgs config edgeGap laptopScale hyprDpmsPhysical hostname; });
 
   # Replaces the hyprland module's reload hook. With no compositor running,
   # hyprctl 0.56 prints "\n]\n" (no opening bracket) for `instances -j`, and the

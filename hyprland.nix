@@ -4,6 +4,7 @@
   edgeGap,
   laptopScale,
   hyprDpmsPhysical,
+  hostname,
   ...
 }:
 let
@@ -182,6 +183,13 @@ in
       position = "auto";
       scale = laptopScale;
     }
+    # utsuho's catch-all mirrors instead of extending. Its only ad-hoc external
+    # output is the Framework HDMI expansion card (a DP-alt-mode converter that
+    # passes the monitor's own EDID through, so the description is whatever TV
+    # or projector is plugged in and can't be matched ahead of time). Named
+    # rules above still win: MonitorRuleManager tries them first, the catch-all
+    # only applies to outputs nothing else matched. eDP-1 exists on every host
+    # that sets laptopScale != 1, and utsuho is one of those.
     ++ [
       {
         output = "";
@@ -189,7 +197,21 @@ in
         position = "auto";
         scale = 1;
       }
-    ];
+    ]
+    ++ lib.optional (hostname == "utsuho") {
+      # utsuho's catch-all mirrors instead of extending. Its only ad-hoc
+      # external output is the Framework HDMI expansion card (a DP-alt-mode
+      # converter that passes the monitor's own EDID through, so the
+      # description is whatever TV or projector is plugged in and can't be
+      # matched ahead of time). Named rules above still win:
+      # MonitorRuleManager tries them first; the catch-all only applies to
+      # outputs nothing else matched.
+      output = "";
+      mode = "preferred";
+      position = "auto";
+      scale = 1;
+      mirror = "eDP-1";
+    };
 
     workspace_rule = {
       workspace = "m[HDMI-A-1]";

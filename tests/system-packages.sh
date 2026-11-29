@@ -107,10 +107,11 @@ check "host name is used literally, not as a pattern" \
 check "the real shared list wants pkgfile" 1 \
   "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx pkgfile)"
 
-# Orca Linux Computer Use (computer-sidecar.js -> computer-use-linux/runtime.py)
-# invokes /usr/bin/python3 for PyGObject + host GI typelibs + at-spi-dbus-bus.
-for p in python-gobject at-spi2-core gtk3 gdk-pixbuf2; do
-  check "the real shared list wants $p" 1 \
+# User-level packages belong in home.nix / orca.nix, not system/packages:
+# Orca's Computer Use runtime (PyGObject, GI typelibs, org.a11y.Bus) is
+# self-contained in Nix, and bluetui + tpm2-tools are user CLI/TUI tools.
+for p in python-gobject at-spi2-core gtk3 gdk-pixbuf2 bluetui tpm2-tools; do
+  check "the real shared list does not pull user-level $p" 0 \
     "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx "$p")"
 done
 

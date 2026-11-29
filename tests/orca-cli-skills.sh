@@ -317,5 +317,59 @@ for spec in \
   fi
 done
 
+# Self-contained Computer Use Python shim: orca-ide-app exports
+# ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH, and running that shim under the
+# host's /usr/bin/python3 (which needs no python-gobject) re-execs into Nix's
+# PyGObject + GI typelib runtime and answers a handshake with screenshot=true
+# (or, with no session bus, reaches ensure_desktop_bus cleanly).
+cu_shim=$(sed -nE "s|^export ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH='([^']*)'$|\1|p" "$inner" | head -1)
+if [ -n "$cu_shim" ] && [ -x "$cu_shim" ]; then
+  pass "orca-ide-app exports executable ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH"
+  printf '{"tool":"handshake"}\n' > "$T/cu-handshake.json"
+  py_host=$(command -v /usr/bin/python3 || command -v python3)
+  cu_out=$(env -u GI_TYPELIB_PATH "$py_host" "$cu_shim" "$T/cu-handshake.json" 2>&1)
+  if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    if jq -e '.ok == true and .capabilities.provider == "orca-computer-use-linux" and .capabilities.supports.observation.screenshot == true' <<<"$cu_out" >/dev/null 2>&1; then
+      pass "Computer Use shim answers live handshake via $py_host with screenshot=true"
+    else
+      fail "Computer Use shim live handshake" "$cu_out"
+    fi
+  else
+    if jq -e '.ok == false and (.error | contains("missing XDG_RUNTIME_DIR"))' <<<"$cu_out" >/dev/null 2>&1; then
+      pass "Computer Use shim loads PyGObject/GI via $py_host (no session bus here)"
+    else
+      fail "Computer Use shim headless handshake" "$cu_out"
+    fi
+  fi
+else
+  fail "ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH" "missing or not executable in $inner (got '${cu_shim:-unset}')"
+fi
+
+# Fleet-wide AT-SPI user bus wiring (eval-only, --max-jobs 0): every Orca host
+# gets Nix's org.a11y.Bus D-Bus activation + at-spi-dbus-bus user unit with
+# X-SwitchMethod=keep-old; non-Orca hosts get neither.
+for spec in \
+  "utsuho|yes:keep-old" \
+  "shiori|yes:keep-old" \
+  "fujiwara|yes:keep-old" \
+  "chiyari|no:none" \
+  "kyuusaku|no:none" \
+  "mari|no:none"; do
+  h=${spec%%|*}; want_a11y=${spec#*|}
+  got=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.$h.config" --apply '
+    c: let
+      dbus = if c.home.file ? ".local/share/dbus-1/services/org.a11y.Bus.service" then "yes" else "no";
+      svc = if c.systemd.user.services ? at-spi-dbus-bus
+            then (c.systemd.user.services.at-spi-dbus-bus.Unit."X-SwitchMethod" or "unset")
+            else "none";
+    in "${dbus}:${svc}"
+  ' 2>/dev/null) || { fail "$h AT-SPI user bus" "eval failed"; continue; }
+  if [ "$got" = "$want_a11y" ]; then
+    pass "$h AT-SPI user bus: $got"
+  else
+    fail "$h AT-SPI user bus" "got '$got', want '$want_a11y'"
+  fi
+done
+
 printf '\n%d/%d passed\n' "$((n-fails))" "$n"
 [ "$fails" -eq 0 ]

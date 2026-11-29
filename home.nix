@@ -3620,6 +3620,10 @@ in
     # unrevocable master backdoor sitting in cleartext in cloud storage. Only
     # files cryptomator wrote go back up.
     pkgs.gdrive3
+    # CLI tools for the host TPM (/dev/tpmrm0, whose udev rules and `tss` group
+    # live in system/packages' tpm2-tss). gnome-keyring-tpm already calls the
+    # nixpkgs build by store path; listing it here keeps `tpm2_*` on PATH too.
+    pkgs.tpm2-tools
   ] ++ lib.optionals (!isDesktop) [
     pkgs.ghostty.terminfo
   ] ++ lib.optionals (!isDarwin) [
@@ -3665,6 +3669,7 @@ in
     # GIO_EXTRA_MODULES in env.nix; the module alone finds the four monitors
     # but cannot start them.
     pkgs.gvfs
+    pkgs.bluetui
     pkgs.hyprpicker
     pkgs.psi-notify
     pkgs.pwvucontrol

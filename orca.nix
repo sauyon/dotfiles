@@ -68,6 +68,27 @@ let
     libGL systemd libpulseaudio pipewire libva libsecret libnotify wayland
     gtk3
   ];
+  # Self-contained Python + GObject Introspection runtime for Orca's Linux
+  # Computer Use sidecar (computer-sidecar.js -> computer-use-linux/runtime.py).
+  # computer-sidecar.js spawns `python3 <provider_script> <req.json>` and honors
+  # ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH. Instead of requiring host pacman
+  # packages (`python-gobject`, `gtk3`, `gdk-pixbuf2`, `at-spi2-core`) or
+  # putting a Nix python3 on global PATH (which would shadow mise's python),
+  # orca-ide-app points that env var at `$out/libexec/orca-computer-use-runtime.py`:
+  # a tiny stdlib-only shim that re-execs under computerUsePython, loads the Nix
+  # GI typelibs + Atspi override + libXtst.so.6, restores GI_TYPELIB_PATH so no
+  # Nix env vars leak to apps spawned by `launch_app`, and runs the stock
+  # `resources/computer-use-linux/runtime.py` via runpy.
+  computerUsePython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
+  computerUseTypelibPath = lib.makeSearchPath "lib/girepository-1.0" (map lib.getLib [
+    pkgs.at-spi2-core
+    pkgs.gtk3
+    pkgs.gdk-pixbuf
+    pkgs.glib
+    pkgs.pango
+    pkgs.harfbuzz
+    pkgs.gobject-introspection
+  ]);
   orca = pkgs.stdenv.mkDerivation {
     inherit pname version;
     src = appimageContents;
@@ -157,6 +178,44 @@ let
       patchelf --add-rpath ${lib.makeLibraryPath orcaRuntimeDeps} \
         $out/lib/orca/{libEGL.so,libGLESv2.so,libvk_swiftshader.so}
 
+      mkdir -p $out/libexec
+      cat > $out/libexec/orca-computer-use-runtime.py <<EOF
+      #!/usr/bin/env python3
+      import os
+      import sys
+
+      NIX_PYTHON = "${computerUsePython}/bin/python3"
+      if sys.prefix != "${computerUsePython}":
+          os.execv(NIX_PYTHON, [NIX_PYTHON, __file__, *sys.argv[1:]])
+
+      import ctypes
+      import runpy
+
+      prev_typelib = os.environ.get("GI_TYPELIB_PATH")
+      os.environ["GI_TYPELIB_PATH"] = "${computerUseTypelibPath}"
+
+      import gi
+      import gi.overrides
+      gi.overrides.__path__.append("${pkgs.at-spi2-core}/${pkgs.python3.sitePackages}/gi/overrides")
+      gi.require_version("Atspi", "2.0")
+      gi.require_version("Gdk", "3.0")
+      gi.require_version("GdkPixbuf", "2.0")
+      gi.require_version("GdkX11", "3.0")
+      from gi.repository import Atspi, Gdk, GdkPixbuf, GdkX11, Gio, GLib  # noqa: F401
+
+      if prev_typelib is None:
+          os.environ.pop("GI_TYPELIB_PATH", None)
+      else:
+          os.environ["GI_TYPELIB_PATH"] = prev_typelib
+
+      ctypes.CDLL("${lib.getLib pkgs.libxtst}/lib/libXtst.so.6", mode=ctypes.RTLD_GLOBAL)
+
+      REAL_RUNTIME = "$out/lib/orca/resources/computer-use-linux/runtime.py"
+      sys.argv = [REAL_RUNTIME, *sys.argv[1:]]
+      runpy.run_path(REAL_RUNTIME, run_name="__main__")
+      EOF
+      chmod 755 $out/libexec/orca-computer-use-runtime.py
+
       # --ozone-platform=wayland: Orca's startup gate picks X11 when neither
       # --ozone-platform nor ELECTRON_OZONE_PLATFORM_HINT says otherwise, and
       # on a Hyprland-only session there is no X server -- a bare launch exits
@@ -191,6 +250,10 @@ let
       # FONTCONFIG_FILE: Orca's Linux terminalFontFamily default is exactly
       # "DejaVu Sans Mono", which the host's fontconfig lacks; see fontsConf.
       #
+      # ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH: points computer-sidecar.js
+      # at our self-contained Nix PyGObject/GI shim above so Computer Use
+      # needs no host python-gobject/gtk3/gdk-pixbuf2 packages.
+      #
       # A plain exec: signals and exit codes reach Electron directly, so
       # `orca-ide serve`'s Electron server is the CLI's own child, which the
       # CLI takes down on a signal it can catch (TERM, tested by
@@ -200,6 +263,7 @@ let
       # to trade.
       makeWrapper $out/lib/orca/orca-ide $out/bin/orca-ide-app \
         --set FONTCONFIG_FILE ${fontsConf} \
+        --set ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH $out/libexec/orca-computer-use-runtime.py \
         --run 'explicit= store= pos= past=
       for a in "$@"; do
         case $a in --serve) store=1 ;; esac
@@ -226,7 +290,7 @@ let
     # against a --no-sandbox in some future upstream line; orca:// still
     # handled.
     doInstallCheck = true;
-    nativeInstallCheckInputs = [ pkgs.jq patchedNodejs_24 ];
+    nativeInstallCheckInputs = [ pkgs.jq patchedNodejs_24 pkgs.python3 ];
     installCheckPhase = ''
       runHook preInstallCheck
       res=$out/lib/orca/resources
@@ -254,6 +318,16 @@ let
       [ ! -e $out/lib/orca/AppRun ]
       [ "$(grep '^Exec=' $out/share/applications/orca-ide.desktop)" = 'Exec=orca-ide-app %U' ]
       grep -q '^MimeType=.*x-scheme-handler/orca;' $out/share/applications/orca-ide.desktop
+      # The Computer Use shim: invoked with plain pkgs.python3 (no pygobject3,
+      # simulating /usr/bin/python3 or mise python) in an empty sandbox env, it
+      # must re-exec under computerUsePython, load Atspi/Gdk/GdkPixbuf/GdkX11/
+      # Gio/GLib + libXtst, and reach runtime.py's ensure_desktop_bus() check
+      # (no session bus in the build sandbox, so it reports missing session env
+      # cleanly instead of crashing on PyGObject/GI imports).
+      printf '{"tool":"handshake"}\n' > $TMPDIR/cu-handshake.json
+      cu_out=$(env -i ${pkgs.python3}/bin/python3 $out/libexec/orca-computer-use-runtime.py $TMPDIR/cu-handshake.json)
+      jq -e '.ok == false and (.error | contains("missing XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS"))' <<<"$cu_out" >/dev/null || {
+        echo "orca: computer-use shim failed sandbox check: $cu_out" >&2; exit 1; }
       # The repacked app.asar: no CmdOrCtrl accelerator left in the menu
       # bundle (role defaults are unregistered at runtime -- see the script),
       # and the same files outside the archive as the stock one kept there
@@ -493,8 +567,9 @@ in
   # serve runs it under its own Xvfb with no DISPLAY.
   #
   # Linux Computer Use (`orca-ide computer`, computer-use-linux/runtime.py)
-  # also shells out to session-specific CLI tools on PATH (host-side PyGObject
-  # and GI typelibs live in system/packages):
+  # bundles its PyGObject + GI typelib runtime inside `orca` via
+  # ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH, and shells out to
+  # session-specific CLI tools on PATH:
   #   - Desktop Wayland (Hyprland): `grim` for window screenshots (`hyprshot`
   #     only references it by store path, same as `wl-clipboard` in home.nix,
   #     which already supplies `wl-copy`/`wl-paste`).
@@ -506,17 +581,45 @@ in
     ++ lib.optionals isServeHost [ pkgs.xdotool pkgs.xclip ]
     ++ lib.optionals hasOrca [ orcaCli ];
 
-  home.file = lib.mkIf hasOrca (lib.listToAttrs (lib.concatMap (dir:
-    map (name: {
-      name = "${dir}/${name}";
-      value.source = "${orcaSkillsSrc}/skills/${name}";
-    }) orcaSkills
-  ) orcaSkillDirs));
+  home.file = lib.mkIf hasOrca (
+    (lib.listToAttrs (lib.concatMap (dir:
+      map (name: {
+        name = "${dir}/${name}";
+        value.source = "${orcaSkillsSrc}/skills/${name}";
+      }) orcaSkills
+    ) orcaSkillDirs))
+    // {
+      # User-session AT-SPI bus activation (same XDG_DATA_HOME pattern as
+      # gcr_3's prompters in home.nix), so Computer Use needs no host
+      # `at-spi2-core` pacman package even on a minimal headless box.
+      ".local/share/dbus-1/services/org.a11y.Bus.service".source =
+        "${pkgs.at-spi2-core}/share/dbus-1/services/org.a11y.Bus.service";
+    }
+  );
 
   home.activation.orcaMacKeybindings = lib.mkIf (!isDarwin && isDesktop)
     (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
       $DRY_RUN_CMD ${macKeybindings}/bin/orca-mac-keybindings
     '');
+
+  # Companion user unit for `org.a11y.Bus.service` above (D-Bus activation asks
+  # systemd for `at-spi-dbus-bus.service`). `keep-old` leaves an active bus
+  # alone across switches so live GTK/Electron clients do not lose their bus.
+  systemd.user.services.at-spi-dbus-bus = lib.mkIf hasOrca {
+    Unit = {
+      Description = "Accessibility services bus";
+      PartOf = [ "graphical-session.target" ];
+      X-SwitchMethod = "keep-old";
+    };
+    Service = {
+      Type = "dbus";
+      BusName = "org.a11y.Bus";
+      ExecStart = "${pkgs.at-spi2-core}/libexec/at-spi-bus-launcher";
+      Slice = "session.slice";
+      TimeoutStopSec = 5;
+    };
+  };
+
   # The headless serve host's unit. The flags mirror `orca serve service
   # install`'s own unit (`--supervise --no-pairing`, Restart=on-failure): the
   # supervisor restarts with growing delays, and pairing is off in the service

@@ -4,6 +4,10 @@
 #   * Every host gets the extracted `gwscli` skill in .agents/skills,
 #     .claude/skills, and .gemini/config/skills; .cursor/skills only on utsuho
 #     (matching isCursorHost / tests/agent-clis.sh).
+#   * Every secrets host gets `sops.secrets.gwscliClientCredentials` at Go's
+#     os.UserConfigDir() path (`~/.config/gwscli/client_credentials.json` on
+#     Linux, `~/Library/Application Support/gwscli/client_credentials.json` on
+#     macOS); non-secrets host `kyuusaku` does not declare it.
 #   * Building `gwscli` for this host produces a working binary whose reported
 #     version matches the derivation and a non-empty SKILL.md.
 #
@@ -56,6 +60,34 @@ for host in $hosts; do
   else
     bad "$host .cursor/skills/gwscli: want $want_cursor, got $has_cursor"
   fi
+
+  gws_cred_path=$(ev "$host" sops.secrets 'ss: (ss.gwscliClientCredentials or {}).path or ""') \
+    || { echo "could not evaluate $host sops.secrets" >&2; exit 1; }
+  case "$host" in
+    kyuusaku)
+      if [ -z "$gws_cred_path" ]; then
+        ok "$host does not declare gwscliClientCredentials"
+      else
+        bad "$host unexpectedly declares gwscliClientCredentials: $gws_cred_path"
+      fi
+      ;;
+    mari)
+      case "$gws_cred_path" in
+        */Library/Application\ Support/gwscli/client_credentials.json)
+          ok "$host installs gwscliClientCredentials at macOS UserConfigDir" ;;
+        *)
+          bad "$host gwscliClientCredentials path: got '$gws_cred_path'" ;;
+      esac
+      ;;
+    *)
+      case "$gws_cred_path" in
+        */.config/gwscli/client_credentials.json)
+          ok "$host installs gwscliClientCredentials at Linux UserConfigDir" ;;
+        *)
+          bad "$host gwscliClientCredentials path: got '$gws_cred_path'" ;;
+      esac
+      ;;
+  esac
 done
 
 host=$(cat /etc/hostname 2>/dev/null); host=${host:-$(uname -n)}

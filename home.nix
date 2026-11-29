@@ -2523,6 +2523,21 @@ in
       path = "${config.home.homeDirectory}/.kimi-code/credentials-seed.json";
       mode = "0600";
     };
+
+    # ── Google Workspace CLI OAuth client (gwscli, shared across the fleet) ───
+    # gwscli resolves its config dir via Go's os.UserConfigDir():
+    # ~/.config/gwscli on Linux, ~/Library/Application Support/gwscli on macOS.
+    # Only the static OAuth client JSON (`client_id` + `client_secret`) lives
+    # here; per-host `gwscli auth login` writes token.json alongside it and
+    # never mutates client_credentials.json.
+    gwscliClientCredentials = {
+      path =
+        if isDarwin then
+          "${config.home.homeDirectory}/Library/Application Support/gwscli/client_credentials.json"
+        else
+          "${config.home.homeDirectory}/.config/gwscli/client_credentials.json";
+      mode = "0600";
+    };
   };
 
   # ── Global Claude preferences (loaded into every conversation) ────────────

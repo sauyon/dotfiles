@@ -6,13 +6,13 @@
 # calendarmcp, docsmcp, sheetsmcp, slidesmcp, chatmcp, tasksmcp, people) and
 # ships packaged agent skills extracted at build time via `gwscli skills install`.
 #
-# One-time auth is manual and per host (creds live outside nix):
-#   1. Create a Desktop OAuth client (Personal Mode shortcut:
-#      https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true)
-#      and download client_secret.json.
-#   2. Register it: `gwscli auth setup --oauth_client_file=/path/to/client_secret.json`
-#   3. Authorize scopes per service: `gwscli auth login gmail`, `gwscli auth login drive`, ...
-#      On headless hosts, forward the dynamic localhost callback port over SSH.
+# OAuth client credentials (`client_credentials.json`) are managed fleet-wide
+# via `sops.secrets.gwscliClientCredentials` in home.nix (for `secretsHosts`).
+# Per-host token authorization is still interactive:
+#   `gwscli auth login` (or per-service: `gwscli auth login gmail`, `drive`, ...)
+#   On headless hosts, forward the dynamic localhost callback port over SSH.
+# On non-secrets hosts, register a Desktop OAuth client manually with
+# `gwscli auth setup --oauth_client_file=/path/to/client_secret.json`.
 #
 # Note: Google's download URLs are unversioned; bumping means refreshing
 # `version` (from `gwscli version`) and the four platform hashes below.

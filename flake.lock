@@ -61,11 +61,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795552769,
-        "narHash": "sha256-5LU88EjoqN3uwWjSm2OvRBqRzRygwTMMxDyDtR0OY2g=",
+        "lastModified": 1795951920,
+        "narHash": "sha256-5V6W8+P1wXR0fE/JqIv7ou8v1xXrMSLeXI5T1wIJ2Sg=",
         "ref": "refs/heads/main",
-        "rev": "c052676cd2c08fbe8dd885f4405813b9f2d6fa65",
-        "revCount": 1331,
+        "rev": "f4b27ee64c51eca984cdae14ae1038b61e00209d",
+        "revCount": 1332,
         "type": "git",
         "url": "https://forge.ko.ag/drovr/drovr.git"
       },

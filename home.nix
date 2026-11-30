@@ -2538,6 +2538,13 @@ in
           "${config.home.homeDirectory}/.config/gwscli/client_credentials.json";
       mode = "0600";
     };
+
+    # ── Android phone unlock password (ADB helpers) ───────────────────────────
+    # Deployed at ~/.config/sops-nix/secrets/phoneUnlockPassword (0600) so ADB
+    # unlock scripts can read it locally without shelling out to sops.
+    phoneUnlockPassword = {
+      mode = "0600";
+    };
   };
 
   # ── Global Claude preferences (loaded into every conversation) ────────────

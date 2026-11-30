@@ -2864,9 +2864,9 @@ in
   # The private half of the Kon WireGuard endpoint: home.nix's let holds why
   # this is a file at all (deploy cannot read a nix attrset at runtime). One
   # line, host:port, no trailing newline games -- `read` strips it anyway.
-  # shiori-only: only its NetworkManager profile has the @WG_ENDPOINT@
-  # placeholder for deploy to fill.
-  xdg.configFile."kon/wg-endpoint" = lib.mkIf (hostname == "shiori") {
+  # Hosts whose NetworkManager Kon-* profile has the @WG_ENDPOINT@ placeholder
+  # for system/deploy to fill.
+  xdg.configFile."kon/wg-endpoint" = lib.mkIf (hostname == "shiori" || hostname == "fujiwara") {
     text = konWgEndpoint + "\n";
   };
 

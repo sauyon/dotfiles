@@ -1,0 +1,11 @@
+# Host-only pacman packages for fujiwara. ./packages is the shared Arch list;
+# every deploy converges pacman onto it. See ./packages.shiori's header for the
+# full convention.
+
+# WireGuard tooling for the UCG's "Kon WireGuard" overlay: the client itself is
+# the NetworkManager connection "Kon-fujiwara" (overlay address and routes in
+# kon-wireguard/Kon-fujiwara.nmconnection), not wg-quick. This package provides
+# `wg show`, the only quick way to tell a live handshake from a silent tunnel.
+# The private key stays in /etc/NetworkManager/system-connections/ (0600 root),
+# never in this repo or sops.
+wireguard-tools

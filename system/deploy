@@ -227,11 +227,11 @@ find etc/ -type f | while read -r f; do sudo cp -v "${f}" "/${f}"; done
 # as the rehandshake takes. The 90-kon-wg-rebind dispatcher hook is what
 # reactivates it, on the event that actually invalidates the binding.
 case "${host}" in
-shiori)
+shiori | fujiwara)
   # shellcheck source=./network.sh
   . ./network.sh
-  if install_wg_profile kon-wireguard/Kon-shiori.nmconnection \
-       /etc/NetworkManager/system-connections/Kon-shiori.nmconnection \
+  if install_wg_profile "kon-wireguard/Kon-${host}.nmconnection" \
+       "/etc/NetworkManager/system-connections/Kon-${host}.nmconnection" \
        "$HOME/.config/kon/wg-endpoint"; then
     sudo nmcli connection reload
     echo "system/deploy: Kon WireGuard profile installed; it takes effect on the profile's next activation."

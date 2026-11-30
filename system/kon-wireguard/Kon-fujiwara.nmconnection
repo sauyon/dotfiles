@@ -1,0 +1,52 @@
+# fujiwara's end of the Kon WireGuard overlay (the UCG's), as NetworkManager
+# keyfile. Installed by ../network.sh, deliberately NOT by ./deploy's etc/ copy
+# -- that copy preserves this repo's 644, and NetworkManager ignores a keyfile
+# carrying secrets unless it is 600 and root-owned.
+#
+# Three values are absent on purpose and spliced in at install time: two read
+# back off whatever profile is already on the device, one from a file
+# ~/.config/kon/wg-endpoint (see Kon-shiori.nmconnection for the full rationale).
+#
+#   private-key               this device's, under [wireguard]
+#   the [wireguard-peer.*] id the home server's public key
+#   endpoint                   the home server's address, @WG_ENDPOINT@
+#
+# Split tunnel: allowed-ips=0.0.0.0/0;::/0; with ip{4,6}-auto-default-route=false
+# and explicit route= lines for the overlay and cluster subnets. route-metric=700
+# sits above home Ethernet (100) and home Wi-Fi (600) so local LAN traffic stays
+# direct when fujiwara is at home instead of hairpinning through the tunnel.
+
+[connection]
+id=Kon-fujiwara
+uuid=6abc3a09-a49a-4e8e-b6e3-d643eed542ed
+type=wireguard
+interface-name=Kon-fujiwara
+autoconnect=true
+
+[wireguard]
+mtu=1368
+ip4-auto-default-route=false
+ip6-auto-default-route=false
+
+[wireguard-peer.@PEER_PUBKEY@]
+allowed-ips=0.0.0.0/0;::/0;
+endpoint=@WG_ENDPOINT@
+persistent-keepalive=25
+
+[ipv4]
+method=manual
+address1=10.9.0.7/32
+dns-search=ko.ag;
+never-default=true
+route-metric=700
+route1=10.9.0.0/24
+route2=10.0.7.0/24
+route3=10.0.10.0/24
+
+[ipv6]
+method=manual
+address1=fd38:b020:137a:f48f::7/128
+dns-search=ko.ag;
+never-default=true
+route1=fd38:b020:137a:f48f::/64
+addr-gen-mode=default

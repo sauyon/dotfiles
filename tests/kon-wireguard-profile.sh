@@ -301,30 +301,54 @@ echo activated
 STUB
 chmod +x "$D/nmcli"
 
-run_hook() { # run_hook <iface> <action>
+# ── Kon-fujiwara template carries no secrets and splices cleanly ───────────
+FUJI_TEMPLATE=./system/kon-wireguard/Kon-fujiwara.nmconnection
+if ! grep -q '^private-key=' "$FUJI_TEMPLATE" \
+   && grep -q '^\[wireguard-peer\.@PEER_PUBKEY@\]$' "$FUJI_TEMPLATE" \
+   && grep -q '^endpoint=@WG_ENDPOINT@$' "$FUJI_TEMPLATE"; then
+  report "Kon-fujiwara template keeps key, peer, and endpoint out of the repo" ok
+else
+  report "Kon-fujiwara template keeps key, peer, and endpoint out of the repo" no "secret/endpoint leaked or placeholder missing"
+fi
+
+dest_fuji="$D/Kon-fujiwara.nmconnection"
+stage_live "$dest_fuji" "$FAKE_PRIV" "$FAKE_PEER"
+if install_wg_profile "$FUJI_TEMPLATE" "$dest_fuji" "$D/wg-endpoint" >/dev/null 2>&1 \
+   && grep -qF "private-key=$FAKE_PRIV" "$dest_fuji" \
+   && grep -qF "[wireguard-peer.$FAKE_PEER]" "$dest_fuji" \
+   && grep -qF "endpoint=$FAKE_ENDPOINT" "$dest_fuji" \
+   && grep -q '^route-metric=700$' "$dest_fuji"; then
+  report "Kon-fujiwara splices key/peer/endpoint and sets route-metric=700" ok
+else
+  report "Kon-fujiwara splices key/peer/endpoint and sets route-metric=700" no "splice or route-metric failed"
+fi
+
+run_hook() { # run_hook <host> <iface> <action>
   : > "$D/nmcli-calls"
-  NMCLI="$D/nmcli" CONNECTION_ID="${3-Hacker Dojo Free}" \
-    "$HOOK" "$1" "$2" >/dev/null 2>&1
+  KON_WG_HOST="$1" NMCLI="$D/nmcli" CONNECTION_ID="${4-Hacker Dojo Free}" \
+    "$HOOK" "$2" "$3" >/dev/null 2>&1
   cat "$D/nmcli-calls" 2>/dev/null
 }
 
 if [ -x "$HOOK" ]; then
-  # The loop this guards against: the hook reactivates Kon-shiori, which fires
-  # another `up` -- this time for Kon-shiori itself -- and if the hook acted on
+  # The loop this guards against: the hook reactivates Kon-<host>, which fires
+  # another `up` -- this time for Kon-<host> itself -- and if the hook acted on
   # that too it would reactivate forever.
-  if [ -z "$(run_hook Kon-shiori up)" ]; then
-    report "an event on the WG device itself is ignored" ok
-  else
-    report "an event on the WG device itself is ignored" no "the hook would reactivate itself in a loop"
-  fi
+  for h in shiori fujiwara; do
+    if [ -z "$(run_hook "$h" "Kon-$h" up)" ]; then
+      report "an event on Kon-$h itself is ignored" ok
+    else
+      report "an event on Kon-$h itself is ignored" no "the hook would reactivate itself in a loop"
+    fi
 
-  if printf '%s' "$(run_hook wlp0s20f3 up)" | grep -q '^con up Kon-shiori$'; then
-    report "a physical-link up reactivates the tunnel" ok
-  else
-    report "a physical-link up reactivates the tunnel" no "the hook did nothing on the event that matters"
-  fi
+    if printf '%s' "$(run_hook "$h" wlp0s20f3 up)" | grep -q "^con up Kon-$h$"; then
+      report "a physical-link up reactivates Kon-$h" ok
+    else
+      report "a physical-link up reactivates Kon-$h" no "the hook did nothing on the event that matters"
+    fi
+  done
 
-  if [ -z "$(run_hook wlp0s20f3 pre-down)" ]; then
+  if [ -z "$(run_hook shiori wlp0s20f3 pre-down)" ]; then
     report "an unrelated action is ignored" ok
   else
     report "an unrelated action is ignored" no "the hook acts on actions it should not"

@@ -15,7 +15,8 @@ set -u
 
 iface=${1-}
 action=${2-}
-WG=Kon-shiori
+host=${KON_WG_HOST-$(uname -n)}
+WG="Kon-${host%%.*}"
 
 # Never act on our own device. Reactivating $WG fires another `up`, this time
 # for $WG itself, and acting on that would reactivate forever.

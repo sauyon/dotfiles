@@ -306,6 +306,82 @@ main += `
 fs.writeFileSync(file, main);
 execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 
+// Disable passkeys (WebAuthn) in the embedded browser: on Linux, Electron's
+// Chromium has no native passkey dialog UI, so navigator.credentials.get/create
+// with publicKey just hangs until cancelled. Orca's browser-system-dialogs
+// preload already injects installBrowserPasskeyRequestWatch into every browser
+// page's main world; replacing its body removes window.PublicKeyCredential
+// (so sites detect no WebAuthn support and go straight to password/TOTP) and
+// immediately rejects any publicKey credentials.get/create call anyway.
+const dialogsFile = path.join(work, 'out/main/browser-system-dialogs-preload.js');
+let dialogs = fs.readFileSync(dialogsFile, 'utf8');
+const passkeyNeedle = `function installBrowserPasskeyRequestWatch(report, mayAskSystem) {
+\tif (typeof CredentialsContainer === "undefined") return () => {};
+\tconst pending = /* @__PURE__ */ new Set();
+\tconst held = /* @__PURE__ */ new Set();
+\tconst cancelled = () => new DOMException("The passkey request was cancelled.", "NotAllowedError");
+\tconst watch = (original) => function(options) {
+\t\tif (!options?.publicKey || options.mediation === "conditional") return original.call(this, options);
+\t\tconst controller = new AbortController();
+\t\tlet request;
+\t\ttry {
+\t\t\tconst signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+\t\t\tconst withSignal = new Proxy(options, { get: (target, key) => key === "signal" ? signal : Reflect.get(target, key) });
+\t\t\tif (mayAskSystem()) {
+\t\t\t\tfor (const stale of held) stale.abort(cancelled());
+\t\t\t\trequest = original.call(this, withSignal);
+\t\t\t} else {
+\t\t\t\theld.add(controller);
+\t\t\t\trequest = new Promise((_resolve, reject) => {
+\t\t\t\t\tif (signal.aborted) {
+\t\t\t\t\t\treject(signal.reason);
+\t\t\t\t\t\treturn;
+\t\t\t\t\t}
+\t\t\t\t\tsignal.addEventListener("abort", () => reject(signal.reason), { once: true });
+\t\t\t\t});
+\t\t\t}
+\t\t} catch (error) {
+\t\t\treturn Promise.reject(error);
+\t\t}
+\t\tpending.add(controller);
+\t\tif (pending.size === 1) report(true);
+\t\tconst settle = () => {
+\t\t\theld.delete(controller);
+\t\t\tif (pending.delete(controller) && pending.size === 0) report(false);
+\t\t};
+\t\treturn request.finally(settle);
+\t};
+\tconst credentials = CredentialsContainer.prototype;
+\tcredentials.get = watch(credentials.get);
+\tcredentials.create = watch(credentials.create);
+\treturn () => {
+\t\tfor (const controller of pending) controller.abort(cancelled());
+\t};
+}`;
+const passkeyReplacement = `function installBrowserPasskeyRequestWatch(_report, _mayAskSystem) {
+\ttry {
+\t\tdelete window.PublicKeyCredential;
+\t} catch {}
+\tif (typeof CredentialsContainer === "undefined") return () => {};
+\tconst disabled = () => Promise.reject(new DOMException("Passkeys are disabled in this browser.", "NotSupportedError"));
+\tconst block = (original) => function(options) {
+\t\tif (options?.publicKey) return disabled();
+\t\treturn original.call(this, options);
+\t};
+\tconst credentials = CredentialsContainer.prototype;
+\tcredentials.get = block(credentials.get);
+\tcredentials.create = block(credentials.create);
+\treturn () => {};
+}`;
+const passkeyMatches = dialogs.split(passkeyNeedle).length - 1;
+if (passkeyMatches !== 1) {
+  console.error(`orca: browser passkey patch: ${passkeyMatches} matches in out/main/browser-system-dialogs-preload.js, want 1`);
+  process.exit(1);
+}
+dialogs = dialogs.replace(passkeyNeedle, passkeyReplacement);
+fs.writeFileSync(dialogsFile, dialogs);
+execFileSync(process.execPath, ['--check', dialogsFile], { stdio: 'inherit' });
+
 // Repack with the unpack layout the AppImage ships: the same files outside
 // the archive (the spawned entries -- daemon-entry.js, computer-sidecar.js,
 // ... -- are exec'd from app.asar.unpacked by path) and the same ones inside.

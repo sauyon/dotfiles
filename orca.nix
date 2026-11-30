@@ -338,9 +338,65 @@ let
         echo "orca: app.asar still names a CmdOrCtrl accelerator" >&2; exit 1; }
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $res/app.asar | sort > out.hdr
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $src/resources/app.asar | sort > src.hdr
-      # out/main/index.js is the one file the repack changes, by design.
-      diff src.hdr out.hdr | grep -v '/out/main/index.js' | grep -q '^[<>]' && {
-        echo "orca: repacked app.asar differs from the stock layout beyond out/main/index.js" >&2; exit 1; }
+      # out/main/index.js (menu accelerators) and
+      # out/main/browser-system-dialogs-preload.js (passkeys disabled) are the
+      # two files the repack changes, by design.
+      diff src.hdr out.hdr | grep -Ev '/out/main/(index|browser-system-dialogs-preload)\.js' | grep -q '^[<>]' && {
+        echo "orca: repacked app.asar differs from the stock layout beyond the patched files" >&2; exit 1; }
+      # Verify the passkey-disable preload removes window.PublicKeyCredential,
+      # rejects publicKey get/create without invoking Chromium, and passes
+      # non-publicKey credential calls through.
+      asar extract-file $res/app.asar out/main/browser-system-dialogs-preload.js
+      ${patchedNodejs_24}/bin/node - <<'NODE'
+      const fs = require('fs');
+      const vm = require('vm');
+      const src = fs.readFileSync('browser-system-dialogs-preload.js', 'utf8');
+      let captured;
+      const sandbox = {
+        require: (id) => {
+          if (id !== 'electron') throw new Error('unexpected require: ' + id);
+          return {
+            contextBridge: {
+              executeInMainWorld: ({ func }) => {
+                if (func.name === 'installBrowserPasskeyRequestWatch') captured = func;
+                return () => {};
+              },
+            },
+            ipcRenderer: { on: () => {}, send: () => {} },
+          };
+        },
+        process: { platform: 'linux' },
+      };
+      vm.runInNewContext(src, sandbox);
+      if (typeof captured !== 'function') throw new Error('installBrowserPasskeyRequestWatch not captured');
+      let origCalls = 0;
+      function CredentialsContainer() {}
+      CredentialsContainer.prototype.get = function(opts) { origCalls++; return Promise.resolve(opts); };
+      CredentialsContainer.prototype.create = function(opts) { origCalls++; return Promise.resolve(opts); };
+      const mainWorld = {
+        PublicKeyCredential: function() {},
+        CredentialsContainer,
+        DOMException,
+        Promise,
+      };
+      mainWorld.window = mainWorld;
+      let reported = 0;
+      const cancel = vm.runInNewContext('(' + captured.toString() + ')', mainWorld)(() => { reported++; }, () => true);
+      if ('PublicKeyCredential' in mainWorld) throw new Error('PublicKeyCredential was not removed');
+      const cc = new CredentialsContainer();
+      (async () => {
+        for (const method of ['get', 'create']) {
+          let err;
+          try { await cc[method]({ publicKey: { challenge: new Uint8Array(1) } }); } catch (e) { err = e; }
+          if (!err || err.name !== 'NotSupportedError') throw new Error(method + ' did not reject with NotSupportedError');
+        }
+        const pass = await cc.get({ password: true });
+        if (!pass || !pass.password || origCalls !== 1) throw new Error('non-publicKey call broken');
+        if (reported !== 0) throw new Error('report callback should not fire');
+        cancel();
+      })().catch((e) => { console.error(e); process.exit(1); });
+      NODE
+      rm -f browser-system-dialogs-preload.js
       runHook postInstallCheck
     '';
     meta.mainProgram = "orca-ide-app";

@@ -1,4 +1,4 @@
-{ config, lib, pkgs, machine, patchedNodejs_24, dotfiles-private, isCursorHost, ... }:
+{ config, lib, pkgs, machine, patchedNodejs_24, dotfiles-private, isCursorHost, isWorkHost, ... }:
 
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
@@ -19,6 +19,7 @@ let
 
   isDesktop = machine.gui or true;
   hasOrca = !isDarwin && (isDesktop || isServeHost);
+  hasKolideRelay = hasOrca && isWorkHost;
 
   # Orca (onorca.dev) — the agent IDE: parallel CLI agents, each in its own
   # worktree. Closed-source Electron app, not in nixpkgs (nixpkgs' `orca` is
@@ -711,6 +712,30 @@ in
       Restart = "on-failure";
       RestartSec = 10;
       RestartPreventExitStatus = 3;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
+  # Buffered loopback relay for Kolide Launcher (`launcher.kolide-k2.service`),
+  # which listens on 127.0.0.1:12519 with a hardcoded 50 ms HTTP read timeout.
+  # Orca's paired remote browser opens the loopback TCP socket on SOCKS5
+  # CONNECT and delivers the HTTP request one RTT later — on a >50 ms link
+  # (e.g. shiori -> utsuho over WireGuard at ~140 ms RTT), Kolide closes the
+  # idle socket before the request arrives. auth.kolide.com probes
+  # [12519, 40978, 52115, 22287, 60685, 22322] in order, so local browsers keep
+  # hitting 12519 directly while high-RTT paired clients fall back to 40978,
+  # where this relay buffers the full HTTP request before opening 127.0.0.1:12519.
+  # tests/kolide-localserver-relay.sh.
+  systemd.user.services.kolide-localserver-relay = lib.mkIf hasKolideRelay {
+    Unit = {
+      Description = "Buffered loopback relay for Kolide localserver (paired Orca browser)";
+      ConditionPathExists = "/usr/local/kolide-k2/bin/launcher";
+    };
+    Service = {
+      Type = "simple";
+      ExecStart = "${pkgs.python3}/bin/python3 ${./nix/kolide-localserver-relay.py}";
+      Restart = "on-failure";
+      RestartSec = 5;
     };
     Install.WantedBy = [ "default.target" ];
   };

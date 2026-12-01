@@ -3781,6 +3781,7 @@ in
   nixpkgs.config.allowUnfree = true;
   _module.args.patchedNodejs_24 = patchedNodejs_24;
   _module.args.isCursorHost = isCursorHost;
+  _module.args.isWorkHost = isWorkHost;
 
   nixpkgs.overlays = [
     (final: prev: {

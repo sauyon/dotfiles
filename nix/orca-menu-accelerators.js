@@ -22,7 +22,7 @@
 // item of the app menu as it is set, and takes the chords itself, page first.
 // Click handlers are untouched.
 //
-//   node orca-menu-accelerators.js <app.asar> <out.asar>
+//   node orca-menu-accelerators.js <app.asar> <out.asar> [<settings.json>]
 //
 // Fails the build on any miss: a bundle that drifted needs the patterns
 // re-checked, not a half-patched menu.
@@ -31,9 +31,9 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const [src, dest] = process.argv.slice(2);
+const [src, dest, settingsFile] = process.argv.slice(2);
 if (!src || !dest) {
-  console.error('usage: orca-menu-accelerators.js <app.asar> <out.asar>');
+  console.error('usage: orca-menu-accelerators.js <app.asar> <out.asar> [<settings.json>]');
   process.exit(2);
 }
 
@@ -303,6 +303,49 @@ main += `
   })
 })();
 `;
+
+// Declarative profile settings applied inside loadInternal right after Orca's
+// own load migrations (including carryChatUiChoices), setting loadNeedsSave
+// only when a value actually changes so Orca persists it through its own
+// SQLite authority.
+if (settingsFile) {
+  const desiredSettings = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  if (!desiredSettings || typeof desiredSettings !== 'object' || Array.isArray(desiredSettings)) {
+    console.error(`orca: ${settingsFile}: expected a JSON object`);
+    process.exit(1);
+  }
+  const loadStateNeedle =
+    'h={...this.cohorts.carryChatUiChoices(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(p,r),a),a),a,m),chatUiLaunchTipAudience:m}';
+  const loadStateMatches = main.split(loadStateNeedle).length - 1;
+  if (loadStateMatches !== 1) {
+    console.error(
+      `orca: declarative settings patch: ${loadStateMatches} matches in out/main/index.js, want 1`,
+    );
+    process.exit(1);
+  }
+  const loadStateReplacement =
+    'h=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(p,r),a),a),a,m),chatUiLaunchTipAudience:m},this.runtime)';
+  main = main.replace(loadStateNeedle, loadStateReplacement);
+  main += `
+/* orca: declarative profile settings (nix/orca-menu-accelerators.js) */
+function __applyNixOrcaSettings(state, runtime) {
+  const desired = ${JSON.stringify(desiredSettings)};
+  let settings = state.settings;
+  let changed = false;
+  for (const [key, value] of Object.entries(desired)) {
+    if (JSON.stringify(settings?.[key]) !== JSON.stringify(value)) {
+      if (!changed) settings = { ...settings };
+      settings[key] = value;
+      changed = true;
+    }
+  }
+  if (!changed) return state;
+  runtime.loadNeedsSave = true;
+  return { ...state, settings };
+}
+`;
+}
+
 fs.writeFileSync(file, main);
 execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 

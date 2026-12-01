@@ -90,6 +90,29 @@ let
     pkgs.harfbuzz
     pkgs.gobject-introspection
   ]);
+  # Declarative Orca profile settings enforced on profile load
+  # (nix/orca-menu-accelerators.js). Applied inside loadInternal right after
+  # Orca's own migrations (including carryChatUiChoices), setting
+  # loadNeedsSave only when a value changes so Orca persists it through its
+  # own SQLite authority -- avoiding races or revision conflicts with a
+  # running desktop Orca or headless orca-serve, and covering existing
+  # profiles, headless hosts with no desktop Settings UI, and fresh profiles
+  # alike.
+  #
+  # - artifactsEnabled / artifactSharingEnabled / showArtifactsButton: enable
+  #   Orca artifact publishing (`orca artifacts`, Settings -> Artifacts) and
+  #   show the Artifacts shortcut in the sidebar.
+  # - agentDefaultSurface / agentDefaultSurfaceChosen: launch agents in native
+  #   chat mode by default (Settings -> Agents -> "Open agents as: Chat");
+  #   explicit per-agent overrides in nativeChatProviders are left alone.
+  orcaSettings = {
+    artifactsEnabled = true;
+    artifactSharingEnabled = true;
+    showArtifactsButton = true;
+    agentDefaultSurface = "chat";
+    agentDefaultSurfaceChosen = true;
+  };
+  orcaSettingsJson = pkgs.writeText "orca-settings.json" (builtins.toJSON orcaSettings);
   orca = pkgs.stdenv.mkDerivation {
     inherit pname version;
     src = appimageContents;
@@ -128,7 +151,8 @@ let
       # but the one Menu.setApplicationMenu call its runtime unregistering
       # wraps). tests/orca-menu-accelerators.sh.
       ${patchedNodejs_24}/bin/node ${./nix/orca-menu-accelerators.js} \
-        $out/lib/orca/resources/app.asar $out/lib/orca/resources/app.asar.patched
+        $out/lib/orca/resources/app.asar $out/lib/orca/resources/app.asar.patched \
+        ${orcaSettingsJson}
       mv $out/lib/orca/resources/app.asar.patched $out/lib/orca/resources/app.asar
       # asar pack copies every unpacked file again beside the output; the
       # tree it copied from is the one that shipped, byte for byte, so drop
@@ -339,11 +363,57 @@ let
         echo "orca: app.asar still names a CmdOrCtrl accelerator" >&2; exit 1; }
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $res/app.asar | sort > out.hdr
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $src/resources/app.asar | sort > src.hdr
-      # out/main/index.js (menu accelerators) and
+      # out/main/index.js (menu accelerators, declarative settings) and
       # out/main/browser-system-dialogs-preload.js (passkeys disabled) are the
       # two files the repack changes, by design.
       diff src.hdr out.hdr | grep -Ev '/out/main/(index|browser-system-dialogs-preload)\.js' | grep -q '^[<>]' && {
         echo "orca: repacked app.asar differs from the stock layout beyond the patched files" >&2; exit 1; }
+      # Verify the declarative settings helper in out/main/index.js applies all
+      # declared keys, marks loadNeedsSave only when changed, and preserves
+      # unrelated settings (including per-agent nativeChatProviders overrides).
+      asar extract-file $res/app.asar out/main/index.js
+      ${patchedNodejs_24}/bin/node - ${orcaSettingsJson} <<'NODE'
+      const fs = require('fs');
+      const vm = require('vm');
+      const desired = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+      const src = fs.readFileSync('index.js', 'utf8');
+      if (!src.includes('h=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
+        throw new Error('loadInternal is not wired to __applyNixOrcaSettings');
+      }
+      const marker = '/* orca: declarative profile settings (nix/orca-menu-accelerators.js) */';
+      const idx = src.indexOf(marker);
+      if (idx < 0) throw new Error('missing __applyNixOrcaSettings block');
+      const sandbox = {};
+      vm.runInNewContext(src.slice(idx), sandbox);
+      const apply = sandbox.__applyNixOrcaSettings;
+      if (typeof apply !== 'function') throw new Error('__applyNixOrcaSettings is not a function');
+      const rt1 = { loadNeedsSave: false };
+      const initial = {
+        settings: {
+          artifactsEnabled: true,
+          artifactSharingEnabled: false,
+          showArtifactsButton: false,
+          agentDefaultSurface: 'terminal',
+          theme: 'dark',
+          nativeChatProviders: { claude: false },
+        },
+      };
+      const out1 = apply(initial, rt1);
+      if (!rt1.loadNeedsSave) throw new Error('expected loadNeedsSave=true on mismatch');
+      for (const [k, v] of Object.entries(desired)) {
+        if (JSON.stringify(out1.settings[k]) !== JSON.stringify(v)) {
+          throw new Error('expected ' + k + '=' + JSON.stringify(v) + ', got ' + JSON.stringify(out1.settings[k]));
+        }
+      }
+      if (out1.settings.theme !== 'dark' || out1.settings.nativeChatProviders?.claude !== false) {
+        throw new Error('unrelated settings were not preserved');
+      }
+      const rt2 = { loadNeedsSave: false };
+      const out2 = apply(out1, rt2);
+      if (rt2.loadNeedsSave) throw new Error('expected loadNeedsSave=false when already matching');
+      if (out2 !== out1) throw new Error('expected same state reference when unchanged');
+      NODE
+      rm -f index.js
       # Verify the passkey-disable preload removes window.PublicKeyCredential,
       # rejects publicKey get/create without invoking Chromium, and passes
       # non-publicKey credential calls through.

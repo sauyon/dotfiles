@@ -3789,8 +3789,8 @@ in
       # lock froze in 2025-03, so a fresh-looking master commit downgrades every
       # addon. tests/nur-pin.sh checks both the branch and the bitwarden version.
       nur = import (builtins.fetchTarball {
-        url = "https://github.com/nix-community/NUR/archive/ada7297039ad494127aad0b8c73c59eae44b995a.tar.gz";
-        sha256 = "sha256-L1I0xwrxHOgvHVsGlocS8vxv17Srd9uU33TeZlVOEpw=";
+        url = "https://github.com/nix-community/NUR/archive/0002d5c2cb33f7e7aa25370bc6091e26becd74c9.tar.gz";
+        sha256 = "sha256-G31QDsiAbOBeAQwgnI3nIW41WKBexOpgeh8f5cB0C4I=";
       }) {
         nurpkgs = prev;
         pkgs = prev;
@@ -3937,14 +3937,14 @@ in
     (final: prev: {
       claude-agent-acp = (prev.buildNpmPackage.override { nodejs = patchedNodejs_24; }) rec {
         pname = "claude-agent-acp";
-        version = "0.110.1";
+        version = "0.113.0";
         src = prev.fetchFromGitHub {
           owner = "agentclientprotocol";
           repo = "claude-agent-acp";
           rev = "v${version}";
-          hash = "sha256-PHpXFksSXEfQaLqpNOJIhvr/ebsteq8aRP/9w6N5br0=";
+          hash = "sha256-w5Pnpb157/pZY9sEhZUMw7UpAM/gedG+29AshM8Hd78=";
         };
-        npmDepsHash = "sha256-TAAEI7Lfzsnt+S1P9nUgJszMmak7ld7FpiVKg6mB9d0=";
+        npmDepsHash = "sha256-HVrn5HhGLmglPn3YaHzsM5YbnwvqEGzj3uXHxQUB4Wg=";
         dontNpmPrune = true;
       };
     })

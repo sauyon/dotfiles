@@ -17,17 +17,17 @@
 # which is a different packaging shape (bundle, not tarball + patchelf); add it
 # the day a darwin host actually wants Delta rather than blind.
 let
-  version = "0.28.4";
+  version = "0.29.2";
 
   platformSpec = system:
     {
       x86_64-linux = {
         arch = "x86_64";
-        hash = "sha256-n4oQQ7UXzq5QXrEncHVfegQju+l7VrruPCkBMBe7ygM=";
+        hash = "sha256-8z1a5HwYYY51UDnoejqVv7i1SzOJUut/HJBk6BldNVA=";
       };
       aarch64-linux = {
         arch = "aarch64";
-        hash = "sha256-1bfbAopsd2jVas30xW0GVYI7SxzU3MLK/jS47iy5MD0=";
+        hash = "sha256-ONDTOLwYmswryh61ZklvynHXdKgkgJJteEkheG2A56Q=";
       };
     }.${system} or null;
 in

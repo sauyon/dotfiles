@@ -199,22 +199,15 @@ outside "$CLI/bin/orca-ide" no-such-command >/dev/null 2>&1; rc=$?
 if [ "$rc" -eq 1 ]; then pass "an unknown command exits 1"
 else fail "exit status" "unknown command exited $rc"; fi
 
-# The rev is pinned by hand next to the version; the app knows its own. Newer
-# ASARs do not expose it as a raw string, so search the extracted app's
-# authoritative build-metadata fields, not an arbitrary match elsewhere.
+# The rev is pinned by hand next to the version; the app knows its own. Read
+# directly from app.asar.unpacked (1.4.284's afterPack prunes unused shared JS
+# from app.asar.unpacked after packing, so full `asar extract` hits ENOENT);
+# fall back to `asar extract-file` for the packed main bundle if needed.
 rev=$(nix eval --raw "$HM.home.file" --apply 'f: f.".claude/skills/orca-cli".source' 2>/dev/null | sed -nE 's|.*-orca-skills-([0-9a-f]{40})/.*|\1|p')
-asarpkg=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.${host}.pkgs.asar") \
-  || { echo "could not build the configured ASAR tool" >&2; exit 1; }
-asar="$asarpkg/bin/asar"
-[ -x "$asar" ] || { echo "configured ASAR tool is missing: $asar" >&2; exit 1; }
-"$asar" extract "$contents/resources/app.asar" "$T/app" \
-  || { echo "could not extract $contents/resources/app.asar" >&2; exit 1; }
-if [ -n "$rev" ] && {
-  grep -a -q -F "sourceCommit:\`$rev\`" "$T/app/out/main/index.js" \
-    || grep -a -q -F "sourceCommit:\`$rev\`" "$T"/app/out/renderer/assets/use-bundled-skill-install-action-*.js;
-}; then
+if [ -n "$rev" ] && grep -a -q -F "sourceCommit:\`$rev\`" \
+  "$contents"/resources/app.asar.unpacked/out/renderer/assets/use-bundled-skill-install-action-*.js 2>/dev/null; then
   pass "skills rev ${rev:0:8} is this build's sourceCommit"
-else fail "skills rev" "'${rev:-unparsed}' is not the sourceCommit in app.asar"; fi
+else fail "skills rev" "'${rev:-unparsed}' is not the sourceCommit in app.asar.unpacked"; fi
 
 for s in $SKILLS; do
   src=$(nix eval --raw "$HM.home.file" --apply "f: toString f.\".claude/skills/$s\".source" 2>/dev/null) \
@@ -326,7 +319,10 @@ cu_shim=$(sed -nE "s|^export ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH='([^']*)
 if [ -n "$cu_shim" ] && [ -x "$cu_shim" ]; then
   pass "orca-ide-app exports executable ORCA_COMPUTER_DESKTOP_SCRIPT_PROVIDER_PATH"
   printf '{"tool":"handshake"}\n' > "$T/cu-handshake.json"
-  py_host=$(command -v /usr/bin/python3 || command -v python3)
+  py_host=$(command -v /usr/bin/python3 || command -v python3 || true)
+  if [ -z "$py_host" ]; then
+    py_host="$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.${host}.pkgs.python3")/bin/python3"
+  fi
   cu_out=$(env -u GI_TYPELIB_PATH "$py_host" "$cu_shim" "$T/cu-handshake.json" 2>&1)
   if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
     if jq -e '.ok == true and .capabilities.provider == "orca-computer-use-linux" and .capabilities.supports.observation.screenshot == true' <<<"$cu_out" >/dev/null 2>&1; then

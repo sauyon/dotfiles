@@ -32,10 +32,10 @@ let
   # A bump also regenerates nix/orca-{claude,cursor}-hooks.json (recipe in
   # nix/orca-agent-hooks-gen.ts); tests/orca-agent-hooks.sh holds it to this.
   pname = "orca";
-  version = "1.4.273";
+  version = "1.4.284";
   src = pkgs.fetchurl {
     url = "https://github.com/stablyai/orca/releases/download/v${version}/orca-linux.AppImage";
-    hash = "sha512-JKUTb20WWSm0GQ3S/+7alUzjlDVr3UHJ7o1PxYsLru0hUAuCMSVV0bp87GjWF+MBwKuzdto8LlYr30edIwTRMA==";
+    hash = "sha512-mh3/bElX0qVESvv1YBcGdi9g4TVSl8PegGLtgzNswCCMdTWPRfCoMIiWnxnycc7QhhVBC1cX6dJ9++5sINFG2A==";
   };
 
   # The AppImage's own tree, unsandboxed: its ELFs patched to store paths with
@@ -154,10 +154,6 @@ let
         $out/lib/orca/resources/app.asar $out/lib/orca/resources/app.asar.patched \
         ${orcaSettingsJson}
       mv $out/lib/orca/resources/app.asar.patched $out/lib/orca/resources/app.asar
-      # asar pack copies every unpacked file again beside the output; the
-      # tree it copied from is the one that shipped, byte for byte, so drop
-      # the duplicate.
-      rm -r $out/lib/orca/resources/app.asar.patched.unpacked
       # AppRun must stay out: Orca's CLI adds --no-sandbox whenever it finds
       # AppRun beside the Electron it launches and `unshare -Ur true` fails
       # (or it runs as root) -- out/cli/runtime/electron-sandbox-switch.js.
@@ -196,12 +192,15 @@ let
       # glibc host can load it.
       rm -rf $out/lib/orca/resources/node_modules/@koromix/koffi-linux-x64/musl_x64
       autoPatchelf -- "''${targets[@]}"
-      # runtimeDependencies only reach executables, but Chromium's bundled GL
-      # (ANGLE, SwiftShader) dlopens libEGL/libGL itself, and a dlopen
-      # searches the calling library's RUNPATH. Without this they find GL
-      # only through nixGL's LD_LIBRARY_PATH -- as nixpkgs' electron-bin does.
+      # runtimeDependencies only reach executables, but Chromium's bundled
+      # SwiftShader dlopens libEGL/libGL itself, and a dlopen searches the
+      # calling library's RUNPATH. Without this it finds GL only through
+      # nixGL's LD_LIBRARY_PATH -- as nixpkgs' electron-bin does. (Electron 45
+      # in Orca 1.4.284 statically links ANGLE into orca-ide, so standalone
+      # libEGL.so and libGLESv2.so are no longer shipped; orca-ide itself
+      # already gets orcaRuntimeDeps via runtimeDependencies.)
       patchelf --add-rpath ${lib.makeLibraryPath orcaRuntimeDeps} \
-        $out/lib/orca/{libEGL.so,libGLESv2.so,libvk_swiftshader.so}
+        $out/lib/orca/libvk_swiftshader.so
 
       mkdir -p $out/libexec
       cat > $out/libexec/orca-computer-use-runtime.py <<EOF
@@ -361,23 +360,27 @@ let
       # too, so a repack that dropped or truncated a file fails here.
       grep -q 'CmdOrCtrl' $res/app.asar && {
         echo "orca: app.asar still names a CmdOrCtrl accelerator" >&2; exit 1; }
+      grep -q 'CmdOrCtrl' $res/app.asar.unpacked/out/main/chunks/app-menu-quit-item-*.js && {
+        echo "orca: app-menu-quit-item chunk still names a CmdOrCtrl accelerator" >&2; exit 1; }
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $res/app.asar | sort > out.hdr
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $src/resources/app.asar | sort > src.hdr
-      # out/main/index.js (menu accelerators, declarative settings) and
+      # out/main/main-runtime.js (menu accelerators, declarative settings),
+      # out/main/chunks/app-menu-quit-item-*.js (quit accelerator), and
       # out/main/browser-system-dialogs-preload.js (passkeys disabled) are the
-      # two files the repack changes, by design.
-      diff src.hdr out.hdr | grep -Ev '/out/main/(index|browser-system-dialogs-preload)\.js' | grep -q '^[<>]' && {
+      # three files the patch changes, by design.
+      diff src.hdr out.hdr | grep -Ev '/out/main/(main-runtime|browser-system-dialogs-preload|chunks/app-menu-quit-item-[^/]+)\.js' | grep -q '^[<>]' && {
         echo "orca: repacked app.asar differs from the stock layout beyond the patched files" >&2; exit 1; }
-      # Verify the declarative settings helper in out/main/index.js applies all
-      # declared keys, marks loadNeedsSave only when changed, and preserves
-      # unrelated settings (including per-agent nativeChatProviders overrides).
-      asar extract-file $res/app.asar out/main/index.js
+      # Verify the declarative settings helper in out/main/main-runtime.js
+      # applies all declared keys, marks loadNeedsSave only when changed, and
+      # preserves unrelated settings (including per-agent nativeChatProviders
+      # overrides).
+      asar extract-file $res/app.asar out/main/main-runtime.js
       ${patchedNodejs_24}/bin/node - ${orcaSettingsJson} <<'NODE'
       const fs = require('fs');
       const vm = require('vm');
       const desired = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-      const src = fs.readFileSync('index.js', 'utf8');
-      if (!src.includes('h=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
+      const src = fs.readFileSync('main-runtime.js', 'utf8');
+      if (!src.includes('g=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
         throw new Error('loadInternal is not wired to __applyNixOrcaSettings');
       }
       const marker = '/* orca: declarative profile settings (nix/orca-menu-accelerators.js) */';
@@ -413,7 +416,7 @@ let
       if (rt2.loadNeedsSave) throw new Error('expected loadNeedsSave=false when already matching');
       if (out2 !== out1) throw new Error('expected same state reference when unchanged');
       NODE
-      rm -f index.js
+      rm -f main-runtime.js
       # Verify the passkey-disable preload removes window.PublicKeyCredential,
       # rejects publicKey get/create without invoking Chromium, and passes
       # non-publicKey credential calls through.
@@ -580,8 +583,8 @@ let
     name = "orca-skills-${rev}";
     owner = "stablyai";
     repo = "orca";
-    rev = "7027c7ecce594d2295c47e9afc9004b1eb6c83bb";
-    hash = "sha256-lLu0e9Om3o/ekxj0QIvffYa/vEh4kwzWtquVJcE0zto=";
+    rev = "d02f63665294434d86853308bdff93e484b43ca2";
+    hash = "sha256-JDXEMtHIdprVbyfME1+z7qfKbVMsi+yHtQHxSRzqQLY=";
   };
   orcaSkills = [
     "orca-cli" "orchestration" "orca-computer-use" "orca-per-workspace-env"
@@ -636,27 +639,27 @@ let
       # bind, bindl, binde, ...: the lists. `binds` is a config section, a set.
       (builtins.filter (k: lib.hasPrefix "bind" k && builtins.isList s.${k}) (builtins.attrNames s));
   macKeybindings = pkgs.runCommand "orca-mac-keybindings" {
-    nativeBuildInputs = [ patchedNodejs_24 pkgs.asar pkgs.makeWrapper pkgs.jq ];
+    nativeBuildInputs = [ patchedNodejs_24 pkgs.esbuild pkgs.makeWrapper pkgs.jq ];
   } ''
-    asar extract ${appimageContents}/resources/app.asar app
-    # 1.4.262 dropped the keybindings.js facade the generator requires;
-    # nix/orca-keybindings-facade.js stands in for it (see the copy below).
-    cp ${./nix/orca-keybindings-facade.js} app/out/shared/keybindings.js
-    mkdir -p $out/share $out/bin
-    node ${./nix/orca-mac-keybindings.js} app/out/shared \
+    # 1.4.284's afterPack (`prunePackagedUnusedSharedFiles`) deletes ~3,285
+    # unused out/shared/*.js files from app.asar.unpacked (leaving dangling
+    # header entries that break `asar extract`), including keybindings/
+    # {effective,formatting}.js. Copy the surviving unpacked keybindings +
+    # catalog trees directly, compile those two modules from the exact
+    # sourceCommit tree (orcaSkillsSrc), and drop in nix/orca-keybindings-facade.js.
+    mkdir -p $out/share $out/bin $out/lib/shared/agent-launch
+    cp -r ${appimageContents}/resources/app.asar.unpacked/out/shared/keybindings $out/lib/shared/
+    chmod -R u+w $out/lib/shared/keybindings
+    esbuild \
+      ${orcaSkillsSrc}/src/shared/keybindings/effective.ts \
+      ${orcaSkillsSrc}/src/shared/keybindings/formatting.ts \
+      --format=cjs --platform=node --outdir=$out/lib/shared/keybindings
+    cp ${./nix/orca-keybindings-facade.js} $out/lib/shared/keybindings.js
+    cp -r ${appimageContents}/resources/app.asar.unpacked/out/shared/agent-launch/catalog $out/lib/shared/agent-launch/
+    node ${./nix/orca-mac-keybindings.js} $out/lib/shared \
       ${pkgs.writeText "hyprland-chords.json" (builtins.toJSON hyprlandChords)} \
       ${pkgs.writeText "orca-pinned.json" (builtins.toJSON orcaPinned)} \
       > $out/share/orca-mac-keybindings.json
-    # The merge runs Orca's conflict check on the merged file at activation,
-    # so the keybinding module ships alongside, with the one directory outside
-    # it that it imports (agent-launch/catalog, its tui-agent names). 1.4.262
-    # dropped the keybindings.js facade 1.4.251 had, so the vendored
-    # nix/orca-keybindings-facade.js stands in for it; the merge check below
-    # still fails the build if a bump moves an import or an export.
-    mkdir -p $out/lib/shared/agent-launch
-    cp ${./nix/orca-keybindings-facade.js} $out/lib/shared/keybindings.js
-    cp -r app/out/shared/keybindings $out/lib/shared/
-    cp -r app/out/shared/agent-launch/catalog $out/lib/shared/agent-launch/
     makeWrapper ${patchedNodejs_24}/bin/node $out/bin/orca-mac-keybindings \
       --add-flags "${./nix/orca-mac-keybindings-merge.js} $out/lib/shared $out/share/orca-mac-keybindings.json"
     # One real merge, so an Orca bump that moves an import or an export the

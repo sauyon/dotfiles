@@ -2545,6 +2545,13 @@ in
     phoneUnlockPassword = {
       mode = "0600";
     };
+
+    # ── Firefox Relay API token ───────────────────────────────────────────────
+    # Deployed at ~/.config/sops-nix/secrets/firefoxRelayApiToken (0600) for
+    # querying/managing @mozmail.com masks via https://relay.firefox.com/api/v1/.
+    firefoxRelayApiToken = {
+      mode = "0600";
+    };
   };
 
   # ── Global Claude preferences (loaded into every conversation) ────────────

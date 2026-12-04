@@ -1,0 +1,4 @@
+mode=tests
+hosts=utsuho fujiwara shiori chiyari kyuusaku mari
+tests=tests/insecure-packages.sh tests/brotli-cve-2026-111497.sh tests/omp-reviewer-stance.sh
+attr=

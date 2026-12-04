@@ -31,10 +31,10 @@ let
   # A bump also regenerates nix/orca-{claude,cursor}-hooks.json (recipe in
   # nix/orca-agent-hooks-gen.ts); tests/orca-agent-hooks.sh holds it to this.
   pname = "orca";
-  version = "1.4.284";
+  version = "1.4.290";
   src = pkgs.fetchurl {
     url = "https://github.com/stablyai/orca/releases/download/v${version}/orca-linux.AppImage";
-    hash = "sha512-mh3/bElX0qVESvv1YBcGdi9g4TVSl8PegGLtgzNswCCMdTWPRfCoMIiWnxnycc7QhhVBC1cX6dJ9++5sINFG2A==";
+    hash = "sha512-tgyMoWWKZ4efieZq6MEpYohWanJ8OPkSzFmMLSNOIu3hhyIlUfv7Ng/Np2bGY5rXllynycMXntUl4kdfpq8xIw==";
   };
 
   # The AppImage's own tree, unsandboxed: its ELFs patched to store paths with
@@ -326,13 +326,14 @@ let
         diff src.lsx out.lsx
       done
       t=$res/orcad-template
-      jq -r '(.commonSha256 | to_entries[] | "\(.value)  \(.key)"),
-             (.targets | to_entries[] | .key as $t | .value.files | to_entries[]
-               | "\(.value)  targets/\($t)/\(.key)")' $t/orcad-template.json \
+      jq -r '(.packagedCommonPaths // {}) as $pkg
+             | (.commonSha256 | to_entries[] | "\(.value)  \($pkg[.key] // ("orcad-template/" + .key))"),
+               (.targets | to_entries[] | .key as $t | .value.files | to_entries[]
+                 | "\(.value)  orcad-template/targets/\($t)/\(.key)")' $t/orcad-template.json \
         | while read -r sha p; do
-            f=$t/$p
+            f=$res/$p
             case $p in
-              targets/*/ripgrep/*) [ -e "$f" ] || f=$res/''${p#targets/*/} ;;
+              orcad-template/targets/*/ripgrep/*) [ -e "$f" ] || f=$res/''${p#orcad-template/targets/*/} ;;
             esac
             echo "$sha  $f"
           done | sha256sum -c --quiet --strict
@@ -359,15 +360,13 @@ let
       # too, so a repack that dropped or truncated a file fails here.
       grep -q 'CmdOrCtrl' $res/app.asar && {
         echo "orca: app.asar still names a CmdOrCtrl accelerator" >&2; exit 1; }
-      grep -q 'CmdOrCtrl' $res/app.asar.unpacked/out/main/chunks/app-menu-quit-item-*.js && {
-        echo "orca: app-menu-quit-item chunk still names a CmdOrCtrl accelerator" >&2; exit 1; }
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $res/app.asar | sort > out.hdr
       ${patchedNodejs_24}/bin/node ${./nix/orca-asar-header.js} $src/resources/app.asar | sort > src.hdr
-      # out/main/main-runtime.js (menu accelerators, declarative settings),
-      # out/main/chunks/app-menu-quit-item-*.js (quit accelerator), and
+      # out/main/chunks/main-startup-*.js (menu accelerators + quit),
+      # out/main/main-runtime.js (declarative settings), and
       # out/main/browser-system-dialogs-preload.js (passkeys disabled) are the
       # three files the patch changes, by design.
-      diff src.hdr out.hdr | grep -Ev '/out/main/(main-runtime|browser-system-dialogs-preload|chunks/app-menu-quit-item-[^/]+)\.js' | grep -q '^[<>]' && {
+      diff src.hdr out.hdr | grep -Ev '/out/main/(main-runtime|browser-system-dialogs-preload|chunks/main-startup-[^/]+)\.js' | grep -q '^[<>]' && {
         echo "orca: repacked app.asar differs from the stock layout beyond the patched files" >&2; exit 1; }
       # Verify the declarative settings helper in out/main/main-runtime.js
       # applies all declared keys, marks loadNeedsSave only when changed, and
@@ -379,7 +378,7 @@ let
       const vm = require('vm');
       const desired = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
       const src = fs.readFileSync('main-runtime.js', 'utf8');
-      if (!src.includes('g=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
+      if (!src.includes('v=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
         throw new Error('loadInternal is not wired to __applyNixOrcaSettings');
       }
       const marker = '/* orca: declarative profile settings (nix/orca-menu-accelerators.js) */';
@@ -582,8 +581,8 @@ let
     name = "orca-skills-${rev}";
     owner = "stablyai";
     repo = "orca";
-    rev = "d02f63665294434d86853308bdff93e484b43ca2";
-    hash = "sha256-JDXEMtHIdprVbyfME1+z7qfKbVMsi+yHtQHxSRzqQLY=";
+    rev = "5c2e28d1e17ae3f61c89ba78c667e685485e3dab";
+    hash = "sha256-SmFqDe6aBSADjpM0/c/dx5PD060tdp6Ol0w/uQKFT/g=";
   };
   orcaSkills = [
     "orca-cli" "orchestration" "orca-computer-use" "orca-per-workspace-env"

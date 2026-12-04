@@ -1,29 +1,29 @@
 { lib, ... }:
 
 let
-  version = "2026.12.01-2cce722";
+  version = "2026.12.02-8b70b6c";
 
   platformSpec = system:
     {
       x86_64-linux = {
         os = "linux";
         arch = "x64";
-        hash = "sha256-xOtYgGshr/wOhPUlAfNCnFrMPH2TBygueSTxaXU5bLY=";
+        hash = "sha256-vcR3qJLmVH6QXPSzu6yl/NLFiD9gv/Fa+X7renQNNVM=";
       };
       aarch64-linux = {
         os = "linux";
         arch = "arm64";
-        hash = "sha256-sOZ+XE0MPyGy05cb5e7Au0i474ux39QLiBYJiMMMS+E=";
+        hash = "sha256-cW8PJD3BAgGiOUl0lOr77+q+1bfsbXjnIjXCuyCk2TM=";
       };
       x86_64-darwin = {
         os = "darwin";
         arch = "x64";
-        hash = "sha256-/GFkvxcDLtZyu/CyYKRjKykVMlSS5MtH4gqXVqHimSM=";
+        hash = "sha256-hEAjf0XvtIToQHfU3kxylPLwtbepD8lZ+Vb4HVVtr6M=";
       };
       aarch64-darwin = {
         os = "darwin";
         arch = "arm64";
-        hash = "sha256-EMPsh4KSI4tB7YgwtXGypT4pnp7xS+gpfFiVSZa0/2o=";
+        hash = "sha256-P5fMd1qlVH83/Ks36AyMp2xttynJ3yeMEO81EifyZUc=";
       };
     }.${system} or null;
 in

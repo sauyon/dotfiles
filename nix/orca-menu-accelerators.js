@@ -105,62 +105,54 @@ const applyPatches = (content, patches, fileLabel) => {
   return out;
 };
 
-// As of 1.4.284, out/main/index.js is a small env-scrubbing wrapper that loads
-// out/main/main-runtime.js, and the File > Quit item lives in its own unpacked
-// chunk (out/main/chunks/app-menu-quit-item-*.js).
-const mainRel = 'out/main/main-runtime.js';
-let main = readPacked(mainRel);
+// As of 1.4.290, out/main/index.js loads out/main/main-runtime.js, which
+// synchronously requires the packed out/main/chunks/main-startup-*.js chunk
+// holding the entire app menu (including File > Quit) and Menu.setApplicationMenu.
+const mainChunks = lookup('out/main/chunks');
+const startupNames = Object.entries(mainChunks?.files || {})
+  .filter(([name, entry]) => /^main-startup-[^/]+\.js$/.test(name) && !entry.files && !entry.unpacked)
+  .map(([name]) => name);
+if (startupNames.length !== 1) {
+  console.error(`orca: expected 1 packed main-startup chunk in out/main/chunks, found ${JSON.stringify(startupNames)}`);
+  process.exit(1);
+}
+const startupRel = `out/main/chunks/${startupNames[0]}`;
+let startup = readPacked(startupRel);
 
 // Each entry: [needle, replacement, why]. All must match exactly once.
-const MAIN_PATCHES = [
+const STARTUP_PATCHES = [
   // Edit > Undo / Redo roles: inert off macOS upstream (registerAccelerator:!1
-  // spread from a minified te as of 1.4.284), so a field had only Chromium's Ctrl+Z.
-  ['{role:`undo`,label:b.a(`menu.undo`,`Undo`),...te}', '{role:`undo`,label:b.a(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
-  ['{role:`redo`,label:b.a(`menu.redo`,`Redo`),...te}', '{role:`redo`,label:b.a(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
+  // spread from a minified k as of 1.4.290), so a field had only Chromium's Ctrl+Z.
+  ['{role:`undo`,label:L(`menu.undo`,`Undo`),...k}', '{role:`undo`,label:L(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
+  ['{role:`redo`,label:L(`menu.redo`,`Redo`),...k}', '{role:`redo`,label:L(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
   // Edit > Cut role: Electron registers Ctrl+X for it, which took C-x from
   // the terminal (emacs C-x C-s, etc). The item is built by a minified
-  // (role, key, label) helper -- Gf({role:e,label:b.a(t,n)}) as of 1.4.284,
+  // (role, key, label) helper -- _h({role:e,label:L(t,n)}) as of 1.4.290,
   // renamed by the minifier on most bumps -- so the call is replaced with
   // the same object plus the accelerator.
-  ['Gf(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:b.a(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
-  // Edit > Copy and Select All (as of 1.4.284): Command+C / Command+A on
+  ['_h(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:L(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
+  // Edit > Copy and Select All (as of 1.4.290): Command+C / Command+A on
   // macOS, no accelerator anywhere else.
   ['...n?{accelerator:e===`copy`?`Command+C`:`Command+A`}:{}', '...{accelerator:e===`copy`?`Super+C`:`Super+A`}', 'copy and select-all accelerators'],
   // Edit > Paste: CmdOrCtrl+V. The click handler stays.
   ['accelerator:`CmdOrCtrl+V`', 'accelerator:`Super+V`', 'paste accelerator'],
   // View > Toggle Full Screen role: F11 off macOS, which a terminal F11
-  // (less, etc) should get; the Mac chord is Ctrl+Cmd+F. Same Gf shape as
+  // (less, etc) should get; the Mac chord is Ctrl+Cmd+F. Same _h shape as
   // cut. (Window > Zoom has no chord on either platform: no patch.)
-  ['Gf(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:b.a(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
+  ['_h(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:L(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
   // View > Toggle Developer Tools: the role MenuItem's accelerator is passed
   // through -- Ctrl+Shift+I here, Alt+Cmd+I on macOS.
   ['accelerator:t.accelerator??void 0', 'accelerator:`Super+Alt+I`', 'devtools accelerator'],
-];
-main = applyPatches(main, MAIN_PATCHES, mainRel);
-
-// Quit (as of 1.4.284, unpacked chunk): with an onQuit handler, CmdOrCtrl+Q on
-// every platform but win32, spread from a platform ternary; without one -- the
-// File menu as built here -- the bare quit role, which Electron gives its own
-// CommandOrControl+Q.
-const chunksDir = path.join(unpackedDir, 'out/main/chunks');
-const quitChunks = fs.readdirSync(chunksDir).filter((f) => /^app-menu-quit-item-[^/]+\.js$/.test(f));
-if (quitChunks.length !== 1) {
-  console.error(`orca: expected 1 app-menu-quit-item chunk in ${chunksDir}, found ${JSON.stringify(quitChunks)}`);
-  process.exit(1);
-}
-const quitRel = `out/main/chunks/${quitChunks[0]}`;
-const quitDiskPath = path.join(unpackedDir, quitRel);
-const quitEntry = lookup(quitRel);
-if (!quitEntry || !quitEntry.unpacked) {
-  console.error(`orca: expected unpacked header entry for ${quitRel}`);
-  process.exit(1);
-}
-const QUIT_PATCHES = [
+  // File > Quit: with an onQuit handler, CmdOrCtrl+Q on every platform but
+  // win32, spread from a platform ternary; without one, the bare quit role,
+  // which Electron gives its own CommandOrControl+Q.
   ['...process.platform===`win32`?{}:{accelerator:`CmdOrCtrl+Q`}', '...process.platform===`win32`?{}:{accelerator:`Super+Q`}', 'quit accelerator'],
-  ['{role:`quit`,label:r}', '{role:`quit`,label:r,accelerator:`Super+Q`}', 'quit role'],
+  ['{role:`quit`,label:n}', '{role:`quit`,label:n,accelerator:`Super+Q`}', 'quit role'],
 ];
-const quitCode = applyPatches(fs.readFileSync(quitDiskPath, 'utf8'), QUIT_PATCHES, quitRel);
-syntaxCheck(quitRel, quitCode);
+startup = applyPatches(startup, STARTUP_PATCHES, startupRel);
+
+const mainRel = 'out/main/main-runtime.js';
+let main = readPacked(mainRel);
 
 // The dispatch appended below unregisters every app-menu item by wrapping
 // Menu.setApplicationMenu, so that must stay the only way a menu is set,
@@ -177,7 +169,7 @@ const walkPacked = (dir, pfx) => {
     else if (!entry.unpacked && rel.startsWith('out/') && /\.(c|m)?js$/.test(name)) {
       jsFiles.push({
         rel,
-        read: () => (rel === mainRel ? main : raw.subarray(dataBase + Number(entry.offset), dataBase + Number(entry.offset) + entry.size).toString('utf8')),
+        read: () => (rel === startupRel ? startup : rel === mainRel ? main : raw.subarray(dataBase + Number(entry.offset), dataBase + Number(entry.offset) + entry.size).toString('utf8')),
       });
     }
   }
@@ -191,7 +183,7 @@ const walkUnpacked = (dir, pfx) => {
     else if (/\.(c|m)?js$/.test(e.name)) {
       jsFiles.push({
         rel,
-        read: () => (rel === quitRel ? quitCode : fs.readFileSync(full, 'utf8')),
+        read: () => fs.readFileSync(full, 'utf8'),
       });
     }
   }
@@ -204,9 +196,9 @@ const foreign = [];
 for (const { rel, read } of jsFiles) {
   const t = read();
   setters += t.split('setApplicationMenu(').length - 1;
-  // As of 1.4.284, system-tray-*.js calls `.setMenu(` on Orca's macOS-only
+  // As of 1.4.290, main-startup-*.js calls `.setMenu(` on Orca's macOS-only
   // out-of-process menu-bar tray helper class (not BrowserWindow.setMenu).
-  const stripped = /^out\/main\/chunks\/system-tray-[^/]+\.js$/.test(rel)
+  const stripped = rel === startupRel
     ? t.replace(/\binstanceof \w+\?\w+\.setMenu\(/g, '')
     : t;
   if (stripped.includes('.setMenu(')) windowMenus.push(rel);
@@ -228,8 +220,8 @@ if (foreign.length) {
 
 // The dispatch appended below is CommonJS; a bundle that went ESM would
 // throw on its require at every start, with every needle still matching.
-if (!main.includes('require("electron")')) {
-  console.error(`orca: ${mainRel} no longer require()s electron; the appended dispatch would not load`);
+if (!startup.includes('require("electron")')) {
+  console.error(`orca: ${startupRel} no longer require()s electron; the appended dispatch would not load`);
   process.exit(1);
 }
 
@@ -291,7 +283,7 @@ if (!main.includes('require("electron")')) {
 // embedded editor) still types the letter of a Super chord and gets no menu
 // action, as before this patch -- its reports could not be told from a
 // sandboxed frame's forgeries.
-main += `
+startup += `
 /* orca: the app menu's Super chords, page first (nix/orca-menu-accelerators.js) */
 ;(() => {
   const { app, BrowserWindow, Menu, webContents } = require("electron")
@@ -413,7 +405,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateNeedle =
-    'g={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepAppRailOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(m,n),i),a),a),a),i,h),chatUiLaunchTipAudience:h}';
+    'v={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,a,i),s),c),c),c),c),s,_),chatUiLaunchTipAudience:_}';
   const loadStateMatches = main.split(loadStateNeedle).length - 1;
   if (loadStateMatches !== 1) {
     console.error(
@@ -422,7 +414,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateReplacement =
-    'g=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepAppRailOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(m,n),i),a),a),a),i,h),chatUiLaunchTipAudience:h},this.runtime)';
+    'v=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,a,i),s),c),c),c),c),s,_),chatUiLaunchTipAudience:_},this.runtime)';
   main = main.replace(loadStateNeedle, loadStateReplacement);
   main += `
 /* orca: declarative profile settings (nix/orca-menu-accelerators.js) */
@@ -444,6 +436,7 @@ function __applyNixOrcaSettings(state, runtime) {
 `;
 }
 
+syntaxCheck(startupRel, startup);
 syntaxCheck(mainRel, main);
 
 // Disable passkeys (WebAuthn) in the embedded browser: on Linux, Electron's
@@ -455,7 +448,25 @@ syntaxCheck(mainRel, main);
 // immediately rejects any publicKey credentials.get/create call anyway.
 const dialogsRel = 'out/main/browser-system-dialogs-preload.js';
 let dialogs = readPacked(dialogsRel);
-const passkeyNeedle = `function installBrowserPasskeyRequestWatch(report, mayAskSystem) {
+const passkeyNeedle = `function installBrowserPasskeyRequestWatch(report, mayAskSystem, supportsSystemPasskeys) {
+\tif (!supportsSystemPasskeys && typeof PublicKeyCredential !== "undefined") {
+\t\tconst pkc = PublicKeyCredential;
+\t\tif (typeof pkc.isConditionalMediationAvailable === "function") pkc.isConditionalMediationAvailable = () => Promise.resolve(false);
+\t\tif (typeof pkc.getClientCapabilities === "function") {
+\t\t\tconst originalCapabilities = pkc.getClientCapabilities;
+\t\t\tpkc.getClientCapabilities = async function() {
+\t\t\t\tconst capabilities = await originalCapabilities.call(pkc);
+\t\t\t\treturn {
+\t\t\t\t\t...capabilities,
+\t\t\t\t\thybridTransport: false,
+\t\t\t\t\tconditionalGet: false,
+\t\t\t\t\tconditionalCreate: false,
+\t\t\t\t\timmediateGet: false,
+\t\t\t\t\tpasskeyPlatformAuthenticator: Boolean(capabilities.userVerifyingPlatformAuthenticator)
+\t\t\t\t};
+\t\t\t};
+\t\t}
+\t}
 \tif (typeof CredentialsContainer === "undefined") return () => {};
 \tconst pending = /* @__PURE__ */ new Set();
 \tconst held = /* @__PURE__ */ new Set();
@@ -494,11 +505,17 @@ const passkeyNeedle = `function installBrowserPasskeyRequestWatch(report, mayAsk
 \tconst credentials = CredentialsContainer.prototype;
 \tcredentials.get = watch(credentials.get);
 \tcredentials.create = watch(credentials.create);
+\tif (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", () => {
+\t\tif (pending.size === 0) return;
+\t\tpending.clear();
+\t\theld.clear();
+\t\treport(false);
+\t});
 \treturn () => {
 \t\tfor (const controller of pending) controller.abort(cancelled());
 \t};
 }`;
-const passkeyReplacement = `function installBrowserPasskeyRequestWatch(_report, _mayAskSystem) {
+const passkeyReplacement = `function installBrowserPasskeyRequestWatch(_report, _mayAskSystem, _supportsSystemPasskeys) {
 \ttry {
 \t\tdelete window.PublicKeyCredential;
 \t} catch {}
@@ -521,16 +538,10 @@ if (passkeyMatches !== 1) {
 dialogs = dialogs.replace(passkeyNeedle, passkeyReplacement);
 syntaxCheck(dialogsRel, dialogs);
 
-// Write the patched unpacked quit chunk and update its header metadata.
-const quitBuf = Buffer.from(quitCode, 'utf8');
-fs.writeFileSync(quitDiskPath, quitBuf);
-quitEntry.size = quitBuf.length;
-if (quitEntry.integrity) quitEntry.integrity = integrityFor(quitBuf, quitEntry.integrity.blockSize);
-
-// Rebuild the packed payload section in header order, substituting only the two
-// patched packed files and leaving every unpacked entry verbatim (aside from
-// the quit chunk updated above).
+// Rebuild the packed payload section in header order, substituting only the
+// three patched packed files and leaving every unpacked entry verbatim.
 const replacements = new Map([
+  [startupRel, Buffer.from(startup, 'utf8')],
   [mainRel, Buffer.from(main, 'utf8')],
   [dialogsRel, Buffer.from(dialogs, 'utf8')],
 ]);

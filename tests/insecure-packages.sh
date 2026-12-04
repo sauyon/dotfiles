@@ -134,7 +134,7 @@ done
 # used; if a lock bump leaves none of them flagged, that is a failure telling you
 # to name a currently-flagged package, not a pass.
 canary=""
-for c in electron_39 electron_37 electron_35; do
+for c in electron_41 olm; do
   flagged=$(nix eval --json "$FLAKE#homeConfigurations.${hosts[0]}.pkgs" \
               --apply "p: ((p.$c.meta.knownVulnerabilities or [ ]) != [ ])" 2>/dev/null)
   if [ "$flagged" = "true" ]; then canary="$c"; break; fi
@@ -142,7 +142,7 @@ done
 
 if [ -z "$canary" ]; then
   fail "no canary is flagged insecure any more" \
-       "none of electron_39/electron_37/electron_35 has meta.knownVulnerabilities under this lock; the cases above cannot be trusted until a still-flagged package is named here"
+       "none of electron_41/olm has meta.knownVulnerabilities under this lock; the cases above cannot be trusted until a still-flagged package is named here"
 else
   # Through each host's OWN pkgs, so the config under test is home.nix's rather
   # than one this file invents. NIXPKGS_ALLOW_INSECURE is cleared because it would

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Generates the offline paper recipient for the dotfiles secrets (report A6.4,
-# A7 step 1) and writes it as ONE file that is both the printable sheet and a
-# working `SOPS_AGE_KEY_FILE`.
+# Generates the offline post-quantum paper recipient (ML-KEM-768 + X25519 via
+# `age-keygen -pq`, age v1.3+) for the dotfiles secrets (report A6.4, A7 step 1)
+# and writes it as ONE file that is both the printable sheet and a working
+# `SOPS_AGE_KEY_FILE`.
 #
 # That is not a convenience: age key files ignore `#` lines, so the recovery
 # procedure can live on the paper next to the key it applies to, and retyping
@@ -32,9 +33,17 @@ if [ -e "$out" ]; then
   echo "exists, refusing to overwrite: $out" >&2; exit 1
 fi
 
-if command -v age-keygen >/dev/null 2>&1; then keygen=age-keygen
+# Probe --version rather than taking `command -v` at face value: on hosts with
+# an unconfigured mise shim, `command -v age-keygen` succeeds on a wrapper that
+# exits 1 when invoked. Require -pq support (age >= 1.3.0), falling back to
+# nixpkgs#age otherwise.
+keygen=""
+if c=$(command -v age-keygen 2>/dev/null) \
+   && "$c" --version >/dev/null 2>&1 \
+   && "$c" --help 2>&1 | grep -q -- '-pq'; then
+  keygen="$c"
 else
-  d=$(nix build --no-link --print-out-paths nixpkgs#age) || { echo "need age-keygen" >&2; exit 1; }
+  d=$(nix build --no-link --print-out-paths nixpkgs#age) || { echo "need age-keygen >= 1.3.0 (nixpkgs#age)" >&2; exit 1; }
   keygen="$d/bin/age-keygen"
 fi
 
@@ -48,35 +57,36 @@ umask 077
 tmpd="$(mktemp -d "$dir/.paper-keygen.XXXXXX")"
 trap 'rm -rf "$tmpd"' EXIT
 
-# age-keygen writes the identity plus its own `# created:`/`# public key:`
-# comments. Keep those and prepend the procedure; the key line stays last so a
-# retyped sheet cannot end mid-key without being obvious.
-if ! err="$("$keygen" -o "$tmpd/key" 2>&1)"; then
-  printf '%s\n' "age-keygen failed: $err" >&2; exit 1
+# age-keygen -pq writes the compact 77-char AGE-SECRET-KEY-PQ-1... identity
+# plus its `# created:`/`# public key: age1pq1...` comments. Keep those and
+# prepend the procedure; the secret key line stays last so a retyped sheet
+# cannot end mid-key without being obvious.
+if ! err="$("$keygen" -pq -o "$tmpd/key" 2>&1)"; then
+  printf '%s\n' "age-keygen -pq failed: $err" >&2; exit 1
 fi
 recipient="$("$keygen" -y "$tmpd/key")"
 
 body="$(cat "$tmpd/key")"
 cat > "$tmpd/sheet" <<SHEET
 # ─────────────────────────────────────────────────────────────────────────────
-# DOTFILES SECRETS — OFFLINE PAPER RECOVERY KEY
+# DOTFILES SECRETS — OFFLINE POST-QUANTUM PAPER RECOVERY KEY
 #
+# Algorithm: ML-KEM-768 + X25519 (hybrid post-quantum, age v1.3+ / sops 3.13+).
 # Decrypts secrets.yaml in the dotfiles git repo, at any commit, forever. It
 # cannot be revoked and its use is not logged anywhere. Treat this sheet as the
 # secrets themselves.
 #
 # Generated: $(date -u '+%Y-%m-%d %H:%M:%SZ')  (UTC)
-# Recipient: $recipient
+# Recipient: ${recipient:0:24}... (${#recipient} chars; full public key below)
 #
 # TO RECOVER, on any machine, with no Google account and no network:
-#   1. Retype this whole sheet into a file, say paper.txt. The '#' lines are
-#      comments; copying them costs nothing and keeps these instructions with
-#      the key. Only the AGE-SECRET-KEY line has to be exact.
+#   1. Retype the AGE-SECRET-KEY-PQ-1... line at the bottom into a file, say
+#      paper.txt (77 characters — the '#' comment lines are optional).
 #   2. chmod 600 paper.txt
 #   3. git clone the dotfiles repo, then from its root:
 #        env -u GOOGLE_APPLICATION_CREDENTIALS -u GOOGLE_CREDENTIALS \\
 #          SOPS_AGE_KEY_FILE=paper.txt sops -d secrets.yaml
-#      sops is at nixpkgs#sops if it is not already installed.
+#      Requires sops >= 3.13 (nixpkgs#sops) for ML-KEM-768 + X25519 age keys.
 #
 # AFTER USING IT, or if the paper is ever lost: this key must be replaced, not
 # just removed. Generate a new one (install/wif/paper-keygen.sh), swap the

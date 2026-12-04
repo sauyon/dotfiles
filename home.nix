@@ -5169,6 +5169,11 @@ in
         };
         "yui mio meiko setsuna unzan ritsu mugi azusa" = private.endpoints.clusterSsh // {
           ForwardAgent = true;
+        } // lib.optionalAttrs isArchHost {
+          # Fail closed on our own NixOS cluster nodes: PQ-hybrid KEX only and
+          # PQ-hybrid/Ed25519 host keys only (no classical ECDH/DH, RSA, or NIST ECDSA).
+          KexAlgorithms = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com";
+          HostKeyAlgorithms = "ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519";
         };
         "testserver" = {
           HostName = "35.163.118.10";
@@ -5237,7 +5242,19 @@ in
         # topology the public repo does not carry, so the utsuho block lives
         # in dotfiles-private/waypipe.nix next to the waypipe pair that is
         # its consumer.
-      } // private.waypipe.sshSettings;
+      } // private.waypipe.sshSettings // lib.optionalAttrs isArchHost {
+        # Managed Arch hosts run OpenSSH 10.6+ (kyuusaku may run an older distro
+        # OpenSSH that rejects mlkem768/mldsa44 names, hence the isArchHost gate).
+        # Prefer PQ-hybrid KEX and drop NIST ECDH / legacy DH fallbacks; keep
+        # curve25519-sha256 fallback for external hosts (GitHub, Codeberg, AUR).
+        # Prepend ssh-mldsa44-ed25519 ahead of OpenSSH's default HostKeyAlgorithms
+        # and PubkeyAcceptedAlgorithms so PQ-capable peers negotiate it first.
+        "*" = {
+          KexAlgorithms = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org";
+          HostKeyAlgorithms = "^ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519";
+          PubkeyAcceptedAlgorithms = "^ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519";
+        };
+      };
     };
 
     starship = {

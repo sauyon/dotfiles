@@ -209,6 +209,18 @@ fi
 find etc/ -type d | while read -r d; do sudo mkdir -p "/${d}"; done
 find etc/ -type f | while read -r f; do sudo cp -v "${f}" "/${f}"; done
 
+# Ensure the PQ-hybrid SSH host key referenced by etc/ssh/sshd_config.d/05-pqc.conf
+# exists (without running `ssh-keygen -A`, which would regenerate deleted RSA/ECDSA
+# host keys), and reload sshd if it is already running (reload keeps active SSH
+# sessions alive).
+if [ ! -f /etc/ssh/ssh_host_mldsa44_ed25519_key ] \
+   && ssh -Q key 2>/dev/null | grep -qx 'ssh-mldsa44-ed25519'; then
+  sudo ssh-keygen -q -t mldsa44-ed25519 -N "" -f /etc/ssh/ssh_host_mldsa44_ed25519_key
+fi
+if systemctl is-active --quiet sshd.service; then
+  sudo sshd -t && sudo systemctl reload sshd.service
+fi
+
 # The Kon WireGuard profile is NOT under etc/, and the copy above is why: it
 # preserves this repo's 644, and NetworkManager ignores a keyfile carrying
 # secrets unless it is 600 and root-owned -- it would have been copied into

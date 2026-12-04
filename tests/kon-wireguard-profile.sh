@@ -88,6 +88,7 @@ LIVE
 # base64) so a case that greps for key material cannot pass by accident.
 FAKE_PRIV="aGVsbG8gdGhpcyBpcyBub3QgYSByZWFsIGtleSBva2F5MD0="
 FAKE_PEER="cGVlciBwdWJsaWMga2V5IGFsc28gbm90IHJlYWwgaGVyZTA9"
+FAKE_PSK="cHJlc2hhcmVkIGtleSBub3QgcmVhbCBvbmx5IGZvciB0ZXM="
 
 # ── the committed template carries no secrets ───────────────────────────────
 
@@ -101,6 +102,12 @@ if [ -f "$TEMPLATE" ] && grep -qE '^private-key=.+' "$TEMPLATE"; then
   report "template carries no private key" no "a populated private-key= line is committed"
 else
   report "template carries no private key" ok
+fi
+
+if [ -f "$TEMPLATE" ] && grep -qE '^preshared-key=.+' "$TEMPLATE"; then
+  report "template carries no preshared key" no "a populated preshared-key= line is committed"
+else
+  report "template carries no preshared key" ok
 fi
 
 # The endpoint is not the template's to name at all: its DNS name carries the
@@ -216,6 +223,33 @@ if printf '%s' "$out" | grep -qF "$FAKE_PRIV"; then
   report "the installer never prints the private key" no "the key appeared on stdout/stderr"
 else
   report "the installer never prints the private key" ok
+fi
+
+if grep -q '^preshared-key=' "$dest"; then
+  report "a live profile without a preshared key gets no preshared-key line" no "unexpected preshared-key line appeared"
+else
+  report "a live profile without a preshared key gets no preshared-key line" ok
+fi
+
+# ── optional preshared-key (PQ confidentiality) survives the install ─────────
+
+dest_psk="$D/live-psk.nmconnection"
+stage_live "$dest_psk" "$FAKE_PRIV" "$FAKE_PEER"
+sed -i "/^\[wireguard-peer\./a preshared-key=$FAKE_PSK" "$dest_psk"
+out_psk=$(install_wg_profile "$TEMPLATE" "$dest_psk" "$D/wg-endpoint" 2>&1); rc_psk=$?
+
+if [ "$rc_psk" -eq 0 ] \
+   && grep -qF "preshared-key=$FAKE_PSK" "$dest_psk" \
+   && grep -q '^preshared-key-flags=0$' "$dest_psk"; then
+  report "a live preshared key survives the install with flags=0" ok
+else
+  report "a live preshared key survives the install with flags=0" no "exit $rc_psk or preshared-key/flags missing"
+fi
+
+if printf '%s' "$out_psk" | grep -qF "$FAKE_PSK"; then
+  report "the installer never prints the preshared key" no "the preshared key appeared on stdout/stderr"
+else
+  report "the installer never prints the preshared key" ok
 fi
 
 # ── the destination must survive a failure, not be truncated by one ─────────

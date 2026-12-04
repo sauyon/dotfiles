@@ -96,14 +96,15 @@ else
   bad ".sops.yaml creation rule encrypts to host-key"$'\n'"      gcp_kms: $(echo "$rule_kms" | tr '\n' ' ')"
 fi
 
-# age X25519 recipients are bech32: "age1" plus 58 chars, and bech32 omits
-# 1/b/i/o to stay unambiguous when read off paper -- which is exactly how this
-# one will be read, so check the charset and not just the length.
+# age recipients are bech32 (omitting 1/b/i/o):
+#   - classical X25519:           "age1"   + 58 chars   (62 total)
+#   - PQ hybrid ML-KEM-768+X25519: "age1pq1" + 1952 chars (1959 total)
+# Check both charset and exact length so a truncated copy-paste fails loudly.
 nage=$(printf '%s' "$rule_age" | grep -c . || true)
 if [ "$nage" -lt 1 ]; then
   bad ".sops.yaml creation rule has an age recipient (the paper key)"
 else
-  bogus=$(printf '%s\n' "$rule_age" | grep -vc '^age1[02-9ac-hj-np-z]\{58\}$' || true)
+  bogus=$(printf '%s\n' "$rule_age" | grep -vcE '^(age1[02-9ac-hj-np-z]{58}|age1pq1[02-9ac-hj-np-z]{1952})$' || true)
   is ".sops.yaml's $nage age recipient(s) are well-formed" "$bogus" 0
 fi
 

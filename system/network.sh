@@ -11,9 +11,10 @@
 # Install a WireGuard keyfile, carrying the per-device values over from whatever
 # is already installed, plus the endpoint from a file.
 #
-# The repo owns every field except three, and none is committable: this
-# device's private key and the home server's public key (which is the
-# [wireguard-peer.*] section's name) are read back out of $dest; the endpoint
+# The repo owns every field except four, and none is committable: this
+# device's private key, the home server's public key (which is the
+# [wireguard-peer.*] section's name), and an optional per-peer preshared key
+# (for post-quantum confidentiality) are read back out of $dest; the endpoint
 # is <endpoint-file>, a one-line host:port maintained in dotfiles-private,
 # because its DNS name carries the home WAN address and this repo is public.
 #
@@ -35,10 +36,14 @@ install_wg_profile() { # install_wg_profile <template> <dest> <endpoint-file>
 
   # $dest is 600 root-owned in production, hence SUDO. Failure to read it is
   # indistinguishable here from "it has no key", and both land in the error
-  # below, which is the right outcome either way.
-  local priv peer endpoint
+  # below, which is the right outcome either way. preshared-key is optional:
+  # carried over when already configured on the host (for PQ session security),
+  # omitted when not yet provisioned on the peer.
+  local priv peer psk psk_flags endpoint
   priv=$(${SUDO-sudo} sed -n 's/^private-key=\(..*\)$/\1/p' "$dest" 2>/dev/null | head -n1)
   peer=$(${SUDO-sudo} sed -n 's/^\[wireguard-peer\.\(..*\)\]$/\1/p' "$dest" 2>/dev/null | head -n1)
+  psk=$(${SUDO-sudo} sed -n 's/^preshared-key=\(..*\)$/\1/p' "$dest" 2>/dev/null | head -n1)
+  psk_flags=$(${SUDO-sudo} sed -n 's/^preshared-key-flags=\(..*\)$/\1/p' "$dest" 2>/dev/null | head -n1)
 
   # First line of the endpoint file, nothing else: an operator's stray second
   # line must not silently become part of the value.
@@ -90,6 +95,10 @@ MSG
     if [ "$line" = '[wireguard]' ]; then
       rendered+="private-key=$priv"$'\n'
     fi
+    if [ -n "$psk" ] && [ "$line" = '[wireguard-peer.@PEER_PUBKEY@]' ]; then
+      rendered+="preshared-key=$psk"$'\n'
+      rendered+="preshared-key-flags=${psk_flags:-0}"$'\n'
+    fi
   done < "$template"
   rendered=${rendered//@WG_ENDPOINT@/$endpoint}
 
@@ -108,6 +117,13 @@ MSG
     *) echo "install_wg_profile: $template has no @PEER_PUBKEY@ placeholder; refusing to install" >&2
        return 1 ;;
   esac
+  if [ -n "$psk" ]; then
+    case $rendered in
+      *"preshared-key=$psk"*) ;;
+      *) echo "install_wg_profile: $template did not carry over preshared-key; refusing to install" >&2
+         return 1 ;;
+    esac
+  fi
   case $rendered in
     *@WG_ENDPOINT@*) echo "install_wg_profile: $template has no @WG_ENDPOINT@ placeholder; refusing to install" >&2
        return 1 ;;

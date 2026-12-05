@@ -11,6 +11,7 @@
   cloudflare-security-audit-skill,
   token-economizer,
   zen-browser,
+  rex,
   dotfiles-private,
   machine,
 
@@ -2181,6 +2182,16 @@ attr=$attr
             timeout = 10;
           } ];
         }
+        {
+          # Rex integration: inject the current Rex session/pane context on
+          # session start so Claude knows its $REX_BLOCK and session. No-op
+          # outside a Rex terminal; matches `rex skill setup --agent claude`.
+          hooks = [ {
+            type = "command";
+            command = "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'";
+            timeout = 5;
+          } ];
+        }
       ];
       # herdr integration: name this pane in the Agents panel after Claude's OSC
       # terminal title. Refreshed at turn start (UserPromptSubmit), during work
@@ -2450,7 +2461,7 @@ attr=$attr
   '';
 in
 {
-  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default ./antigravity.nix ./omp.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./zed.nix ./orca.nix ./gwscli.nix ];
+  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default ./antigravity.nix ./omp.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ];
 
   home.stateVersion = "26.05";
 
@@ -3788,6 +3799,7 @@ in
   nixpkgs.config.allowUnfree = true;
   _module.args.patchedNodejs_24 = patchedNodejs_24;
   _module.args.isCursorHost = isCursorHost;
+  _module.args.hostNssDir = hostNssDir;
 
   nixpkgs.overlays = [
     (final: prev: {

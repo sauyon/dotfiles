@@ -60,9 +60,16 @@
     zen-browser.url = "github:0xc000022070/zen-browser-flake";
     zen-browser.inputs.nixpkgs.follows = "nixpkgs";
     zen-browser.inputs.home-manager.follows = "home-manager";
+    # Rex — persistent terminal multiplexer by Superlogical. The channel URL
+    # redirects via `Link: rel="immutable"` to a versioned tarball, so
+    # flake.lock pins the immutable release URL; `nix flake update rex` moves
+    # to the newest stable release. Follows our nixpkgs so flake.lock does not
+    # pin a second copy.
+    rex.url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz";
+    rex.inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  outputs = { nixpkgs, home-manager, nix-darwin, sops-nix, walker, nixgl, drovr, beads, mattpocock-skills, cloudflare-security-audit-skill, token-economizer, zen-browser, ssh-oidc, dotfiles-private, ... }:
+  outputs = { nixpkgs, home-manager, nix-darwin, sops-nix, walker, nixgl, drovr, beads, mattpocock-skills, cloudflare-security-audit-skill, token-economizer, zen-browser, rex, ssh-oidc, dotfiles-private, ... }:
   let
     # Single overlay applied to every host's `pkgs`: `fj` (forgejo-cli) gets the
     # cross-process flock patch so a bare `fj whoami` can never race the
@@ -80,7 +87,7 @@
     mkHome = system: machine: home-manager.lib.homeManagerConfiguration {
       pkgs = (nixpkgs.legacyPackages.${system}.appendOverlays [ fjOverlay ]);
       extraSpecialArgs = {
-        inherit sops-nix walker nixgl drovr beads mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser machine;
+        inherit sops-nix walker nixgl drovr beads mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex machine;
         inherit dotfiles-private;
         inherit system;
       };

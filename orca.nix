@@ -31,10 +31,10 @@ let
   # A bump also regenerates nix/orca-{claude,cursor}-hooks.json (recipe in
   # nix/orca-agent-hooks-gen.ts); tests/orca-agent-hooks.sh holds it to this.
   pname = "orca";
-  version = "1.4.290";
+  version = "1.4.294";
   src = pkgs.fetchurl {
     url = "https://github.com/stablyai/orca/releases/download/v${version}/orca-linux.AppImage";
-    hash = "sha512-tgyMoWWKZ4efieZq6MEpYohWanJ8OPkSzFmMLSNOIu3hhyIlUfv7Ng/Np2bGY5rXllynycMXntUl4kdfpq8xIw==";
+    hash = "sha512-ARwdKwUPajZHHpCFpG8glYYjsLUepJLIxC0t+OWStpwybwOjKbDBDamhT45mkU9hM8PewczVaRTD4/IaBjG7Dg==";
   };
 
   # The AppImage's own tree, unsandboxed: its ELFs patched to store paths with
@@ -378,7 +378,7 @@ let
       const vm = require('vm');
       const desired = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
       const src = fs.readFileSync('main-runtime.js', 'utf8');
-      if (!src.includes('v=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
+      if (!src.includes('=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(')) {
         throw new Error('loadInternal is not wired to __applyNixOrcaSettings');
       }
       const marker = '/* orca: declarative profile settings (nix/orca-menu-accelerators.js) */';
@@ -581,8 +581,8 @@ let
     name = "orca-skills-${rev}";
     owner = "stablyai";
     repo = "orca";
-    rev = "5c2e28d1e17ae3f61c89ba78c667e685485e3dab";
-    hash = "sha256-SmFqDe6aBSADjpM0/c/dx5PD060tdp6Ol0w/uQKFT/g=";
+    rev = "da592e06dd8230636db21764c6914c3f3078da48";
+    hash = "sha256-5Q/Oi0+gjgaN5OcbNoBvD8KkVmr17j212KXqZmhR8co=";
   };
   orcaSkills = [
     "orca-cli" "orchestration" "orca-computer-use" "orca-per-workspace-env"

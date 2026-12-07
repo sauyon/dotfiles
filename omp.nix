@@ -56,6 +56,44 @@ let
         (model "qwen/qwen3.8-27b" 262144 true)
       ];
     };
+
+    # Local Qwen4-35B-A3B Uncensored (dealignai Q6_K + MTP + mmproj) served on
+    # fujiwara via llama.cpp Vulkan behind cloudflared at ai.ko.ag.
+    #
+    # Probed 2026-12-07 against llama-server b13042:
+    #   - contextWindow = 65536 (n_ctx_slot = 65536 across --parallel 5).
+    #   - OpenRouter `reasoning: {effort}` and top-level `enable_thinking: false`
+    #     are ignored by Qwen4's chat template on llama-server; top-level
+    #     `reasoning_effort` (`thinkingFormat = "openai"`) toggles thinking off
+    #     with `"none"` and steers depth with `"low"`, `"high"`, or `"xhigh"`.
+    #   - Sending `"minimal"`, `"medium"`, or `"max"` 400s from the template, so
+    #     `reasoningEffortMap` maps all six omp tiers onto the three accepted ones.
+    providers.ko-ag = {
+      baseUrl = "https://ai.ko.ag/v1";
+      api = "openai-completions";
+      apiKey = "!${pkgs.coreutils}/bin/cat ${config.home.homeDirectory}/.config/llama-qwen4/api-key";
+      models = [
+        {
+          id = "qwen4-35b-a3b-uncensored";
+          contextWindow = 65536;
+          reasoning = true;
+          input = [ "text" "image" ];
+          compat = {
+            thinkingFormat = "openai";
+            supportsReasoningEffort = true;
+            reasoningContentField = "reasoning_content";
+            reasoningEffortMap = {
+              minimal = "low";
+              low = "low";
+              medium = "high";
+              high = "high";
+              xhigh = "xhigh";
+              max = "xhigh";
+            };
+          };
+        }
+      ];
+    };
   };
 
   # JSON is valid YAML.

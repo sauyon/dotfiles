@@ -2494,6 +2494,12 @@ in
       mode = "0600";
     };
 
+    # ── Local Qwen4 llama-server via ai.ko.ag (omp) ────────────────────────────
+    qwen4ApiKey = {
+      path = "${config.home.homeDirectory}/.config/llama-qwen4/api-key";
+      mode = "0600";
+    };
+
     # ── UniFi API key (unifi-mcp-server) ───────────────────────────────────────
     unifiApiKey = {
       path = "${config.home.homeDirectory}/.config/unifi/api-key";

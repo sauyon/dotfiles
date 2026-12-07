@@ -1,0 +1,4 @@
+mode=tests
+hosts=utsuho fujiwara shiori chiyari kyuusaku mari
+tests=tests/brotli-cve-2026-111497.sh tests/orca-cli-skills.sh
+attr=

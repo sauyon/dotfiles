@@ -53,27 +53,6 @@
         "url": "https://forge.ko.ag/sauyon/dotfiles-private.git"
       }
     },
-    "drovr": {
-      "inputs": {
-        "flake-utils": "flake-utils",
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1795951920,
-        "narHash": "sha256-5V6W8+P1wXR0fE/JqIv7ou8v1xXrMSLeXI5T1wIJ2Sg=",
-        "ref": "refs/heads/main",
-        "rev": "f4b27ee64c51eca984cdae14ae1038b61e00209d",
-        "revCount": 1332,
-        "type": "git",
-        "url": "https://forge.ko.ag/drovr/drovr.git"
-      },
-      "original": {
-        "type": "git",
-        "url": "https://forge.ko.ag/drovr/drovr.git"
-      }
-    },
     "elephant": {
       "inputs": {
         "nixpkgs": [
@@ -102,25 +81,6 @@
     "flake-utils": {
       "inputs": {
         "systems": "systems"
-      },
-      "locked": {
-        "lastModified": 1731533236,
-        "narHash": "sha256-l0KFg5HjrsfsO/JpG+r7fRrqm12kzFHyUHqHCVpMMbI=",
-        "owner": "numtide",
-        "repo": "flake-utils",
-        "rev": "11707dc2f618dd54ca8739b309ec4fc024de578b",
-        "type": "github"
-      },
-      "original": {
-        "owner": "numtide",
-        "repo": "flake-utils",
-        "rev": "11707dc2f618dd54ca8739b309ec4fc024de578b",
-        "type": "github"
-      }
-    },
-    "flake-utils_2": {
-      "inputs": {
-        "systems": "systems_2"
       },
       "locked": {
         "lastModified": 1731533236,
@@ -194,7 +154,7 @@
     },
     "nixgl": {
       "inputs": {
-        "flake-utils": "flake-utils_2",
+        "flake-utils": "flake-utils",
         "nixpkgs": [
           "nixpkgs"
         ]
@@ -283,7 +243,6 @@
         "beads": "beads",
         "cloudflare-security-audit-skill": "cloudflare-security-audit-skill",
         "dotfiles-private": "dotfiles-private",
-        "drovr": "drovr",
         "home-manager": "home-manager",
         "mattpocock-skills": "mattpocock-skills",
         "nix-darwin": "nix-darwin",
@@ -352,21 +311,6 @@
     },
     "systems_2": {
       "locked": {
-        "lastModified": 1681028828,
-        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
-        "owner": "nix-systems",
-        "repo": "default",
-        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nix-systems",
-        "repo": "default",
-        "type": "github"
-      }
-    },
-    "systems_3": {
-      "locked": {
         "lastModified": 1689347949,
         "narHash": "sha256-12tWmuL2zgBgZkdoB6qXZsgJEH9LR3oUgpaQq2RbI80=",
         "owner": "nix-systems",
@@ -400,7 +344,7 @@
       "inputs": {
         "elephant": "elephant",
         "nixpkgs": "nixpkgs_3",
-        "systems": "systems_3"
+        "systems": "systems_2"
       },
       "locked": {
         "lastModified": 1791441924,

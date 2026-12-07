@@ -3,18 +3,15 @@
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   isServeHost = !isDarwin && (machine.orca-serve or false);
-  # The address Orca advertises to pairing clients: the LAN address drovr's
-  # serve_host uses on this box (home.nix) — the phone client is not on the
-  # tailnet, and the address is topology this public repo does not carry, so
-  # it reads from dotfiles-private (endpoints.nix: serveHosts.fujiwara, the
-  # same value home.nix's drovr block emits; imported here directly because
-  # a home-manager module gets no `private.*` from home.nix's let, the same
-  # trade flake.nix's darwin config makes for wifAudience). orcad itself
-  # binds 0.0.0.0, so the LAN can already attempt pairing; unlike drovr,
-  # pairing needs the code and every grant is revocable, which is the
-  # exposure drovr's no-auth note there accepts and this has more defense
-  # against. A tailnet-only advertisement is the stricter posture if every
-  # client is on the overlay.
+  # The address Orca advertises to pairing clients: the LAN address from
+  # dotfiles-private (endpoints.nix: serveHosts.fujiwara) for phone clients
+  # that are not on the tailnet. The address is topology this public repo does
+  # not carry, imported here directly because a home-manager module gets no
+  # `private.*` from home.nix's let (the same trade flake.nix's darwin config
+  # makes for wifAudience). orcad itself binds 0.0.0.0, so the LAN can already
+  # attempt pairing, which needs the pairing code and issues revocable grants.
+  # A tailnet-only advertisement is the stricter posture if every client is on
+  # the overlay.
   pairingAddress = (import "${dotfiles-private}/endpoints.nix").serveHosts.fujiwara;
 
   isDesktop = machine.gui or true;

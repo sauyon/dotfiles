@@ -2,7 +2,7 @@
 
 let
   # Providers and models for omp (oh-my-pi, https://omp.sh), the interactive
-  # coding agent, and drovr's review agent ([agents.omp] in home.nix).
+  # coding agent.
   #
   # Modular's own `setup-mcloud.py` is the upstream for this list, with two
   # deliberate differences:

@@ -5,7 +5,6 @@
   sops-nix,
   walker,
   nixgl,
-  drovr,
   beads,
   mattpocock-skills,
   cloudflare-security-audit-skill,
@@ -26,8 +25,7 @@ let
   # Orca (orca.nix). Where it is installed it owns agent worktrees — the GUI
   # app on a desktop, or the `orca serve` runtime (machine.orca-serve) on a
   # headless host, whose remote terminals run agents in the same
-  # ~/orca/workspaces trees; elsewhere drovr keeps its own .drovr/wt/<run>
-  # ones. hasOrca stays the drovr gate below for exactly that reason.
+  # ~/orca/workspaces trees.
   hasOrca = !isDarwin && (isDesktop || (machine.orca-serve or false));
   gpu = machine.gpu or null;
 
@@ -399,17 +397,6 @@ let
   patchedNodejs_24 = pkgs.callPackage (pkgs.path + "/pkgs/development/web/nodejs/symlink.nix") {
     nodejs-slim = patchedNodejsSlim_24;
   };
-
-  # drovr — Rust CLI, buildRustPackage on all unix systems; pairs with herdr.
-  # These two RunIdentity tests collide on ext4: same-path recreate reuses the
-  # inode, and btime is tick-granular, so (dev, ino, born) repeats. Real drovr
-  # bug, not just flake — drop the skip once RunIdentity stops trusting stat.
-  drovr-pkg = drovr.packages.${system}.default.overrideAttrs (old: {
-    checkFlags = (old.checkFlags or [ ]) ++ [
-      "--skip=review::tests::a_recreated_run_is_a_different_identity"
-      "--skip=review::tests::an_identity_learned_late_is_adopted_rather_than_left_unknown"
-    ];
-  });
 
   # kcs — kube config switch helper; `zsh.nix` runs `kcs init`. Not in nixpkgs.
   kcs = pkgs.buildGoModule rec {
@@ -2031,9 +2018,9 @@ attr=$attr
             # goes wrong: the tree moves under the agent while it reads, HEAD
             # advances past the commit it is reviewing, and a test count gets
             # reported about a state nobody has any more. Orca (where installed)
-            # gives every task its own worktree, and elsewhere drovr gives each
-            # `drovr new` run one -- but only work started that way lands in
-            # one; inline work in the primary checkout binds to nothing.
+            # gives every task its own worktree, and EnterWorktree creates one
+            # under .claude/worktrees elsewhere -- inline work in the primary
+            # checkout binds to nothing.
             #
             # Detection is structural, not by path: a LINKED worktree has .git
             # as a file pointing at the real gitdir, the primary checkout has a
@@ -2091,21 +2078,15 @@ attr=$attr
               case "$br" in main|master) ;; *) exit 0 ;; esac
               # The way out is decided from facts here, not described in prose
               # for the agent to work out. A session whose cwd is already in a
-              # linked worktree of this repo is pointed at the same file there.
-              # Anyone else in a drovr run asks drovr where the run's worktree is
-              # and enters the worktree of this repo, other than the primary,
-              # that the path is inside -- which covers .drovr/wt, Orca
-              # worktrees, a --dir subdirectory and --no-worktree alike. A path
-              # in the primary itself is a run nothing isolates; one in another
-              # repo is a run this file does not belong to. A file path that
-              # reaches the primary only through `..` is not mapped. Everyone
-              # else makes one: an Orca worktree where Orca is installed (the
-              # repo named, since outside an Orca terminal there is nothing to
-              # infer it from), EnterWorktree's own .claude/worktrees (globally
-              # gitignored) elsewhere, or as the fallback when the orca command
-              # fails, say with the app not running -- never a bare `git worktree
-              # add`, which an agent puts inside the repo, leaving an untracked
-              # dir that makes hms refuse.
+              # linked worktree of this repo is pointed at the same file there
+              # (a file path that reaches the primary only through `..` is not
+              # mapped). Everyone else makes one: an Orca worktree where Orca is
+              # installed (the repo named, since outside an Orca terminal there
+              # is nothing to infer it from), EnterWorktree's own
+              # .claude/worktrees (globally gitignored) elsewhere, or as the
+              # fallback when the orca command fails, say with the app not
+              # running -- never a bare `git worktree add`, which an agent puts
+              # inside the repo, leaving an untracked dir that makes hms refuse.
               here=$(j '.cwd // empty')
               wt=""
               if [ -n "$here" ] && [ -d "$here" ]; then
@@ -2123,7 +2104,7 @@ attr=$attr
               cwd=$here
               [ -n "$cwd" ] || cwd="<this directory>"
               [ -n "$CLAUDE_PROJECT_DIR" ] && cwd=$CLAUDE_PROJECT_DIR
-              ${pkgs.jq}/bin/jq -nc --arg r "$root" --arg f "$f" --arg s "$sid" --arg c "$cwd" --arg w "$wt" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: ("This is the primary checkout of " + $r + " on its default branch. " + (if $w != "" and ($f | startswith($r + "/")) then "Your session is already in a worktree of this repo, " + $w + ": edit " + $w + "/" + ($f | ltrimstr($r + "/")) + " there instead." else "If you are in a drovr run, as its driver or a phase agent: run `drovr path <run>`. If that path is inside a worktree of this repo other than " + $r + " (see `git -C " + $r + " worktree list`), EnterWorktree on that worktree. If it is in " + $r + " itself, the run is not isolated: stop and report that it must be relaunched from a worktree. If it is anywhere else, or `drovr path` fails, this file is not your run" + "\u0027" + "s to edit: leave it and say so. If you are not in a drovr run, work in a worktree: " + ${if hasOrca then ''"run `orca worktree create --repo path:" + $r + " --name <task> --no-parent --json` and EnterWorktree on the worktree path in its JSON output. If that command fails, EnterWorktree with a name creates one under .claude/worktrees."'' else ''"EnterWorktree with a name creates one under .claude/worktrees."''} + " EnterWorktree on an existing worktree works too. For a genuine one-line fix you will finish and commit yourself, outside a drovr run, ask the user to relaunch this session with `cd " + $c + " && CLAUDE_ALLOW_MAIN_EDIT=1 claude --resume " + $s + "`, which lifts this guard for that whole session." end) + " You cannot set CLAUDE_ALLOW_MAIN_EDIT yourself, and must not route around this guard through Bash.")}}'
+              ${pkgs.jq}/bin/jq -nc --arg r "$root" --arg f "$f" --arg s "$sid" --arg c "$cwd" --arg w "$wt" '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: ("This is the primary checkout of " + $r + " on its default branch. " + (if $w != "" and ($f | startswith($r + "/")) then "Your session is already in a worktree of this repo, " + $w + ": edit " + $w + "/" + ($f | ltrimstr($r + "/")) + " there instead." else "Work in a worktree: " + ${if hasOrca then ''"run `orca worktree create --repo path:" + $r + " --name <task> --no-parent --json` and EnterWorktree on the worktree path in its JSON output. If that command fails, EnterWorktree with a name creates one under .claude/worktrees."'' else ''"EnterWorktree with a name creates one under .claude/worktrees."''} + " EnterWorktree on an existing worktree works too. For a genuine one-line fix you will finish and commit yourself, ask the user to relaunch this session with `cd " + $c + " && CLAUDE_ALLOW_MAIN_EDIT=1 claude --resume " + $s + "`, which lifts this guard for that whole session." end) + " You cannot set CLAUDE_ALLOW_MAIN_EDIT yourself, and must not route around this guard through Bash.")}}'
             '';
           } ];
         }
@@ -2317,33 +2298,20 @@ attr=$attr
         # prefix match admits `cd <prefix>/../..`, and only the classifier can
         # be told to refuse a `..` segment.
         "Changing directory into an Orca worktree is ALLOWED: a `cd` whose target path is under `${config.home.homeDirectory}/orca/workspaces/`, with no `..` segment (for example `cd ${config.home.homeDirectory}/orca/workspaces/dotfiles/some-task`). Judge any command chained after the `cd` on its own merits — this rule covers the directory change only."
-      ] ++ lib.optional (!hasOrca)
-        # No Orca here, so drovr still isolates runs in <repo>/.drovr/wt/<run>
-        # (see the drovr config below): the same navigation, inside the repo,
-        # and a path that varies by repo mid-string, which no Bash rule matches.
-        "Changing directory into a drovr worktree is ALLOWED: a `cd` whose target path contains `/.drovr/wt/`, with no `..` segment (for example `cd ${config.home.homeDirectory}/devel/dotfiles/.drovr/wt/some-run`). Judge any command chained after the `cd` on its own merits — this rule covers the directory change only.";
+      ];
       environment = claudeAutoModeEnvShared ++ private.claudeAutoModeEnvByHost;
     };
     # Declare marketplaces here instead of shelling out to `claude plugin
     # marketplace add` at activation: Claude Code registers every entry into
     # <config dir>/plugins/known_marketplaces.json on startup, overwriting a
-    # stale same-name entry from this source. This makes the drovr pin
-    # self-correcting on the first launch after a flake.lock bump, rather than
-    # only for the ambient CLAUDE_CONFIG_DIR during the switch. See
+    # stale same-name entry from this source. This makes pinned directory
+    # marketplaces self-correcting on the first launch after a flake.lock bump,
+    # rather than only for the ambient CLAUDE_CONFIG_DIR during the switch. See
     # https://code.claude.com/docs/en/plugin-marketplaces.
-    #
-    # drovr is pinned to the flake.lock'd source tree (its repo root, with
-    # skills/ hooks/ .claude-plugin/) rather than cloned from the GitHub default
-    # branch: an anonymous clone can race a fresh push and land on a stale commit
-    # predating hooks/, silently dropping the SessionStart reflex.
     extraKnownMarketplaces = {
       claude-plugins-official.source = {
         source = "github";
         repo = "anthropics/claude-plugins-official";
-      };
-      drovr.source = {
-        source = "directory";
-        path = drovr.outPath;
       };
       tokeneconomizer.source = {
         source = "directory";
@@ -2357,7 +2325,6 @@ attr=$attr
       "pyright-lsp@claude-plugins-official" = true;
       "code-simplifier@claude-plugins-official" = true;
       "ralph-loop@claude-plugins-official" = true;
-      "drovr@drovr" = true;
       "tokeneconomizer@tokeneconomizer" = true;
     };
     # TokenEconomizer's hooks need Python 3.10+ and, with none on the hook's
@@ -2604,19 +2571,6 @@ in
   # `nix flake update cloudflare-security-audit-skill` to bump.
   home.file.".claude/skills/security-audit".source =
     "${cloudflare-security-audit-skill}/skills/security-audit";
-
-  # Cursor discovers SKILL.md files recursively and follows directory symlinks.
-  # Expose the same pinned drovr skills that Claude loads through its plugin.
-  home.file.".cursor/skills/drovr" = lib.mkIf isCursorHost {
-    source = "${drovr-pkg}/share/drovr/skills";
-  };
-
-  # The drovr marketplace source tree at the locked rev, as a stable GC-rooted
-  # path: the plugin's repo root (skills/, hooks/, .claude-plugin/). Claude is
-  # pointed here by `extraKnownMarketplaces` above; this symlink is the
-  # human-legible handle on the same path (and a `claude plugin marketplace add`
-  # target for a non-nix profile). Bump the pin = bump flake.lock.
-  home.file.".local/share/drovr-marketplace".source = drovr.outPath;
 
   # ── Shared agent slash commands (claude / cursor) ──────────────────────────
   # explain-diff prompt by Geoffrey Litt, from
@@ -2985,175 +2939,6 @@ in
 
   # ── Herdr ───────────────────────────────────────────────────────────────────
   xdg.configFile."herdr/config.toml".source = ./home/herdr/config.toml;
-
-  # ── drovr ───────────────────────────────────────────────────────────────────
-  # Review panel runs on omp, at the model pinned in [agents.omp] below.
-  # serve_host: the review server has NO auth, so whatever can reach it reads
-  # every run and can answer its asks. Network location is the only thing
-  # standing in for authentication, which is why the bind address is a decision
-  # and not a detail.
-  #
-  # fujiwara is on the LAN address as of 2026-10-12, by explicit instruction, to
-  # keep the tailnet IP out of the URL. What that accepts, stated once so it is
-  # not rediscovered: the panel answers unauthenticated to its whole segment
-  # (dotfiles-private names the range), and to every pod in the cluster, which
-  # routes to the node address. A source-IP allowlist cannot narrow that --
-  # cilium masquerades pod traffic to the node address, so a pod on meiko
-  # arrives as that node's own address, inside any sane "my LAN" range. An
-  # earlier nftables allowlist did work and was still deleted (`0cce01d`) for
-  # exactly this reason.
-  #
-  # The bind that needs no trust in the network is loopback reached over
-  # `ssh -L 8791:localhost:8791`. For a device that can run neither
-  # that nor Tailscale, the answer is drovr's `serve_public_host` behind a proxy
-  # that authenticates -- never a wider bind and another allowlist.
-  # worktree: per host. Where Orca is installed (GUI Linux, orca.nix) it is
-  # false and isolation is Orca's job: a run edits the checkout it was launched
-  # from (or its --dir), and that checkout is an Orca worktree
-  # (~/orca/workspaces/<repo>/<task>, its own branch), so a run in flight still
-  # leaves the primary checkout free. That is what drovr's own worktrees are
-  # for: an agent editing main while the tree moved under it read stale files
-  # and reported a test count from a tree that no longer existed. A nested
-  # .drovr/wt/<run> inside an Orca worktree is one Orca cannot see. One run per
-  # Orca worktree: two runs launched from the same one share its tree.
-  # Launched from the primary checkout instead, nothing isolates a run there:
-  # the main-edit guard above stops only Claude's Edit/Write/NotebookEdit tools
-  # -- not Bash writes, not other agents -- and an agent of such a run that it
-  # refuses finds `drovr path` inside no worktree but the primary, so it is
-  # told to stop and report that the run needs relaunching from one: moving the
-  # agent would leave the run's recorded project dir on the primary checkout.
-  # On darwin and headless hosts there is no Orca, so drovr keeps its own
-  # .drovr/wt/<run> worktrees, `--no-worktree` per run. Either way the flag
-  # overrides the key for one run: `drovr new --worktree` still isolates one
-  # where the key is false.
-  # force: drovr rewrites this path itself — it replaces the symlink with a real
-  # file and reserializes only the keys it knows, which is how a key went
-  # missing on 2026-09-01 and how switch started aborting at checkLinkTargets.
-  # Nothing in here is a secret or runtime state, so let the generation win
-  # every time rather than hand-deleting the file each switch. The guarantee is
-  # per-switch, not continuous: between switches drovr still owns the file.
-  xdg.configFile."drovr/config.toml" = let
-    # JSON is valid YAML; omp's --config takes a config.yml-shaped overlay.
-    ompReviewerOverlay = pkgs.writeText "omp-reviewer-overlay.yml" (builtins.toJSON {
-      disabledProviders = [
-        "agent-plugins" "agents" "claude" "claude-plugins" "cline" "codex"
-        "cursor" "custom-context" "gemini" "github" "mcp-json" "omp-plugins"
-        "opencode" "skillshare" "ssh-config" "ssh-json" "vscode" "windsurf"
-      ];
-      mcp.enableProjectConfig = false;
-    });
-    # omp's own launcher is `exec bun cli.js`, run in the checkout under
-    # review -- so bun reads that checkout's bunfig.toml (whose `preload`
-    # runs arbitrary code before omp starts) and autoloads its .env files.
-    # This launches the same bun on the same cli.js with both shut off. The
-    # flags go in BUN_OPTIONS as well as on the command line because omp
-    # spawns worker processes (`bun cli.js <worker>`, in the same cwd) that
-    # would otherwise read both again; bun applies BUN_OPTIONS to every
-    # invocation that inherits it. Both paths are read out of omp's launcher
-    # rather than restated, and the build fails if it changes shape.
-    ompReviewer = pkgs.runCommand "omp-reviewer" { } ''
-      launcher=${pkgs.omp}/bin/omp
-      bun=$(grep -oE '/nix/store/[^" ]+/bin/bun' "$launcher" | head -n1)
-      cli=$(grep -oE '/nix/store/[^" ]+/dist/cli\.js' "$launcher" | head -n1)
-      [ -x "$bun" ] && [ -f "$cli" ] || { echo "omp launcher changed shape: $launcher" >&2; exit 1; }
-      mkdir -p $out/bin
-      : > $out/bunfig.toml
-      cat > $out/bin/omp-reviewer <<EOF
-      #!${pkgs.runtimeShell}
-      export BUN_OPTIONS="--no-env-file --config=$out/bunfig.toml"
-      exec $bun --no-env-file --config=$out/bunfig.toml $cli "\$@"
-      EOF
-      chmod +x $out/bin/omp-reviewer
-    '';
-  in {
-    force = true;
-    text = ''
-      # omp is not a drovr built-in; [agents.omp] at the end of this file
-      # defines it. Its findings channel is the same generated TypeScript
-      # extension drovr writes for pi (cli/src/pi_extension.rs upstream): omp
-      # is a pi fork and loads it unchanged, probed 2026-11-02 on omp 18.12.2 and 18.13.1.
-      #
-      review_agent = "omp"
-      worktree = ${lib.boolToString (!hasOrca)}
-    '' + lib.optionalString (hostname == "fujiwara" || hostname == "utsuho") ''
-      # The bind address is a decision, not a detail: this server has no
-      # auth, so whatever can reach it reads every run (the full reasoning is
-      # the drovr block above home.nix emits this from). Which interface each
-      # host binds is topology, so the value comes from dotfiles-private
-      # (endpoints.serveHosts); the tailnet-only bind it names in its own
-      # comment is the stricter posture.
-      serve_host = ${builtins.toJSON private.endpoints.serveHosts.${hostname}}
-    '' + ''
-      # Reviews run on gemma, pinned explicitly rather than left to omp's own
-      # default (glm-5.3, see omp.nix) so this file says which model reviewed.
-      # LAST in the file because a TOML table swallows every key after it —
-      # the top-level settings above have to be emitted first.
-      #
-      # gemma returns a panel in seconds rather than minutes. That is the model
-      # being fast, not a reviewer skipping the diff — read the findings, not
-      # the wall clock. The delivery floor that used to reject exactly this is
-      # gone (drovr f016dcc); it could not tell "did not read" from "reads
-      # quickly" and so refused every review on a fast backend.
-      #
-      # glm-5.3 was tried instead and does not DELIVER: measured 2026-09-02 on
-      # a 278-line diff, four fresh iterations, sixteen reviewers, every one
-      # provably started (pi extension loaded, seed delivered), worked 8-25
-      # minutes, then exited without ever calling `submit_findings`. 0 of 4
-      # angles, four times running.
-      #
-      # The read-only stance. omp has no `--no-approve` project-trust guard,
-      # and `--tools` does NOT bound it: omp still runs a checkout's
-      # .claude/tools/*.ts, .mcp.json servers and the like, and enables their
-      # tools whatever `--tools` lists (probed 2026-11-02 on 18.12.2 with a
-      # planted tool and MCP server; tests/omp-reviewer-stance.sh). So the
-      # untrusted checkout is shut out at the source: the --config overlay
-      # disables every discovery provider but `native` (.omp, renamed aside
-      # by readonly_displace), `agents-md` and `claude-md` (instruction text,
-      # no code), and turns project MCP config off. Extension and skill
-      # discovery are off by flag. omp has no `ls` tool and no usable `find`;
-      # `glob` covers both, and `--tools` rejects an unknown name at startup.
-      # The approval mode is pinned rather than inherited, since a reviewer
-      # parked on an approval prompt has nobody to answer it.
-      #
-      # `command` is a wrapper that keeps bun, and omp's bun workers, off
-      # the checkout's bunfig.toml and .env* (ompReviewer above).
-      #
-      # RESIDUAL RISK, accepted 2026-11-02: omp reads project settings
-      # (.claude/settings.json, .cursor/, opencode.json and cousins) BEFORE
-      # disabledProviders applies, and some keys there name commands omp
-      # runs (images.urls.command, when the reviewer reads an image). It also
-      # loads the checkout's .env into its own environment, no flag to stop
-      # it. The only lever drovr offers is readonly_displace, which RENAMES
-      # those paths and never puts them back (code_review.rs, "It does not
-      # restore") -- fine for dirs nobody commits, but .claude, .cursor and
-      # .env are commonly tracked or load-bearing, and renaming them would
-      # dirty every reviewed tree, this repo's included. So only the rarely
-      # committed dirs are displaced -- not .codex either, now that codex is
-      # installed here and its project dirs are real.
-      #
-      # `--thinking max`: the reviewer runs gemma, which ignores the level
-      # (measured 2026-11-23: ~318 reasoning tokens at low/medium/high/max
-      # alike, 0 with no reasoning field -- on/off only), so this pin is
-      # inert today and exists so a future review_model switch to glm-5.3
-      # lands on its deep-reasoning tier rather than omp's high default.
-      # glm-5.3's own levels are real (same probe: ~8/12/419 reasoning
-      # tokens at low/high/max), which is why the pin says max and not
-      # medium: medium maps to high on the wire, and the 2026-11-22
-      # medium compromise predates knowing the levels bind at all.
-      # tests/omp-reviewer-stance.sh plants what this stance does keep out.
-      [agents.omp]
-      command = "${ompReviewer}/bin/omp-reviewer"
-      readonly_flag = "--tools read,grep,glob,submit_findings --no-extensions --no-skills --no-lsp --approval-mode=yolo --thinking max --config ${ompReviewerOverlay}"
-      readonly_displace = [".omp", ".gemini", ".opencode"]
-      system_prompt_flag = "--append-system-prompt"
-      model_flag = "--model"
-      review_model = "modular/google/gemma-4-31b-it"
-
-      [agents.omp.mcp]
-      mechanism = "generated-module"
-      flag = "--extension"
-    '';
-  };
 
   # ── forgejo-cli (fj) ────────────────────────────────────────────────────────
   # Only the client-id table is declarative — it is a public-client PKCE ID, not
@@ -3635,7 +3420,6 @@ in
       tree-sitter-tsx
       tree-sitter-typescript
     ]))
-    drovr-pkg
   ]) ++ lib.optionals (!isDarwin) [
     # The rest of the network tools (see the list above). macOS answers route,
     # ifconfig, netstat, arp, traceroute and nc natively, and none of these four

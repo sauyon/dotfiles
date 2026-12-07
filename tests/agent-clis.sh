@@ -1,18 +1,12 @@
 #!/usr/bin/env bash
-# Cases for which coding-agent CLIs land on which hosts, and for the agent
-# drovr's review panel runs on.
+# Cases for which coding-agent CLIs land on which hosts:
 #
 #   * codex is on every host (programs.codex), with a writable config: codex
 #     records project trust in ~/.codex/config.toml itself.
 #   * agy is on every host (antigravity.nix, programs.antigravity-cli):
 #     Orca's terminal tab launches it from PATH and its Antigravity chat reads
 #     the settings.json the module seeds.
-#   * drovr reviews on omp, through an [agents.omp] entry. drovr has no omp
-#     built-in, so review_agent = "omp" without the table fails at launch.
-#     The file is PARSED (builtins.fromTOML) on every host, not grepped: an
-#     unquoted serve_host once made it unloadable on exactly the two hosts
-#     that set one, and a grep reads past that. What the reviewer's stance
-#     actually keeps out is tests/omp-reviewer-stance.sh's job.
+#   * cursor-agent (package, ~/.cursor/*, worker unit) is utsuho-only.
 #
 # Evaluation only (--max-jobs 0): this never builds a derivation. An optional
 # first argument is the flake ref to test (default: this checkout), so the same
@@ -65,25 +59,5 @@ done
 mut=$(ev shiori programs.codex.mutableSettings 'b: if b then "true" else "false"' 2>/dev/null)
 if [ "$mut" = true ]; then ok "codex config is writable (mutableSettings)"
 else bad "codex mutableSettings: want true, got ${mut:-<unset>}"; fi
-
-# One line per host: what the parsed file says, or "unparseable". The text
-# references the overlay's store path, which fromTOML refuses; the context is
-# what it objects to, not the TOML, so it is dropped first.
-probe='f: let c = builtins.fromTOML (builtins.unsafeDiscardStringContext f."drovr/config.toml".text); o = c.agents.omp or {}; in
-  "${c.review_agent or "-"} ${o.mcp.mechanism or "-"} ${o.mcp.flag or "-"} "
-  + (if builtins.match ".*--tools [^ ]*submit_findings.* --thinking max .*--config /nix/store/.*" (o.readonly_flag or "") != null then "stance" else "-")
-  + " " + builtins.concatStringsSep "," (o.readonly_displace or [])'
-# readonly_displace is pinned exactly: drovr renames each entry aside and never
-# puts it back, so a commonly tracked path here (.claude, .cursor, .env) would
-# dirty every reviewed tree. home.nix says why the list stops where it does.
-want_drovr="omp generated-module --extension stance .omp,.gemini,.opencode"
-for host in $hosts; do
-  got=$(ev "$host" xdg.configFile "$probe" 2>/dev/null) || got=unparseable
-  if [ "$got" = "$want_drovr" ]; then
-    ok "$host drovr config parses; reviews on omp with the hardened stance"
-  else
-    bad "$host drovr config: want '$want_drovr', got '$got'"
-  fi
-done
 
 [ "$fails" -eq 0 ]

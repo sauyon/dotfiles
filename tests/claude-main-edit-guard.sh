@@ -115,15 +115,15 @@ check "a NotebookEdit in the primary checkout is refused too" deny \
 
 # The refusal names the way out, and checks facts rather than describing them:
 # a session already in a worktree of this repo is pointed at the same file
-# there; anyone in a drovr run asks drovr where its worktree is and enters the
-# worktree of this repo that path is inside; everyone else makes one -- an Orca worktree where Orca
-# is installed (orca.nix: GUI Linux), EnterWorktree's own elsewhere. Never a
-# bare in-repo `git worktree add`: its untracked dir makes hms refuse the tree.
+# there; everyone else makes one -- an Orca worktree where Orca is installed
+# (orca.nix: GUI Linux and orca-serve hosts), EnterWorktree's own elsewhere.
+# Never a bare in-repo `git worktree add`: its untracked dir makes hms refuse
+# the tree.
 orca_on() { # orca_on <host> -> true | false; exits non-zero on an eval failure,
            # which each call site turns into the suite failing
   local v
   v=$(nix eval --raw "$REPO#homeConfigurations.$1.config.home.packages" \
-    --apply 'ps: if builtins.any (p: (p.pname or "") == "orca") ps then "true" else "false"') \
+    --apply 'ps: if builtins.any (p: (p.pname or "") == "orca-cli") ps then "true" else "false"') \
     || { echo "could not evaluate $1's packages" >&2; exit 1; }
   case "$v" in true|false) echo "$v" ;; *) echo "orca_on $1: got '$v'" >&2; exit 1 ;; esac
 }
@@ -153,19 +153,6 @@ check "a ..-path is not mapped into the session's worktree" no "$(says 'there in
 check "...but is still refused" yes "$(says "This is the primary checkout of")"
 reason=$(refusal "$R/f" "$R")
 check "a session in the primary checkout is not told it is in a worktree" no "$(says 'there instead')"
-check "a drovr run asks drovr where its worktree is" yes "$(says 'run `drovr path <run>`')"
-# Named by repo: from a session in another repo, a bare `git worktree list`
-# lists that repo's worktrees. Inside one, not equal to one: a --dir run's
-# path can be a subdirectory, and git lists only worktree roots.
-check "...and enters the worktree of this repo it is inside, if any" yes \
-  "$(says "If that path is inside a worktree of this repo other than $R (see \`git -C $R worktree list\`), EnterWorktree on that worktree")"
-# Three outcomes, by where that path is: a worktree of this repo, this
-# checkout itself (the run is not isolated), or another repo entirely (this
-# file is not the run's -- not a reason to call a healthy run broken).
-check "...stops and reports a run in this checkout itself" yes \
-  "$(says "If it is in $R itself, the run is not isolated: stop and report that it must be relaunched from a worktree.")"
-check "...leaves alone a file that is not its run's" yes \
-  "$(says "If it is anywhere else, or \`drovr path\` fails, this file is not your run's to edit: leave it and say so.")"
 if [ "$here" = true ]; then
   check "refusal names an Orca worktree of this repo" yes "$(says "orca worktree create --repo path:$R ")"
 else
@@ -185,19 +172,15 @@ reason=$(printf '{"tool_input":{"file_path":"%s"}}' "$R/f" \
 check "with no session in the input the override still reads as a command" yes \
   "$(says '`cd <this directory> && CLAUDE_ALLOW_MAIN_EDIT=1 claude --resume <session id>`')"
 
-# Every host in the flake, not just this one: the hook text, drovr's own
-# worktrees and the auto-mode cd rules all follow whether Orca is installed.
+# Every host in the flake, not just this one: the hook text follows whether
+# Orca is installed.
 hosts=$(nix eval --json "$REPO#homeConfigurations" --apply builtins.attrNames) \
   || { echo "could not list homeConfigurations" >&2; exit 1; }
 hosts=$(jq -r '.[]' <<<"$hosts")
 with=0; without=0
 for h in $hosts; do
   orca=$(orca_on "$h") || exit 1
-  if [ "$orca" = true ]; then with=$((with+1)); wt=false; else without=$((without+1)); wt=true; fi
-  toml=$(nix eval --raw "$REPO#homeConfigurations.$h.config.xdg.configFile.\"drovr/config.toml\".text") \
-    || { echo "could not evaluate $h's drovr config" >&2; exit 1; }
-  got=$(sed -n 's/^worktree = //p' <<<"$toml")
-  check "$h: drovr worktree = $wt (Orca: $orca)" "$wt" "$got"
+  if [ "$orca" = true ]; then with=$((with+1)); else without=$((without+1)); fi
   hook=$(nix eval --json "$REPO#homeConfigurations.$h.config.programs.claude-code.settings.hooks.PreToolUse") \
     || { echo "could not evaluate $h's hooks" >&2; exit 1; }
   hook=$(jq -r '[.[] | select(.matcher | test("Edit")) | .hooks[0].command] | first // ""' <<<"$hook")
@@ -213,30 +196,21 @@ for h in $hosts; do
   check "$h: refusal program emits a deny" yes "$([ -n "$reason" ] && echo yes || echo no)"
   check "$h: refusal names the whole orca command iff Orca is installed" "$orca" \
     "$([ "$(says 'run `orca worktree create --repo path:/x --name <task> --no-parent --json` and EnterWorktree on the worktree path in its JSON output. If that command fails, ')" = yes ] && echo true || echo false)"
-  check "$h: a drovr run enters only a worktree of this repo it is inside" yes \
-    "$(says 'If that path is inside a worktree of this repo other than /x (see `git -C /x worktree list`), EnterWorktree on that worktree')"
   check "$h: everyone can make EnterWorktree's own worktree" yes \
     "$(says 'EnterWorktree with a name creates one under .claude/worktrees. EnterWorktree on an existing worktree works too.')"
   check "$h: refusal leads with what was refused" yes "$(says 'This is the primary checkout of /x on its default branch.')"
-  check "$h: ...stops and reports a run in this checkout itself" yes \
-    "$(says 'If it is in /x itself, the run is not isolated: stop and report that it must be relaunched from a worktree.')"
-  check "$h: ...leaves alone a file that is not its run's" yes \
-    "$(says 'If it is anywhere else, or `drovr path` fails, this file is not your run')"
-  check "$h: anyone outside a drovr run is told to make a worktree" yes \
-    "$(says 'If you are not in a drovr run, work in a worktree:')"
-  check "$h: refusal names the override for exactly this session, outside a run" yes \
-    "$(says 'outside a drovr run, ask the user to relaunch this session with `cd /cwd && CLAUDE_ALLOW_MAIN_EDIT=1 claude --resume sid-1`, which lifts this guard for that whole session.')"
+  check "$h: refusal directs the agent to work in a worktree" yes \
+    "$(says 'Work in a worktree:')"
+  check "$h: refusal names the override for exactly this session" yes \
+    "$(says 'ask the user to relaunch this session with `cd /cwd && CLAUDE_ALLOW_MAIN_EDIT=1 claude --resume sid-1`, which lifts this guard for that whole session.')"
   check "$h: refusal says the agent cannot grant the override" yes \
     "$(says 'You cannot set CLAUDE_ALLOW_MAIN_EDIT yourself, and must not route around this guard through Bash.')"
   check "$h: refusal suggests no in-repo git worktree" no "$(says 'git worktree add')"
-  check "$h: refusal never says to relaunch with drovr new" no "$(says 'drovr new')"
   reason=$(run /x-wt)
   check "$h: in a worktree, the refusal names the same file there" yes "$(says 'edit /x-wt/f there instead')"
-  check "$h: ...and nothing else to do" no "$(says 'drovr path')"
+  check "$h: ...and does not tell the agent to make another" no "$(says 'Work in a worktree:')"
   allow=$(nix eval --json "$REPO#homeConfigurations.$h.config.programs.claude-code.settings.autoMode.allow") \
     || { echo "could not evaluate $h's auto-mode rules" >&2; exit 1; }
-  check "$h: auto mode allows cd into .drovr/wt iff drovr makes them" "$wt" \
-    "$(jq -r 'any(.[]; test("into a drovr worktree"))' <<<"$allow")"
   check "$h: auto mode allows cd into an Orca worktree" true \
     "$(jq -r 'any(.[]; test("into an Orca worktree"))' <<<"$allow")"
 done

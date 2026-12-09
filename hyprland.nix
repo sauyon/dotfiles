@@ -74,12 +74,14 @@ let
     i: k: dsp "${mainMod} + SHIFT + ${k}" "hl.dsp.window.move({ workspace = ${toString i} })"
   ) wsKeys;
 
-  # Built-in keyboards typed in Colemak. The window.active hook below re-issues
-  # hl.device for each of these, so the static `device` list and the hook must
-  # agree on names and options -- hence one definition.
+  # Keyboards typed in Colemak (non-programmable built-in and USB keyboards;
+  # programmable ones handle Colemak in firmware). The window.active hook below
+  # re-issues hl.device for each of these, so the static `device` list and the
+  # hook must agree on names and options -- hence one definition.
   colemakKeyboards = [
     "framework-laptop-16-keyboard-module---ansi-keyboard"
     "at-translated-set-2-keyboard"
+    "by-tech-usb-gaming-keyboard"
   ];
   kbOptions = "ctrl:nocaps,ctrl:swapcaps";
 

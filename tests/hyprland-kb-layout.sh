@@ -80,9 +80,11 @@ check() {
 
 OPTS='ctrl:nocaps,ctrl:swapcaps'
 QWERTY="framework-laptop-16-keyboard-module---ansi-keyboard variant= options=$OPTS
-at-translated-set-2-keyboard variant= options=$OPTS"
+at-translated-set-2-keyboard variant= options=$OPTS
+by-tech-usb-gaming-keyboard variant= options=$OPTS"
 COLEMAK="framework-laptop-16-keyboard-module---ansi-keyboard variant=colemak options=$OPTS
-at-translated-set-2-keyboard variant=colemak options=$OPTS"
+at-translated-set-2-keyboard variant=colemak options=$OPTS
+by-tech-usb-gaming-keyboard variant=colemak options=$OPTS"
 
 check "focusing warframe switches every keyboard to qwerty" "$QWERTY" <<'LUA'
 emit("window.active", { class = "steam_app_230410" })

@@ -29,7 +29,7 @@ jobs:
     # request file below is parsed in pure bash.
     runs-on: privileged
     container:
-      image: nixos/nix@sha256:1a711b619c8a713eff32c3f8d8781b3b4d0130cb91c0a57f67e87abfeeb90b01
+      image: nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f
       volumes:
         - /nix:/nix
     env:
@@ -44,7 +44,7 @@ jobs:
       # Pinned the same way nix-home.yml pins its attic-client: the image ships
       # no coreutils/grep/jq, and the test scripts in tests/ assume a normal
       # userland. One rev for both, so a bump moves them together.
-      TOOLS_REV: 29916453413845e54a65b8a1cf996842300cd299
+      TOOLS_REV: 81aaf405385a4a2b475fa9983647adf5e057f87b
       # Which host tests/ should believe it is running on; see the tests branch
       # below. Any host with a full desktop config will do.
       TEST_HOST: utsuho

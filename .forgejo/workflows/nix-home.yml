@@ -37,7 +37,7 @@ jobs:
     # Runs in the nix image itself. It has git and bash but no node, so no
     # `uses:` step can run here, and no awk/sed/grep either.
     container:
-      image: nixos/nix@sha256:1a711b619c8a713eff32c3f8d8781b3b4d0130cb91c0a57f67e87abfeeb90b01
+      image: nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f
       # Persistent /nix store on the build node's local disk, so warm runs reuse
       # the ~1,600 already-unpacked closure paths instead of unpacking ~21 GiB
       # on every run. Runner side: charts/forgejo-runner `nixStore` in the kube
@@ -253,7 +253,7 @@ jobs:
             echo "nothing realised to push"
             exit 0
           fi
-          ATTIC=github:NixOS/nixpkgs/29916453413845e54a65b8a1cf996842300cd299#attic-client
+          ATTIC=github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b#attic-client
           nix run "$ATTIC" -- login ko \
             http://attic.attic.svc.cluster.local "$ATTIC_TOKEN"
           # --jobs 2: the default concurrency OOMKills the server.

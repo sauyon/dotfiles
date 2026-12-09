@@ -122,24 +122,24 @@ let startup = readPacked(startupRel);
 // Each entry: [needle, replacement, why]. All must match exactly once.
 const STARTUP_PATCHES = [
   // Edit > Undo / Redo roles: inert off macOS upstream (registerAccelerator:!1
-  // spread from a minified k as of 1.4.294), so a field had only Chromium's Ctrl+Z.
-  ['{role:`undo`,label:R(`menu.undo`,`Undo`),...k}', '{role:`undo`,label:R(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
-  ['{role:`redo`,label:R(`menu.redo`,`Redo`),...k}', '{role:`redo`,label:R(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
+  // spread from a minified k as of 1.4.301), so a field had only Chromium's Ctrl+Z.
+  ['{role:`undo`,label:z(`menu.undo`,`Undo`),...k}', '{role:`undo`,label:z(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
+  ['{role:`redo`,label:z(`menu.redo`,`Redo`),...k}', '{role:`redo`,label:z(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
   // Edit > Cut role: Electron registers Ctrl+X for it, which took C-x from
   // the terminal (emacs C-x C-s, etc). The item is built by a minified
-  // (role, key, label) helper -- Mh({role:e,label:R(t,n)}) as of 1.4.294,
+  // (role, key, label) helper -- Gm({role:e,label:z(t,n)}) as of 1.4.301,
   // renamed by the minifier on most bumps -- so the call is replaced with
   // the same object plus the accelerator.
-  ['Mh(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:R(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
-  // Edit > Copy and Select All (as of 1.4.294): Command+C / Command+A on
+  ['Gm(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:z(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
+  // Edit > Copy and Select All (as of 1.4.301): Command+C / Command+A on
   // macOS, no accelerator anywhere else.
   ['...n?{accelerator:e===`copy`?`Command+C`:`Command+A`}:{}', '...{accelerator:e===`copy`?`Super+C`:`Super+A`}', 'copy and select-all accelerators'],
   // Edit > Paste: CmdOrCtrl+V. The click handler stays.
   ['accelerator:`CmdOrCtrl+V`', 'accelerator:`Super+V`', 'paste accelerator'],
   // View > Toggle Full Screen role: F11 off macOS, which a terminal F11
-  // (less, etc) should get; the Mac chord is Ctrl+Cmd+F. Same Mh shape as
+  // (less, etc) should get; the Mac chord is Ctrl+Cmd+F. Same Gm shape as
   // cut. (Window > Zoom has no chord on either platform: no patch.)
-  ['Mh(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:R(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
+  ['Gm(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:z(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
   // View > Toggle Developer Tools: the role MenuItem's accelerator is passed
   // through -- Ctrl+Shift+I here, Alt+Cmd+I on macOS.
   ['accelerator:t.accelerator??void 0', 'accelerator:`Super+Alt+I`', 'devtools accelerator'],
@@ -405,7 +405,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateNeedle =
-    'y={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(_,i,r),s),l),l),l),l),s,v),chatUiLaunchTipAudience:v}';
+    'b={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(v,i,r),s),c),c),c),c),s,y),chatUiLaunchTipAudience:y}';
   const loadStateMatches = main.split(loadStateNeedle).length - 1;
   if (loadStateMatches !== 1) {
     console.error(
@@ -414,7 +414,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateReplacement =
-    'y=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(_,i,r),s),l),l),l),l),s,v),chatUiLaunchTipAudience:v},this.runtime)';
+    'b=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(v,i,r),s),c),c),c),c),s,y),chatUiLaunchTipAudience:y},this.runtime)';
   main = main.replace(loadStateNeedle, loadStateReplacement);
   main += `
 /* orca: declarative profile settings (nix/orca-menu-accelerators.js) */

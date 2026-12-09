@@ -18,7 +18,7 @@ jobs:
     # only substitutes, but must be able to build when attic is cold.
     runs-on: privileged
     container:
-      image: nixos/nix@sha256:1a711b619c8a713eff32c3f8d8781b3b4d0130cb91c0a57f67e87abfeeb90b01
+      image: nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f
       volumes:
         - /nix:/nix
     env:
@@ -74,8 +74,8 @@ jobs:
           set -eu
           export DRV=$(cat /tmp/drv)
           nix shell \
-            github:NixOS/nixpkgs/29916453413845e54a65b8a1cf996842300cd299#vulnix \
-            github:NixOS/nixpkgs/29916453413845e54a65b8a1cf996842300cd299#jq \
+            github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b#vulnix \
+            github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b#jq \
             -c sh -c '
               vulnix --json "$DRV" > vulnix.json || true
               count=$(jq "length" vulnix.json)

@@ -28,7 +28,7 @@
 # `checksum` in the manifest is the bare binary; the `zstd` block alongside it
 # is a different artifact with a different hash. Take `checksum`.
 let
-  version = "2.9.0";
+  version = "2.9.1";
 
   # code.kimi.ai is the global mirror; code.kimi.com is the mainland-CN
   # channel. Same versions, same bytes, but the installer derives a `region`
@@ -39,19 +39,19 @@ let
     {
       x86_64-linux = {
         target = "linux-x64";
-        hash = "sha256-H/D01PSzNd6Ic54MXoPqE59NqBPMdueE99dk2tNQs58=";
+        hash = "sha256-I4aC0/66yQj+umd3wvw5P9u6fX3xc8Uy0qzI5NbYeu4=";
       };
       aarch64-linux = {
         target = "linux-arm64";
-        hash = "sha256-dW05pIJ3Zl8KouwJ5CTqtRRxaGJPaFCsg5v7KYpOP3A=";
+        hash = "sha256-hEgZzOpHnl36Tpa+TLp3yVj8lLEJ+mvUDNiDg3ZWcjY=";
       };
       x86_64-darwin = {
         target = "darwin-x64";
-        hash = "sha256-FiD8JnoIdBB1p6JcH6pQdujpuCjPwJtjnt3Wdkh7Spw=";
+        hash = "sha256-yTI3TLatTv7/USaAbROCbj/Wvq+WyKf3SqSTMGo2mUg=";
       };
       aarch64-darwin = {
         target = "darwin-arm64";
-        hash = "sha256-SOSQTafDyhjcWIUTEpgt2HQ7eCuDybtbjk9DJ8OqIDA=";
+        hash = "sha256-aXoxDch4AhKljcEUUK6WaPK5FHZ8FIDWRzutEUZxeAw=";
       };
     }.${system} or null;
 

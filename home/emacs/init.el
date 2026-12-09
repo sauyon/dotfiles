@@ -106,7 +106,7 @@
 		 ("cpp" . c++) ("C++" . c++) ("screen" . shell-script)))
  '(org-src-tab-acts-natively t)
  '(package-archives
-	 '(("gnu" . "http://elpa.gnu.org/packages/") ("melpa" . "https://melpa.org/packages/")))
+	 '(("gnu" . "https://elpa.gnu.org/packages/") ("melpa" . "https://melpa.org/packages/")))
  '(package-selected-packages
 	 '(ace-isearch ace-jump-mode ack acp aidermacs android-mode auto-dictionary bicycle
 										 bison-mode cargo cargo-mode cmake-mode company-go

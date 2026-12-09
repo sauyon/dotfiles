@@ -1,6 +1,6 @@
 {
-  "orcaVersion": "1.4.294",
-  "claudeVersion": "2.1.337",
+  "orcaVersion": "1.4.301",
+  "claudeVersion": "2.1.340",
   "hooks": {
     "SessionStart": [
       {

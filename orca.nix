@@ -28,10 +28,10 @@ let
   # A bump also regenerates nix/orca-{claude,cursor}-hooks.json (recipe in
   # nix/orca-agent-hooks-gen.ts); tests/orca-agent-hooks.sh holds it to this.
   pname = "orca";
-  version = "1.4.294";
+  version = "1.4.301";
   src = pkgs.fetchurl {
     url = "https://github.com/stablyai/orca/releases/download/v${version}/orca-linux.AppImage";
-    hash = "sha512-ARwdKwUPajZHHpCFpG8glYYjsLUepJLIxC0t+OWStpwybwOjKbDBDamhT45mkU9hM8PewczVaRTD4/IaBjG7Dg==";
+    hash = "sha512-1Wx97c/sgmBtXYI2n/btvlp+9R3q0Qphog4gedXsPQ+sMPFmFmc4lBU5x52U068LbsRLpZ99PAyRyhsWb4fKYA==";
   };
 
   # The AppImage's own tree, unsandboxed: its ELFs patched to store paths with
@@ -523,8 +523,8 @@ let
     name = "orca-skills-${rev}";
     owner = "stablyai";
     repo = "orca";
-    rev = "da592e06dd8230636db21764c6914c3f3078da48";
-    hash = "sha256-5Q/Oi0+gjgaN5OcbNoBvD8KkVmr17j212KXqZmhR8co=";
+    rev = "0d5826289f07aabb866cca45184c65bc7121d58f";
+    hash = "sha256-EJ0nYLxZS6ODmNJHKGJKvQmbyQ76zNNN6hAWgEOfeFw=";
   };
   orcaSkills = [
     "orca-cli" "orchestration" "orca-computer-use" "orca-per-workspace-env"

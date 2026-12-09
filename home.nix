@@ -5,7 +5,6 @@
   sops-nix,
   walker,
   nixgl,
-  beads,
   mattpocock-skills,
   cloudflare-security-audit-skill,
   token-economizer,
@@ -347,14 +346,6 @@ let
   # Gas City: gc + the bd it drives + the dolt it manages as the city's data
   # plane. Only on gascityHosts; tests/gascity-packages.sh.
   gascity-pkg = import ./nix/gascity.nix { inherit pkgs; };
-  # beads 1.3.2's postPatch edits go.mod's Go version; current Go then quite
-  # correctly refuses the now-stale module metadata in readonly mode. Let the
-  # build reconcile it in the sandbox, keeping upstream's tests disabled.
-  beads-pkg = (pkgs.extend (lib.composeExtensions beads.overlays.default (final: prev: {
-    beads-unwrapped = prev.beads-unwrapped.overrideAttrs (old: {
-      env.GOFLAGS = "${old.env.GOFLAGS or ""} -mod=mod";
-    });
-  }))).beads;
 
   # CVE-2026-111497: fixed in Brotli 1.2.1 (2026-10-21) and Node 24.22.2.
   # nixpkgs has both now, so the patched-toolchain shims below are inert
@@ -3594,7 +3585,7 @@ in
   ++ lib.optional isCursorHost pkgs.cursor-agent-cli
   ++ lib.optionals isGascityHost [
     gascity-pkg
-    beads-pkg
+    pkgs.beads
     pkgs.dolt
     # gc's dolt-orphan sweep and `gc doctor` exec lsof, and the sweep fails
     # closed without it; upstream lists it as always-required.
@@ -3644,8 +3635,8 @@ in
       # lock froze in 2025-03, so a fresh-looking master commit downgrades every
       # addon. tests/nur-pin.sh checks both the branch and the bitwarden version.
       nur = import (builtins.fetchTarball {
-        url = "https://github.com/nix-community/NUR/archive/cf9208cb5a29a2278fdeedd886b110acf57c94e4.tar.gz";
-        sha256 = "sha256-mglWm58jkQ4DBqZAcT4c/N/2Eylu0nQIcqx7rJmalKw=";
+        url = "https://github.com/nix-community/NUR/archive/933ce2741a9749513f0ecc8f17d739d34fe43fe8.tar.gz";
+        sha256 = "sha256-GjLTHHFPIqJGnZkTgIb6K96BA8BiOjPTSvsRtbEGphk=";
       }) {
         nurpkgs = prev;
         pkgs = prev;
@@ -3792,14 +3783,14 @@ in
     (final: prev: {
       claude-agent-acp = (prev.buildNpmPackage.override { nodejs = patchedNodejs_24; }) rec {
         pname = "claude-agent-acp";
-        version = "0.115.0";
+        version = "0.116.0";
         src = prev.fetchFromGitHub {
           owner = "agentclientprotocol";
           repo = "claude-agent-acp";
           rev = "v${version}";
-          hash = "sha256-vm2i9yFmxgYDHe4h4Iuqu87JPtIcgFrU9VJmUxS1dNM=";
+          hash = "sha256-RurO2ZRMhc2IzMX3065PDXeIlYq9rPnWXbaP/qDDpXo=";
         };
-        npmDepsHash = "sha256-X2YoZaGmpZ5/RevEu4mr51AHAzc20CDDmU3ION+gnko=";
+        npmDepsHash = "sha256-fnUQvu/RwXTw/Q2BE/5YzaJnqdlk8f0c2IdiuxhmnpM=";
         dontNpmPrune = true;
       };
     })
@@ -4674,13 +4665,17 @@ in
       # does take it as the profile root ahead of all this logic, but it is
       # untested from here.
       #
-      # Drop Version= so Zen uses non-dedicated profile mode and honors
+      # On Linux, drop Version= so Zen uses non-dedicated profile mode and honors
       # Default=1 — else gecko 67+ pins profile-per-install via [Install<HASH>]
       # sections in profiles.ini and ignores Default=. Belt-and-braces rather
       # than load-bearing: MOZ_LEGACY_PROFILES already forces non-dedicated
       # mode, from env.nix and again from the wrapper. Paired with the
       # zenInstallsIni activation above.
-      profileVersion = null;
+      # On Darwin (`darwin.packageMode = "signed"`), zen-browser-flake >= 054ea84
+      # (#429) cannot wrap the signed .app with MOZ_LEGACY_PROFILES, so it sets
+      # `profileVersion = 2` and writes the exact [Install<CityHash64>] sections
+      # into profiles.ini itself; leave profileVersion to the module there.
+      profileVersion = lib.mkIf (!isDarwin) null;
       # No `policies` here any more: the Homepage policy pointed at
       # https://ko.ag/newtab.html, which is broken, so it is gone and what the
       # input contributes by itself is all this config wants. Startup, new

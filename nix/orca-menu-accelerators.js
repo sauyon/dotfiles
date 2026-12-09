@@ -439,111 +439,11 @@ function __applyNixOrcaSettings(state, runtime) {
 syntaxCheck(startupRel, startup);
 syntaxCheck(mainRel, main);
 
-// Disable passkeys (WebAuthn) in the embedded browser: on Linux, Electron's
-// Chromium has no native passkey dialog UI, so navigator.credentials.get/create
-// with publicKey just hangs until cancelled. Orca's browser-system-dialogs
-// preload already injects installBrowserPasskeyRequestWatch into every browser
-// page's main world; replacing its body removes window.PublicKeyCredential
-// (so sites detect no WebAuthn support and go straight to password/TOTP) and
-// immediately rejects any publicKey credentials.get/create call anyway.
-const dialogsRel = 'out/main/browser-system-dialogs-preload.js';
-let dialogs = readPacked(dialogsRel);
-const passkeyNeedle = `function installBrowserPasskeyRequestWatch(report, mayAskSystem, supportsSystemPasskeys) {
-\tif (!supportsSystemPasskeys && typeof PublicKeyCredential !== "undefined") {
-\t\tconst pkc = PublicKeyCredential;
-\t\tif (typeof pkc.isConditionalMediationAvailable === "function") pkc.isConditionalMediationAvailable = () => Promise.resolve(false);
-\t\tif (typeof pkc.getClientCapabilities === "function") {
-\t\t\tconst originalCapabilities = pkc.getClientCapabilities;
-\t\t\tpkc.getClientCapabilities = async function() {
-\t\t\t\tconst capabilities = await originalCapabilities.call(pkc);
-\t\t\t\treturn {
-\t\t\t\t\t...capabilities,
-\t\t\t\t\thybridTransport: false,
-\t\t\t\t\tconditionalGet: false,
-\t\t\t\t\tconditionalCreate: false,
-\t\t\t\t\timmediateGet: false,
-\t\t\t\t\tpasskeyPlatformAuthenticator: Boolean(capabilities.userVerifyingPlatformAuthenticator)
-\t\t\t\t};
-\t\t\t};
-\t\t}
-\t}
-\tif (typeof CredentialsContainer === "undefined") return () => {};
-\tconst pending = /* @__PURE__ */ new Set();
-\tconst held = /* @__PURE__ */ new Set();
-\tconst cancelled = () => new DOMException("The passkey request was cancelled.", "NotAllowedError");
-\tconst watch = (original) => function(options) {
-\t\tif (!options?.publicKey || options.mediation === "conditional") return original.call(this, options);
-\t\tconst controller = new AbortController();
-\t\tlet request;
-\t\ttry {
-\t\t\tconst signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
-\t\t\tconst withSignal = new Proxy(options, { get: (target, key) => key === "signal" ? signal : Reflect.get(target, key) });
-\t\t\tif (mayAskSystem()) {
-\t\t\t\tfor (const stale of held) stale.abort(cancelled());
-\t\t\t\trequest = original.call(this, withSignal);
-\t\t\t} else {
-\t\t\t\theld.add(controller);
-\t\t\t\trequest = new Promise((_resolve, reject) => {
-\t\t\t\t\tif (signal.aborted) {
-\t\t\t\t\t\treject(signal.reason);
-\t\t\t\t\t\treturn;
-\t\t\t\t\t}
-\t\t\t\t\tsignal.addEventListener("abort", () => reject(signal.reason), { once: true });
-\t\t\t\t});
-\t\t\t}
-\t\t} catch (error) {
-\t\t\treturn Promise.reject(error);
-\t\t}
-\t\tpending.add(controller);
-\t\tif (pending.size === 1) report(true);
-\t\tconst settle = () => {
-\t\t\theld.delete(controller);
-\t\t\tif (pending.delete(controller) && pending.size === 0) report(false);
-\t\t};
-\t\treturn request.finally(settle);
-\t};
-\tconst credentials = CredentialsContainer.prototype;
-\tcredentials.get = watch(credentials.get);
-\tcredentials.create = watch(credentials.create);
-\tif (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("pagehide", () => {
-\t\tif (pending.size === 0) return;
-\t\tpending.clear();
-\t\theld.clear();
-\t\treport(false);
-\t});
-\treturn () => {
-\t\tfor (const controller of pending) controller.abort(cancelled());
-\t};
-}`;
-const passkeyReplacement = `function installBrowserPasskeyRequestWatch(_report, _mayAskSystem, _supportsSystemPasskeys) {
-\ttry {
-\t\tdelete window.PublicKeyCredential;
-\t} catch {}
-\tif (typeof CredentialsContainer === "undefined") return () => {};
-\tconst disabled = () => Promise.reject(new DOMException("Passkeys are disabled in this browser.", "NotSupportedError"));
-\tconst block = (original) => function(options) {
-\t\tif (options?.publicKey) return disabled();
-\t\treturn original.call(this, options);
-\t};
-\tconst credentials = CredentialsContainer.prototype;
-\tcredentials.get = block(credentials.get);
-\tcredentials.create = block(credentials.create);
-\treturn () => {};
-}`;
-const passkeyMatches = dialogs.split(passkeyNeedle).length - 1;
-if (passkeyMatches !== 1) {
-  console.error(`orca: browser passkey patch: ${passkeyMatches} matches in ${dialogsRel}, want 1`);
-  process.exit(1);
-}
-dialogs = dialogs.replace(passkeyNeedle, passkeyReplacement);
-syntaxCheck(dialogsRel, dialogs);
-
 // Rebuild the packed payload section in header order, substituting only the
-// three patched packed files and leaving every unpacked entry verbatim.
+// two patched packed files and leaving every unpacked entry verbatim.
 const replacements = new Map([
   [startupRel, Buffer.from(startup, 'utf8')],
   [mainRel, Buffer.from(main, 'utf8')],
-  [dialogsRel, Buffer.from(dialogs, 'utf8')],
 ]);
 const chunks = [];
 let nextOffset = 0;

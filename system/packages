@@ -54,6 +54,7 @@ pipewire
 pipewire-pulse
 pipewire-alsa
 wireplumber
+rtkit
 
 # firmware blobs for the kernel, whichever kernel that is
 linux-firmware

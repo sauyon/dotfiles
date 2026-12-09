@@ -2430,7 +2430,7 @@ attr=$attr
   '';
 in
 {
-  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ];
+  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ];
 
   home.stateVersion = "26.05";
 
@@ -3524,7 +3524,6 @@ in
     hyprlock-faillock
     nixGL
 
-    pkgs.bitwarden-cli
     # Desktop app is the biometric backend the browser extension talks to over
     # native messaging (the extension can't unlock with biometrics on its own).
     # Unaffected by the move off firefox: gecko asks for native manifests under

@@ -45,11 +45,13 @@ let
       import "${dotfiles-private}/waypipe.nix" { inherit pkgs lib hostname; };
   };
   # Secret Service provider, keyed off one axis so the two halves cannot drift:
-  # desktops get gnome-keyring, headless hosts get pass-secret-service (see
-  # services.pass-secret-service below). Gating these on different axes — gui vs
-  # hostname — made "no provider at all" representable, which fails silently in
-  # the libsecret consumers (git credential helper, huggingface).
-  gnomeKeyringHost = !isDarwin && isDesktop;
+  # desktop-only hosts get gnome-keyring, while headless and `orca-serve` hosts
+  # get pass-secret-service (see services.pass-secret-service below) so
+  # libsecret stays unlocked without a graphical login and live serve/agent
+  # credentials keep working alongside a desktop session. Gating both halves on
+  # this single predicate ensures every Linux host gets exactly one provider —
+  # neither "both" nor "neither" is representable.
+  gnomeKeyringHost = !isDarwin && isDesktop && !(machine.orca-serve or false);
 
   # Hosts whose OS is ours to manage: the Arch boxes, the same four system/deploy
   # converges pacman on. `!isDarwin` is NOT this predicate -- kyuusaku is a Linux
@@ -3994,27 +3996,23 @@ in
       enable = true;
     };
 
-    # fujiwara is driven headlessly over tty/SSH, where the graphical login
-    # keyring is never unlocked and gnome-keyring has no prompter to CREATE the
-    # `login` collection — so its Secret Service is unusable (libsecret clients
-    # like woodpecker-cli block on the missing collection). fujiwara uses
-    # pass-secret-service (below) instead; other desktops keep gnome-keyring.
+    # Headless and orca-serve hosts (such as fujiwara, which runs orca-serve
+    # outside a graphical session even when gui = true) use pass-secret-service
+    # instead of gnome-keyring: it backs libsecret onto a GPG-encrypted `pass`
+    # store (~/.password-store, key in ~/.gnupg), so it works in any tty/SSH or
+    # serve session with no graphical unlock as well as under Hyprland.
     # NOTE: services.gnome-keyring is deliberately NOT used. Its unit runs
     # `gnome-keyring-daemon --start` with no stdin, and the login collection can
     # only be unlocked at daemon startup -- so there is nowhere for the module to
     # put the passphrase. The replacement unit is systemd.user.services
     # .gnome-keyring below, whose ExecStart is the gnome-keyring-tpm wrapper.
-
-    # Headless-friendly Secret Service for fujiwara: backs libsecret onto a
-    # GPG-encrypted `pass` store (~/.password-store, key in ~/.gnupg), so it
-    # works in any tty/SSH session with no graphical unlock. Mutually exclusive
-    # with gnome-keyring (module assertion). The GPG key is passphraseless, so the
-    # store is protected by file perms + FDE only.
-    # Gated on !isDesktop, the same axis as gnomeKeyringHost, so the two are
-    # exhaustive: every Linux host gets exactly one Secret Service and neither
-    # "both" nor "neither" is representable. Keying this on hostname instead let
-    # a future gui = false host land with no provider at all.
-    pass-secret-service = lib.optionalAttrs (!isDarwin && !isDesktop) {
+    #
+    # Mutually exclusive with gnome-keyring (module assertion). The GPG key is
+    # passphraseless, so the store is protected by file perms + FDE only.
+    # Gated on !gnomeKeyringHost, the exact negation of gnomeKeyringHost, so the
+    # two are exhaustive: every Linux host gets exactly one Secret Service and
+    # neither "both" nor "neither" is representable.
+    pass-secret-service = lib.optionalAttrs (!isDarwin && !gnomeKeyringHost) {
       enable = true;
     };
 

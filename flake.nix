@@ -107,14 +107,10 @@
     };
     homeConfigurations.fujiwara = linuxHome {
       hostname = "fujiwara";
-      # Headless: the box has an HDMI display wired up, but no graphical session
-      # has run on it since Jun 2025. Dropping the desktop stack (hyprland,
-      # waybar, walker, kanshi, portals) rather than leaving units to fail at
-      # every activation. Flip back to true if it becomes a workstation again.
-      gui = false;
+      gui = true;
       gpu = "amd";
-      # `orca serve` host (orca.nix): the nix-built CLI and the serve runtime,
-      # no desktop app. Pairing is advertised on the LAN address
+      # `orca serve` host (orca.nix): runs the serve runtime alongside the
+      # desktop stack. Pairing is advertised on the LAN address
       # (dotfiles-private: endpoints.serveHosts.fujiwara) for phone clients
       # that are not on the tailnet — orca.nix's pairingAddress.
       orca-serve = true;

@@ -294,4 +294,10 @@ Then log in again (`exec zsh -l` on a console that predates the switch) and
   fingerprint attempts neither count toward the lockout nor clear it.
 - Turn Secure Boot back on only if you also set up signing (sbctl); the base
   install doesn't sign anything.
+- Finish post-quantum SSH/WireGuard hardening (see [docs/pqc.md](pqc.md)):
+  remove the default `/etc/ssh/ssh_host_{rsa,ecdsa}_key{,.pub}` files once
+  `system/deploy` has installed `05-pqc.conf` and generated
+  `ssh_host_mldsa44_ed25519_key`, and add a 256-bit WireGuard `preshared-key`
+  on the router peer and the host's NetworkManager profile (`system/deploy`
+  preserves it on subsequent runs).
 - Delete the ISO, or keep it private: it has the Wi-Fi passphrase in it.

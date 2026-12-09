@@ -3,13 +3,15 @@
 # -- that copy preserves this repo's 644, and NetworkManager ignores a keyfile
 # carrying secrets unless it is 600 and root-owned.
 #
-# Three values are absent on purpose and spliced in at install time: two read
-# back off whatever profile is already on the device, one from a file
-# ~/.config/kon/wg-endpoint (see Kon-shiori.nmconnection for the full rationale).
+# Four values are absent on purpose and spliced in at install time: up to three
+# read back off whatever profile is already on the device, plus the endpoint
+# from ~/.config/kon/wg-endpoint (see Kon-shiori.nmconnection for the full
+# rationale).
 #
 #   private-key               this device's, under [wireguard]
 #   the [wireguard-peer.*] id the home server's public key
-#   endpoint                   the home server's address, @WG_ENDPOINT@
+#   preshared-key             optional per-peer PQ PSK (+ preshared-key-flags)
+#   endpoint                  the home server's address, @WG_ENDPOINT@
 #
 # Split tunnel: allowed-ips=0.0.0.0/0;::/0; with ip{4,6}-auto-default-route=false
 # and explicit route= lines for the overlay and cluster subnets. route-metric=700

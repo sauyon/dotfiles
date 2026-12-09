@@ -233,13 +233,13 @@ fi
 # secrets unless it is 600 and root-owned -- it would have been copied into
 # place, skipped, and the live profile's private key lost with it.
 #
-# install_wg_profile writes it 600 root:root and carries the two per-device
-# values (this device's private key, the home server's public key) over from
-# whatever is already installed, and splices the endpoint from
-# ~/.config/kon/wg-endpoint (hms materializes it from dotfiles-private), so
-# none of the three has to live in this repo -- the endpoint's name carries
-# the home WAN address in public DNS, which this public repo must not
-# publish.
+# install_wg_profile writes it 600 root:root and carries the per-device values
+# (this device's private key, the home server's public key, and any optional
+# per-peer preshared-key for PQ confidentiality) over from whatever is already
+# installed, and splices the endpoint from ~/.config/kon/wg-endpoint (hms
+# materializes it from dotfiles-private), so none of them has to live in this
+# repo -- the endpoint's name carries the home WAN address in public DNS, which
+# this public repo must not publish.
 #
 # Reload, but do not bring the tunnel up: this deploy may well be running over
 # it, and `con up` on an active WireGuard profile drops the session for as long

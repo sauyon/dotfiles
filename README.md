@@ -129,6 +129,8 @@ where it gates the build instead of being checked after the fact.
 ./tests/hyprlock-pending-race.sh # reads the pinned hyprlock source, 5 cases
 ./tests/hyprland-graceful-exit.sh # drives the built script under a stub hyprctl
 ./tests/bootstrap-ssh-finalize.sh # drives install/finalize-ssh.sh, stubbed systemctl
+./tests/kon-wireguard-profile.sh # sources system/network.sh, drives 36 cases incl. PSK carry-over
+./tests/ssh-pqc.sh               # sshd 05-pqc.conf and evaluated client PQC rules, 15 cases
 ./tests/claude-main-edit-guard.sh # drives the evaluated PreToolUse hook, 19 cases on throwaway repos
 ./tests/nur-pin.sh               # NUR pin is on main, not master; zen bitwarden within 6 months of desktop, per host
 ./tests/emacs-treesit-init.sh    # built emacs + grammars, init with an empty elpa, 4 cases
@@ -366,13 +368,19 @@ device slack. Idempotent. The LUKS step prompts for the passphrase.
 system/storage-tuning.sh
 ```
 
-## Secrets (sops-nix)
+## Secrets (sops-nix) & post-quantum posture
 
-Secrets are decrypted using `~/.ssh/id_ed25519` as an age identity. On a new machine, either copy your existing key or generate one and add it as a sops recipient:
+`secrets.yaml` is encrypted to two OR recipients in `.sops.yaml`:
 
-```bash
-# Add new machine key as recipient
-cd ~/devel/dotfiles
-ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
-mise run sops -- updatekeys secrets.yaml
-```
+- **GCP KMS `host-key`:** Enrolled hosts (`wifHosts` in `home.nix`) authenticate
+  via Workload Identity Federation using a per-host TPM-resident P-256 key
+  (`install/wif/tpm-keygen.sh`; plain P-256 on darwin `mari`) rather than a
+  shared static key.
+- **Offline paper recovery key:** Generated with `install/wif/paper-keygen.sh`
+  (`age-keygen -pq`, hybrid ML-KEM-768 + X25519) so `secrets.yaml` remains
+  recoverable with no Google account and no network.
+
+Verify `.sops.yaml` and `secrets.yaml` recipient agreement with
+`./tests/sops-recipients.sh`. For the full post-quantum posture (SSH hardening,
+WireGuard PSK preservation, TPM 2.0 rationale, and per-host rollout steps), see
+[docs/pqc.md](docs/pqc.md).

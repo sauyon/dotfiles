@@ -228,11 +228,13 @@ dlopens() { # dlopens <elf> <soname>...: report the sonames not on its RUNPATH
   done
 }
 # Electron: audio (pulse; pipewire for screen capture), VA-API, safeStorage,
-# notifications, GL; ANGLE (libGLESv2.so) opens the system GL itself. The
-# clipboard helper: wayland-client, and gtk3 for X11.
+# notifications, GL (Electron 45+ statically links ANGLE into orca-ide, so
+# standalone libGLESv2.so/libEGL.so are no longer shipped; SwiftShader still
+# dlopens system GL itself). The clipboard helper: wayland-client, and gtk3
+# for X11.
 lost=$(dlopens "$APP/orca-ide" libpulse.so.0 libpipewire-0.3.so.0 libva.so.2 libva-drm.so.2 \
          libsecret-1.so.0 libnotify.so.4 libGL.so.1 libEGL.so.1 libudev.so.1
-       for gl in libGLESv2.so libEGL.so libvk_swiftshader.so; do dlopens "$APP/$gl" libEGL.so.1 libGL.so.1; done
+       dlopens "$APP/libvk_swiftshader.so" libEGL.so.1 libGL.so.1
        dlopens "$APP/resources/bin/orca-wayland-clipboard" libwayland-client.so.0 libgtk-3.so.0)
 [ -z "$lost" ] && pass "everything they dlopen is on their RUNPATH" \
   || fail "dlopen" "$(printf '\n%s' "$lost")"

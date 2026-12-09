@@ -2788,10 +2788,56 @@ in
     '';
   };
 
-  # ── Pulse ──────────────────────────────────────────────────────────────────
+  # ── PipeWire / Pulse ───────────────────────────────────────────────────────
   xdg.configFile."pulse/client.conf" = lib.mkIf (!isDarwin) { text = "cookie-file = /.cache/pulse/cookie\n"; };
 
+  # Cap default/max quantum so apps that don't negotiate low latency (browsers,
+  # Steam, Wine/Proton) stay at 2.67–5.33 ms per period instead of ballooning
+  # to the 2048-sample (~65 ms ALSA DMA) default. Backed by rtkit (system/packages).
+  xdg.configFile."pipewire/pipewire.conf.d/10-low-latency.conf" = lib.mkIf (!isDarwin && isDesktop) {
+    text = ''
+      context.properties = {
+        default.clock.rate = 48000
+        default.clock.quantum = 128
+        default.clock.min-quantum = 32
+        default.clock.max-quantum = 256
+      }
+    '';
+  };
+
+  # Lower pipewire-pulse's default 256/48000 (5.33 ms) floor and 960/48000
+  # (20 ms) default request so PulseAudio clients can actually hit low latency.
+  xdg.configFile."pipewire/pipewire-pulse.conf.d/10-low-latency.conf" = lib.mkIf (!isDarwin && isDesktop) {
+    text = ''
+      pulse.properties = {
+        pulse.min.req = 64/48000
+        pulse.default.req = 128/48000
+        pulse.min.frag = 64/48000
+        pulse.min.quantum = 64/48000
+      }
+    '';
+  };
+
   # ── WirePlumber ────────────────────────────────────────────────────────────
+  # Disable idle ALSA sink suspend on desktops so the first sound after silence
+  # isn't delayed or clipped waking the codec. Skip on shiori (laptop battery).
+  xdg.configFile."wireplumber/wireplumber.conf.d/50-alsa-no-suspend.conf" = lib.mkIf (!isDarwin && isDesktop && hostname != "shiori") {
+    text = ''
+      monitor.alsa.rules = [
+        {
+          matches = [
+            { node.name = "~alsa_output.*" }
+          ]
+          actions = {
+            update-props = {
+              session.suspend-timeout-seconds = 0
+            }
+          }
+        }
+      ]
+    '';
+  };
+
   # Disable the AB13X USB headset adapter on fujiwara — unused, but keeps
   # grabbing default-sink when plugged in.
   xdg.configFile."wireplumber/wireplumber.conf.d/51-disable-ab13x.conf" = lib.mkIf (hostname == "fujiwara") {

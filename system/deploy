@@ -209,6 +209,13 @@ fi
 find etc/ -type d | while read -r d; do sudo mkdir -p "/${d}"; done
 find etc/ -type f | while read -r f; do sudo cp -v "${f}" "/${f}"; done
 
+# Apply etc/modprobe.d/snd-hda-intel.conf to the already-loaded module so a
+# deploy takes effect immediately without rebooting.
+if [ -w /sys/module/snd_hda_intel/parameters/power_save ] || [ -e /sys/module/snd_hda_intel/parameters/power_save ]; then
+  echo 0 | sudo tee /sys/module/snd_hda_intel/parameters/power_save >/dev/null
+  echo N | sudo tee /sys/module/snd_hda_intel/parameters/power_save_controller >/dev/null
+fi
+
 # Ensure the PQ-hybrid SSH host key referenced by etc/ssh/sshd_config.d/05-pqc.conf
 # exists (without running `ssh-keygen -A`, which would regenerate deleted RSA/ECDSA
 # host keys), and reload sshd if it is already running (reload keeps active SSH

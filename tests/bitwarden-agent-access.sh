@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Cases for bitwarden-agent-access.nix:
-#   * Every host gets `bitwarden-agent-access` (`aac`) in home.packages.
-#   * No host carries `bitwarden-cli` (`bw`) in home.packages.
+#   * Every host gets `bitwarden-agent-access` (`aac`) and `bitwarden-cli`
+#     (`bw`) in home.packages (`aac listen` shells out to `bw` and tells
+#     unauthenticated users to run `bw login`).
 #   * Every host installs the `agent-access` skill in .agents/skills,
 #     .claude/skills, and .gemini/config/skills; .cursor/skills only on utsuho
 #     (matching isCursorHost / tests/agent-clis.sh).
 #   * Building `bitwarden-agent-access` for this host produces a working `aac`
-#     binary whose `--version` matches the derivation and a non-empty SKILL.md.
+#     wrapper whose `--version` matches the derivation, puts `bitwarden-cli`
+#     and `which` on PATH, and ships a non-empty SKILL.md.
 #
 # Usage:
 #   ./tests/bitwarden-agent-access.sh
@@ -37,8 +39,8 @@ for host in $hosts; do
     *) bad "$host is missing bitwarden-agent-access" ;;
   esac
   case " $pkgs " in
-    *" bitwarden-cli "*) bad "$host still has bitwarden-cli" ;;
-    *) ok "$host does not carry bitwarden-cli" ;;
+    *" bitwarden-cli "*) ok "$host has bitwarden-cli" ;;
+    *) bad "$host is missing bitwarden-cli" ;;
   esac
 
   for dir in .agents/skills .claude/skills .gemini/config/skills; do
@@ -75,6 +77,12 @@ if [ "$rc" -eq 0 ] && case "$got_version" in *"aac $want_version"*|*"$want_versi
   ok "built aac runs and matches version $want_version ($got_version)"
 else
   bad "aac version (rc=$rc): got '$got_version', want '$want_version'"
+fi
+
+if grep -q 'bitwarden-cli-[^/]*/bin' "$out/bin/aac" && grep -q 'which-[^/]*/bin' "$out/bin/aac"; then
+  ok "aac wrapper puts bitwarden-cli and which on PATH"
+else
+  bad "aac wrapper is missing bitwarden-cli or which on PATH"
 fi
 
 skill="$out/share/bitwarden-agent-access/skills/agent-access/SKILL.md"

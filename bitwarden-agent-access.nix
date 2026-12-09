@@ -4,11 +4,12 @@
 # CLI, and SDK for delivering scoped credentials to AI agents and remote systems
 # over an end-to-end encrypted (Noise) tunnel without exposing the entire vault.
 #
-# Replaces `pkgs.bitwarden-cli` (`bw`) in home.nix: agents on these hosts use
-# `aac` (`aac connect` / `aac run`) as the consumer side against a paired vault
-# listener rather than keeping `bw` installed locally. (If a host ever needs to
-# act as the Bitwarden vault listener with `aac listen`, run it with `bw` in an
-# ephemeral shell such as `nix shell nixpkgs#bitwarden-cli`.)
+# `aac listen` (default `--provider bitwarden`) shells out to Bitwarden CLI
+# (`bw`, located via `which bw`) for `bw status` / `bw unlock` / `bw get`, and
+# tells unauthenticated users to run `bw login`. So we both wrap `aac` with
+# `bitwarden-cli` and `which` on PATH (making `aac listen` self-contained even
+# under a minimal environment) and install `pkgs.bitwarden-cli` in home.packages
+# so `bw login` / `bw config server` work directly.
 #
 # Not in nixpkgs yet, so packaged from the official GitHub release tarballs
 # along with the upstream `agent-access` SKILL.md pinned to the same tag.
@@ -67,7 +68,11 @@ let
 
     # The Linux release binary dynamically links libssl.so.3, libcrypto.so.3,
     # and libgcc_s.so.1; patch interpreter and RPATH against nixpkgs.
-    nativeBuildInputs = lib.optionals pkgs.stdenvNoCC.hostPlatform.isLinux [
+    # makeWrapper wraps `aac` with `bitwarden-cli` and `which` on PATH so
+    # `aac listen` always resolves Nix's `bw` regardless of caller PATH.
+    nativeBuildInputs = [
+      pkgs.makeWrapper
+    ] ++ lib.optionals pkgs.stdenvNoCC.hostPlatform.isLinux [
       pkgs.autoPatchelfHook
     ];
     buildInputs = lib.optionals pkgs.stdenvNoCC.hostPlatform.isLinux [
@@ -79,6 +84,8 @@ let
       runHook preInstall
 
       install -Dm755 aac "$out/bin/aac"
+      wrapProgram "$out/bin/aac" \
+        --prefix PATH : "${lib.makeBinPath [ pkgs.bitwarden-cli pkgs.which ]}"
       install -Dm644 "${agentAccessSkill}" "$out/share/bitwarden-agent-access/skills/agent-access/SKILL.md"
 
       runHook postInstall
@@ -97,6 +104,8 @@ let
           exit 1
           ;;
       esac
+      grep -Fq "${pkgs.bitwarden-cli}/bin" "$out/bin/aac"
+      grep -Fq "${pkgs.which}/bin" "$out/bin/aac"
       test -s "$out/share/bitwarden-agent-access/skills/agent-access/SKILL.md"
 
       runHook postInstallCheck
@@ -128,7 +137,10 @@ let
   ] ++ lib.optional isCursorHost ".cursor/skills";
 in
 {
-  home.packages = [ bitwarden-agent-access ];
+  home.packages = [
+    bitwarden-agent-access
+    pkgs.bitwarden-cli
+  ];
 
   home.file = lib.listToAttrs (map (dir: {
     name = "${dir}/agent-access";

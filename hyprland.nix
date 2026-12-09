@@ -178,12 +178,16 @@ in
     # The internal panel, only on hosts whose own panel wants scaling. This file
     # is imported for every gui host, and their panels differ (see the kanshi
     # output blocks in home.nix), so the scale is decided there, not here.
-    # Identical to the catch-all below apart from the scale.
+    # Identical to the catch-all below apart from the scale and VRR (always on
+    # for the laptop panel so static/low-fps desktop content drops below
+    # 120/165Hz, scoped to eDP-1 rather than misc.vrr so external displays like
+    # HDMI-A-1 aren't put into desktop VRR).
     ++ lib.optional (laptopScale != 1) {
       output = "eDP-1";
       mode = "preferred";
       position = "auto";
       scale = laptopScale;
+      vrr = 1;
     }
     # utsuho's catch-all mirrors instead of extending. Its only ad-hoc external
     # output is the Framework HDMI expansion card (a DP-alt-mode converter that

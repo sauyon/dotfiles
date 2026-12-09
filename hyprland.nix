@@ -149,6 +149,13 @@ in
         # Let a fresh hyprlock take over the lock if the original client dies
         # (e.g. hms restarting hypridle.service SIGTERMs the cgroup).
         allow_session_lock_restore = true;
+      }
+      # Always-on VRR on laptop hosts so static/low-fps desktop content drops
+      # below 120/165Hz. Set via misc.vrr rather than per-monitor hl.monitor
+      # because Hyprland 0.57.2's Lua hl.monitor vrr field leaves eDP-1 at
+      # vrr: false; gated on laptopScale != 1 so fujiwara's HDMI-A-1 stays off.
+      // lib.optionalAttrs (laptopScale != 1) {
+        vrr = 1;
       };
     };
 
@@ -178,16 +185,12 @@ in
     # The internal panel, only on hosts whose own panel wants scaling. This file
     # is imported for every gui host, and their panels differ (see the kanshi
     # output blocks in home.nix), so the scale is decided there, not here.
-    # Identical to the catch-all below apart from the scale and VRR (always on
-    # for the laptop panel so static/low-fps desktop content drops below
-    # 120/165Hz, scoped to eDP-1 rather than misc.vrr so external displays like
-    # HDMI-A-1 aren't put into desktop VRR).
+    # Identical to the catch-all below apart from the scale.
     ++ lib.optional (laptopScale != 1) {
       output = "eDP-1";
       mode = "preferred";
       position = "auto";
       scale = laptopScale;
-      vrr = 1;
     }
     # utsuho's catch-all mirrors instead of extending. Its only ad-hoc external
     # output is the Framework HDMI expansion card (a DP-alt-mode converter that

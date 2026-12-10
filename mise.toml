@@ -1,15 +1,13 @@
 [tools]
-aws = { version = "latest", symlink_bins = "true" }
-fnox = "latest"
-helm = "latest"
-usage = "latest"
+usage = "6.11.1"
 uv = "0.13.13"
-gcloud = "latest"
-sops = "latest"
-python = "3.14"
+gcloud = "586.0.0"
+sops = "3.13.3"
+python = "3.14.11"
 
 [settings]
 experimental = true
+lockfile_platforms = ["linux-x64", "macos-arm64"]
 
 [tasks.gcp-setup]
 description = "Setup GCP KMS and Service Account for sops-nix"
@@ -177,7 +175,7 @@ ssh -t "${ssh_opts[@]}" "root@${usage_ip}" "${cmd} bash /root/install-base.sh"
 
 [tasks.bootstrap]
 description = "Set up this host: Determinate Nix, sops key via Keycloak sign-in (URL + QR), system:deploy, home-manager switch, tailscale. Fresh box: bootstrap or curl -fsSL ko.ag/bootstrap | bash"
-tools = { sops = "latest" }
+tools = { sops = "3.13.3" }
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail

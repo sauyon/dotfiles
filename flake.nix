@@ -76,12 +76,51 @@
         base = prev.forgejo-cli;
       };
     };
+    # Workaround for nixpkgs' xorg package-set deprecation: nix-community/nixGL
+    # main still takes `xorg` and references `xorg.{libX11,libxcb,libxshmfence}`
+    # in nixVulkanMesa (upstream PRs #223/#226 fix it, but predate PR #227's
+    # pcre -> pcre2 switch and aren't merged yet). Calling nixGL's default.nix
+    # with a callPackage scope that supplies those three attrs from top-level
+    # pkgs silences the eval warnings, survives eventual removal of pkgs.xorg,
+    # produces bit-identical derivations, and stops passing `xorg` automatically
+    # once upstream drops it from nixGL.nix's signature.
+    mkNixglPackages = system:
+      let
+        basePkgs = nixpkgs.legacyPackages.${system};
+        isIntelX86Platform = system == "x86_64-linux";
+        ng = import "${nixgl}/default.nix" {
+          pkgs = basePkgs // {
+            callPackage = basePkgs.lib.callPackageWith (basePkgs // {
+              xorg = {
+                libX11 = basePkgs.libx11;
+                libxcb = basePkgs.libxcb;
+                libxshmfence = basePkgs.libxshmfence;
+              };
+            });
+          };
+          enable32bits = isIntelX86Platform;
+          enableIntelX86Extensions = isIntelX86Platform;
+        };
+      in {
+        default = ng.auto.nixGLDefault;
+        nixGLDefault = ng.auto.nixGLDefault;
+        nixGLNvidia = ng.auto.nixGLNvidia;
+        nixGLNvidiaBumblebee = ng.auto.nixGLNvidiaBumblebee;
+        nixGLIntel = ng.nixGLIntel;
+        nixVulkanNvidia = ng.auto.nixVulkanNvidia;
+        nixVulkanIntel = ng.nixVulkanIntel;
+      };
     mkHome = system: machine: home-manager.lib.homeManagerConfiguration {
       pkgs = (nixpkgs.legacyPackages.${system}.appendOverlays [ fjOverlay ]);
       extraSpecialArgs = {
-        inherit sops-nix walker nixgl mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex machine;
+        inherit sops-nix walker mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex machine;
         inherit dotfiles-private;
         inherit system;
+        nixgl = nixgl // {
+          packages = (nixgl.packages or { }) // {
+            ${system} = mkNixglPackages system;
+          };
+        };
       };
       modules = [ ./home.nix ];
     };

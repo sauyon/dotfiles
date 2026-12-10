@@ -252,7 +252,7 @@ in
           "hyprland.start"
           (mkLuaInline ''
             function()
-              hl.exec_cmd("${pkgs.xorg.xrdb}/bin/xrdb -merge ${config.home.homeDirectory}/.Xresources")
+              hl.exec_cmd("${pkgs.xrdb}/bin/xrdb -merge ${config.home.homeDirectory}/.Xresources")
               hl.exec_cmd("mako")
               hl.exec_cmd("hypr-fullscreen-inhibit")
               hl.exec_cmd("elephant")

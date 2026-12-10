@@ -3472,22 +3472,22 @@ in
     # What grip-mode shells out to; top-level `grip` is an unrelated CD ripper.
     pkgs.python3Packages.grip
     pkgs.cloudflare-warp
+    # Kept while migrating the recovery vault off Cryptomator onto KeePass
+    # (install/wif/migrate-cryptomator-to-keepass.sh). Once the KDBX 4 vault is
+    # verified on Drive, cryptomator-cli, nix/cryptomator-cli.nix, and
+    # flake.nix's cryptomator-cli-wrapped output can be removed.
     cryptomator-cli
-    # The vault holding the dotfiles paper recovery identity lives in the
-    # personal Drive, and cryptomator-cli's `unlock` mounts a LOCAL directory
-    # only. gdrive does not mount anything, so the vault is worked on as a copy:
-    # `gdrive files download --recursive` the vault folder, unlock the copy,
-    # write through the mount, lock, then `gdrive files upload` only the new
-    # encrypted files into the Drive folder they belong to.
+    # The recovery vault (migrating from Cryptomator to a KDBX 4 .kdbx file)
+    # lives in personal Drive. gdrive does not mount anything, so the vault is
+    # worked on as a local copy (in tmpfs when decrypting): download, update,
+    # and upload/update only the encrypted vault file back to Drive.
     #
     # `gdrive account add` leaves a Drive refresh token under ~/.config/gdrive3.
     # That is the credential class report A6.3 warns about, and the reason
     # rclone was removed. `gdrive account remove` when the vault work is done.
     #
-    # NEVER write the paper key into the vault's Drive folder directly: the vault
-    # is a tree of encrypted blobs, and a file dropped in unencrypted is an
-    # unrevocable master backdoor sitting in cleartext in cloud storage. Only
-    # files cryptomator wrote go back up.
+    # NEVER upload decrypted recovery keys to Drive: only the encrypted .kdbx
+    # (or Cryptomator ciphertext blobs while retiring Cryptomator) goes up.
     pkgs.gdrive3
     # CLI tools for the host TPM (/dev/tpmrm0, whose udev rules and `tss` group
     # live in system/packages' tpm2-tss). gnome-keyring-tpm already calls the
@@ -3527,6 +3527,11 @@ in
     # bitwarden-written manifest has been observed there under either browser.
     # Pairs with the polkit action + pam_fprintd wiring in system/.
     pkgs.bitwarden-desktop
+    # Offline/Drive-backed recovery vault (KDBX 4, AES-256 + Argon2id),
+    # replacing the Cryptomator recovery vault. Ships both the `keepassxc` GUI
+    # and `keepassxc-cli` (used by install/wif/migrate-cryptomator-to-keepass.sh
+    # and for non-GUI attachment export during break-glass recovery).
+    pkgs.keepassxc
     # gvfs must be *installed*, not just referenced by store path the way most
     # things here are: GIO reaches its udisks2 volume monitor over D-Bus, and
     # dbus-broker only activates names whose .service files sit in a directory

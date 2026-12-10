@@ -18,7 +18,8 @@ steps that cannot be committed to git.
   sacrificing present-day hardware isolation to do so prematurely.
 - **Symmetric crypto at rest — quantum-safe.** AES-256-GCM, ChaCha20-Poly1305,
   LUKS2, GCP KMS `host-key`, `secrets.yaml` payload encryption, and the
-  Cryptomator recovery vault remain secure at 256-bit key strength.
+  KeePass recovery vault (KDBX 4, AES-256 + Argon2id; migrated from
+  Cryptomator) remain secure at 256-bit key strength.
 
 ## What this repo enforces
 

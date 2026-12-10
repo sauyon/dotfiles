@@ -14,10 +14,11 @@ creation_rules:
     # device identities are decrypt-only by design, so none of them can).
     # tests/sops-recipients.sh is what notices when that step was forgotten.
     #
-    # Recovery root is the Cryptomator vault on the personal Drive:
-    # passphrase-encrypted, scrypt N=32768, format 8, SIV_CTRMAC; a storage
-    # compromise yields ciphertext and an offline attack bounded by the
-    # passphrase, not by KMS availability. No paper print required.
+    # Recovery root is the KeePass vault (KDBX 4, AES-256, Argon2id) on the
+    # personal Drive (migrated from Cryptomator via
+    # install/wif/migrate-cryptomator-to-keepass.sh): a storage compromise
+    # yields ciphertext and an offline attack bounded by the master passphrase,
+    # not by KMS availability. No paper print required.
     gcp_kms: "projects/sauyon-dotfiles/locations/global/keyRings/nix-keyring/cryptoKeys/host-key"
     # Offline paper recovery (report A6.4, A7 step 1). Same creation rule as
     # gcp_kms, so it is the same key group: this recipient ALONE decrypts, with

@@ -139,6 +139,7 @@ where it gates the build instead of being checked after the fact.
 # purpose: `wif-tpm.sh` is the only one that talks to Google, and it does a real
 # token exchange with the superseded file key on every run (see its header).
 ./tests/sops-recipients.sh       # .sops.yaml's one key group, and what secrets.yaml is encrypted to
+./tests/migrate-cryptomator-to-keepass.sh # KDBX 4 Argon2id recovery-vault migration, round-trip & safety guards
 ./tests/wif-jwks.sh              # jwks-remove-kid.py's refusals, on crafted files
 ./tests/wif-publish-guard.sh     # jwks-publish-guard.py, the de-authorise-the-fleet preflight
 ./tests/wif-sts-classify.sh      # sts-classify.py: accepted vs rejected vs void

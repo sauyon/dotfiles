@@ -6,14 +6,20 @@
 # before and after `hms` installs KeePassXC.
 #
 # Examples:
-#   # End-to-end from Google Drive (download -> unlock in tmpfs -> .kdbx -> upload):
-#   gdrive account add
-#   gdrive files list --query "name contains 'vault' and trashed = false"
+#   # End-to-end from Google Drive via gwscli (auto-finds vault.cryptomator ->
+#   # downloads into tmpfs -> unlocks -> writes KDBX 4 -> uploads .kdbx):
+#   gwscli auth login drive
+#   ./install/wif/migrate-cryptomator-to-keepass.sh \
+#     --drive-auto \
+#     -o "${XDG_RUNTIME_DIR:-/tmp}/recovery.kdbx" \
+#     --upload-drive
+#   gwscli auth logout
+#
+#   # Or specify the Drive folder ID explicitly:
 #   ./install/wif/migrate-cryptomator-to-keepass.sh \
 #     --drive-vault-id <VAULT_FOLDER_ID> \
 #     -o "${XDG_RUNTIME_DIR:-/tmp}/recovery.kdbx" \
 #     --upload-drive
-#   gdrive account remove <ACCOUNT>
 #
 #   # From an already-downloaded local Cryptomator vault:
 #   ./install/wif/migrate-cryptomator-to-keepass.sh \

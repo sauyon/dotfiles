@@ -165,6 +165,44 @@ else
   bad "refuses symlink escaping source vault (unexpected error: $err)"
 fi
 
+# ── 7. Stubbed gwscli upload path ───────────────────────────────────────────
+stub_gwscli="$tmp/stub-gwscli"
+gws_log="$tmp/gwscli.log"
+cat > "$stub_gwscli" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$gws_log"
+if [ "\$1" = "drive" ] && [ "\$2" = "create_file" ]; then
+  printf '{"id":"mock-kdbx-file-id-123","title":"recovery.kdbx"}\n'
+  exit 0
+fi
+echo "unexpected stub call: \$*" >&2
+exit 1
+STUB
+chmod +x "$stub_gwscli"
+
+if up_out=$("$script" \
+    --plaintext-dir "$vault" \
+    -o "$tmp/uploaded.kdbx" \
+    --argon2-memory-mib 16 \
+    --argon2-iterations 2 \
+    --argon2-parallelism 2 \
+    --keepass-password-file "$pw_file" \
+    --keepassxc-cli "$KPX_CLI" \
+    --gwscli-bin "$stub_gwscli" \
+    --upload-drive \
+    --drive-parent "folder-xyz" 2>&1); then
+  if printf '%s' "$up_out" | grep -q 'mock-kdbx-file-id-123' \
+     && grep -q -- '--contentMimeType application/x-keepass2' "$gws_log" \
+     && grep -q -- '--disableConversionToGoogleType' "$gws_log" \
+     && grep -q -- '--parentId folder-xyz' "$gws_log"; then
+    ok "gwscli upload invokes drive create_file with binary mime + parentId"
+  else
+    bad "gwscli upload invokes drive create_file with binary mime + parentId"$'\n'"$up_out"$'\n'"$(cat "$gws_log")"
+  fi
+else
+  bad "gwscli upload path succeeds"$'\n'"$up_out"
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
   echo "$n checks, all good"

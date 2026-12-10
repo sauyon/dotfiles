@@ -3476,19 +3476,11 @@ in
     # (install/wif/migrate-cryptomator-to-keepass.sh). Once the KDBX 4 vault is
     # verified on Drive, cryptomator-cli, nix/cryptomator-cli.nix, and
     # flake.nix's cryptomator-cli-wrapped output can be removed.
+    # Drive access uses `gwscli` (gwscli.nix), whose OAuth client credentials
+    # are already managed by sops-nix (`gwscliClientCredentials`). Run
+    # `gwscli auth logout` when vault work is done so no Drive refresh token
+    # lingers (report A6.3).
     cryptomator-cli
-    # The recovery vault (migrating from Cryptomator to a KDBX 4 .kdbx file)
-    # lives in personal Drive. gdrive does not mount anything, so the vault is
-    # worked on as a local copy (in tmpfs when decrypting): download, update,
-    # and upload/update only the encrypted vault file back to Drive.
-    #
-    # `gdrive account add` leaves a Drive refresh token under ~/.config/gdrive3.
-    # That is the credential class report A6.3 warns about, and the reason
-    # rclone was removed. `gdrive account remove` when the vault work is done.
-    #
-    # NEVER upload decrypted recovery keys to Drive: only the encrypted .kdbx
-    # (or Cryptomator ciphertext blobs while retiring Cryptomator) goes up.
-    pkgs.gdrive3
     # CLI tools for the host TPM (/dev/tpmrm0, whose udev rules and `tss` group
     # live in system/packages' tpm2-tss). gnome-keyring-tpm already calls the
     # nixpkgs build by store path; listing it here keeps `tpm2_*` on PATH too.

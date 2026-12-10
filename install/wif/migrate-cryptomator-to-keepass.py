@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -42,6 +43,8 @@ from pykeepass.kdbx_parsing import kdf_uuids
 SKIP_FILENAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
 MAX_TEXT_NOTES_BYTES = 256 * 1024
 DEFAULT_FUSE_MOUNTER = "org.cryptomator.frontend.fuse.mount.LinuxFuseMountProvider"
+DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
+KDBX_MIME = "application/x-keepass2"
 
 
 def eprint(*args: object) -> None:
@@ -148,25 +151,127 @@ def find_vault_root(root: Path) -> Path:
     )
 
 
-def download_drive_vault(folder_id: str, staging_dir: Path, gdrive_bin: str) -> Path:
+def run_gwscli_json(gwscli_bin: str, args: list[str]) -> dict[str, object]:
+    proc = subprocess.run(
+        [gwscli_bin, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SystemExit(
+            f"gwscli {' '.join(args[:2])} failed (exit {proc.returncode}): {detail}\n"
+            "If unauthenticated, run `gwscli auth login drive` in your terminal first."
+        )
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(
+            f"gwscli {' '.join(args[:2])} returned non-JSON output: {exc}\n{proc.stdout[:400]}"
+        ) from exc
+
+
+def gwscli_search_all(gwscli_bin: str, query: str) -> list[dict[str, object]]:
+    seen: dict[str, dict[str, object]] = {}
+    page_token: str | None = None
+    while True:
+        args = [
+            "drive",
+            "search_files",
+            "--query",
+            query,
+            "--excludeContentSnippets",
+            "--pageSize",
+            "100",
+        ]
+        if page_token:
+            args.extend(["--pageToken", page_token])
+        data = run_gwscli_json(gwscli_bin, args)
+        for item in data.get("files") or []:
+            fid = item.get("id")
+            if isinstance(fid, str):
+                seen[fid] = item
+        nxt = data.get("nextPageToken")
+        if not nxt:
+            break
+        page_token = str(nxt)
+    return list(seen.values())
+
+
+def discover_drive_vault_folder(gwscli_bin: str) -> str:
+    eprint("Searching Google Drive for vault.cryptomator via gwscli...")
+    matches = gwscli_search_all(gwscli_bin, "title = 'vault.cryptomator' and trashed = false")
+    parents: list[tuple[str, str]] = []
+    for item in matches:
+        pid = item.get("parentId")
+        if isinstance(pid, str) and pid:
+            parents.append((pid, str(item.get("id", ""))))
+    if not parents:
+        raise SystemExit(
+            "no vault.cryptomator found in Google Drive (pass --drive-vault-id <FOLDER_ID> if nested differently)"
+        )
+    unique_parents = sorted({p for p, _ in parents})
+    if len(unique_parents) > 1:
+        raise SystemExit(
+            "multiple Cryptomator vaults found in Google Drive; pass --drive-vault-id explicitly: "
+            + ", ".join(unique_parents)
+        )
+    folder_id = unique_parents[0]
+    eprint(f"Found Cryptomator vault folder on Drive: {folder_id}")
+    return folder_id
+
+
+def download_drive_folder_recursive(
+    gwscli_bin: str, folder_id: str, dest_dir: Path
+) -> int:
+    dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    children = gwscli_search_all(
+        gwscli_bin, f"parentId = '{folder_id}' and trashed = false"
+    )
+    children.sort(key=lambda f: (str(f.get("title", "")), str(f.get("id", ""))))
+    count = 0
+    for item in children:
+        fid = str(item.get("id", ""))
+        title = str(item.get("title", ""))
+        mime = str(item.get("mimeType", ""))
+        if not fid or not title:
+            continue
+        if "/" in title or title in (".", ".."):
+            raise SystemExit(f"refusing unsafe Drive filename: {title!r} ({fid})")
+        target = dest_dir / title
+        if mime == DRIVE_FOLDER_MIME:
+            count += download_drive_folder_recursive(gwscli_bin, fid, target)
+        else:
+            proc = subprocess.run(
+                [
+                    gwscli_bin,
+                    "drive",
+                    "download_file_content",
+                    "--fileId",
+                    fid,
+                    "-o",
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()
+                raise SystemExit(
+                    f"gwscli failed to download {title} ({fid}): {detail}"
+                )
+            count += 1
+    return count
+
+
+def download_drive_vault(folder_id: str, staging_dir: Path, gwscli_bin: str) -> Path:
     dl_dir = staging_dir / "vault-download"
     dl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    eprint(f"Downloading Cryptomator vault ({folder_id}) from Google Drive into tmpfs...")
-    cmd = [
-        gdrive_bin,
-        "files",
-        "download",
-        "--recursive",
-        "--destination",
-        str(dl_dir),
-        folder_id,
-    ]
-    res = subprocess.run(cmd, check=False)
-    if res.returncode != 0:
-        raise SystemExit(
-            f"gdrive download failed (exit {res.returncode}). "
-            "Make sure an account is active (`gdrive account list` / `gdrive account add`)."
-        )
+    eprint(f"Downloading Cryptomator vault ({folder_id}) from Google Drive into tmpfs via gwscli...")
+    nfiles = download_drive_folder_recursive(gwscli_bin, folder_id, dl_dir)
+    eprint(f"Downloaded {nfiles} encrypted vault file(s) into tmpfs.")
     return find_vault_root(dl_dir)
 
 
@@ -485,16 +590,26 @@ def verify_kdbx(
             )
 
 
-def upload_to_drive(kdbx_path: Path, gdrive_bin: str, parent_id: str | None) -> str:
-    cmd = [gdrive_bin, "files", "upload", "--print-only-id"]
+def upload_to_drive(kdbx_path: Path, gwscli_bin: str, parent_id: str | None) -> str:
+    args = [
+        "drive",
+        "create_file",
+        "--title",
+        kdbx_path.name,
+        "--contentMimeType",
+        KDBX_MIME,
+        "--disableConversionToGoogleType",
+        "--filePath",
+        str(kdbx_path),
+    ]
     if parent_id:
-        cmd.extend(["--parent", parent_id])
-    cmd.append(str(kdbx_path))
-    eprint(f"Uploading encrypted {kdbx_path.name} to Google Drive...")
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise SystemExit(f"gdrive upload failed: {proc.stderr.strip() or proc.stdout.strip()}")
-    return proc.stdout.strip()
+        args.extend(["--parentId", parent_id])
+    eprint(f"Uploading encrypted {kdbx_path.name} to Google Drive via gwscli...")
+    data = run_gwscli_json(gwscli_bin, args)
+    fid = data.get("id")
+    if not isinstance(fid, str) or not fid:
+        raise SystemExit(f"gwscli drive create_file returned no file id: {data}")
+    return fid
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -503,8 +618,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument(
+        "--drive-auto",
+        action="store_true",
+        help="Auto-locate vault.cryptomator on Google Drive via gwscli and download its parent folder into tmpfs",
+    )
+    src.add_argument(
         "--drive-vault-id",
-        help="Google Drive folder ID of the Cryptomator vault (downloaded via gdrive into tmpfs)",
+        help="Google Drive folder ID of the Cryptomator vault (downloaded via gwscli into tmpfs)",
     )
     src.add_argument(
         "--vault-dir",
@@ -560,7 +680,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--upload-drive",
         action="store_true",
-        help="Upload the verified .kdbx file to Google Drive via gdrive",
+        help="Upload the verified .kdbx file to Google Drive via gwscli",
     )
     p.add_argument(
         "--drive-parent",
@@ -570,7 +690,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--cryptomator-password-file", help=argparse.SUPPRESS)
     p.add_argument("--keepass-password-file", help=argparse.SUPPRESS)
     p.add_argument("--cryptomator-bin", default=shutil.which("cryptomator-cli") or "cryptomator-cli")
-    p.add_argument("--gdrive-bin", default=shutil.which("gdrive") or "gdrive")
+    p.add_argument("--gwscli-bin", default=shutil.which("gwscli") or "gwscli")
     p.add_argument("--keepassxc-cli", default=shutil.which("keepassxc-cli") or "")
     return p.parse_args(argv)
 
@@ -585,13 +705,13 @@ def main(argv: list[str]) -> int:
     repo_root = find_repo_root(Path(__file__).parent)
     output_kdbx = ensure_safe_output_path(args.output, force=args.force, repo_root=repo_root)
 
-    needs_cryptomator = args.drive_vault_id is not None or args.vault_dir is not None
-    needs_gdrive = args.drive_vault_id is not None or args.upload_drive
+    needs_cryptomator = args.drive_auto or args.drive_vault_id is not None or args.vault_dir is not None
+    needs_gwscli = args.drive_auto or args.drive_vault_id is not None or args.upload_drive
 
     if needs_cryptomator and not shutil.which(args.cryptomator_bin):
         raise SystemExit(f"cryptomator-cli not found: {args.cryptomator_bin}")
-    if needs_gdrive and not shutil.which(args.gdrive_bin):
-        raise SystemExit(f"gdrive not found: {args.gdrive_bin}")
+    if needs_gwscli and not shutil.which(args.gwscli_bin):
+        raise SystemExit(f"gwscli not found: {args.gwscli_bin}")
 
     keepassxc_cli = args.keepassxc_cli if (args.keepassxc_cli and shutil.which(args.keepassxc_cli)) else None
 
@@ -623,8 +743,9 @@ def main(argv: list[str]) -> int:
             staging_dir = Path(tempfile.mkdtemp(prefix="migrate-kdbx.", dir=tmpfs_base))
             os.chmod(staging_dir, 0o700)
 
-            if args.drive_vault_id is not None:
-                vault_dir = download_drive_vault(args.drive_vault_id, staging_dir, args.gdrive_bin)
+            if args.drive_auto or args.drive_vault_id is not None:
+                folder_id = args.drive_vault_id or discover_drive_vault_folder(args.gwscli_bin)
+                vault_dir = download_drive_vault(folder_id, staging_dir, args.gwscli_bin)
             else:
                 vault_dir = find_vault_root(args.vault_dir.expanduser().resolve())
 
@@ -666,10 +787,10 @@ def main(argv: list[str]) -> int:
         print("Note: keepassxc-cli not on PATH; verified via pykeepass round-trip only.")
 
     if args.upload_drive:
-        file_id = upload_to_drive(output_kdbx, args.gdrive_bin, args.drive_parent)
+        file_id = upload_to_drive(output_kdbx, args.gwscli_bin, args.drive_parent)
         print(f"Uploaded to Google Drive (file id: {file_id})")
         print("Next: verify you can re-download and open the Drive copy in KeePassXC,")
-        print("then run `gdrive account remove <account>` so no Drive refresh token remains on disk.")
+        print("then run `gwscli auth logout` if you do not want a Drive token cached on disk.")
 
     return 0
 

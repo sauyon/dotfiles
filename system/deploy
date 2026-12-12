@@ -221,6 +221,11 @@ if [ -e /proc/sys/kernel/nmi_watchdog ]; then
   sudo sysctl -q -p /etc/sysctl.d/90-nmi-watchdog.conf
 fi
 
+# Apply etc/sysctl.d/90-arp-flux.conf immediately without rebooting.
+if [ -e /proc/sys/net/ipv4/conf/all/arp_ignore ]; then
+  sudo sysctl -q -p /etc/sysctl.d/90-arp-flux.conf
+fi
+
 # Reload NetworkManager.conf drop-ins (etc/NetworkManager/conf.d/*) without
 # restarting the daemon or dropping active links.
 if systemctl is-active --quiet NetworkManager.service; then

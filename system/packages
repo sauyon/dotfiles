@@ -58,6 +58,11 @@ rtkit
 
 # firmware blobs for the kernel, whichever kernel that is
 linux-firmware
+# Regulatory database (/usr/lib/firmware/regulatory.db) loaded by cfg80211 at
+# boot. Without it, the kernel logs `failed to load regulatory.db` and stays
+# stuck on the restrictive world regdomain (00), ignoring AP country IEs
+# (JP/US) and capping 5/6 GHz channels and TX power. Also pulls in `iw`.
+wireless-regdb
 
 # system services
 polkit

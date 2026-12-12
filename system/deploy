@@ -221,6 +221,12 @@ if [ -e /proc/sys/kernel/nmi_watchdog ]; then
   sudo sysctl -q -p /etc/sysctl.d/90-nmi-watchdog.conf
 fi
 
+# Reload NetworkManager.conf drop-ins (etc/NetworkManager/conf.d/*) without
+# restarting the daemon or dropping active links.
+if systemctl is-active --quiet NetworkManager.service; then
+  sudo nmcli general reload conf
+fi
+
 # Ensure the PQ-hybrid SSH host key referenced by etc/ssh/sshd_config.d/05-pqc.conf
 # exists (without running `ssh-keygen -A`, which would regenerate deleted RSA/ECDSA
 # host keys), and reload sshd if it is already running (reload keeps active SSH

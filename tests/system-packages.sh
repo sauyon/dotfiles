@@ -107,6 +107,11 @@ check "host name is used literally, not as a pattern" \
 check "the real shared list wants pkgfile" 1 \
   "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx pkgfile)"
 
+# Kernel cfg80211 loads /usr/lib/firmware/regulatory.db at boot; without it,
+# hosts stay stuck in world regdomain 00 and cannot honor AP country IEs.
+check "the real shared list wants wireless-regdb" 1 \
+  "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx wireless-regdb)"
+
 # User-level packages belong in home.nix / orca.nix, not system/packages:
 # Orca's Computer Use runtime (PyGObject, GI typelibs, org.a11y.Bus) is
 # self-contained in Nix, and bluetui + tpm2-tools are user CLI/TUI tools.

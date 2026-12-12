@@ -85,9 +85,14 @@ let
   ];
   kbOptions = "ctrl:nocaps,ctrl:swapcaps";
 
-  # Windows that get plain US QWERTY while focused. steam_app_230410 is
-  # Warframe (Proton), its Steam app id as Xwayland WM_CLASS.
-  qwertyClasses = [ "steam_app_230410" ];
+  # Windows that get plain US QWERTY while focused. Steam app ids as Xwayland
+  # WM_CLASS (Proton):
+  #   - steam_app_230410: Warframe
+  #   - steam_app_2694490: Path of Exile 2
+  qwertyClasses = [
+    "steam_app_230410"
+    "steam_app_2694490"
+  ];
 in
 {
   enable = true;

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cases for the per-window keyboard layout hook (window.active in hyprland.nix):
-# QWERTY while Warframe has focus, Colemak everywhere else.
+# QWERTY while Warframe or Path of Exile 2 has focus, Colemak everywhere else.
 #
 # Like hyprland-zen-popup.sh, these load the *generated* hyprland.lua under a
 # stub `hl`, so what is under test is the Lua that ships. The stub records every
@@ -90,11 +90,21 @@ check "focusing warframe switches every keyboard to qwerty" "$QWERTY" <<'LUA'
 emit("window.active", { class = "steam_app_230410" })
 LUA
 
+check "focusing path of exile 2 switches every keyboard to qwerty" "$QWERTY" <<'LUA'
+emit("window.active", { class = "steam_app_2694490" })
+LUA
+
 # Kept options matter: hl.device replaces the keymap wholesale, so dropping
 # kb_options here would silently lose Caps-as-Ctrl inside the game.
 check "leaving warframe restores colemak with options intact" "$QWERTY
 $COLEMAK" <<'LUA'
 emit("window.active", { class = "steam_app_230410" })
+emit("window.active", { class = "com.mitchellh.ghostty" })
+LUA
+
+check "leaving path of exile 2 restores colemak with options intact" "$QWERTY
+$COLEMAK" <<'LUA'
+emit("window.active", { class = "steam_app_2694490" })
 emit("window.active", { class = "com.mitchellh.ghostty" })
 LUA
 

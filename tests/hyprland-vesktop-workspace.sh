@@ -2,10 +2,11 @@
 # Cases for the Vesktop-to-workspace-8 hook (defined in hyprland.nix).
 #
 # Vesktop is the user's Discord client and lives on workspace 8 regardless of
-# where it was launched from. WM_CLASS is "Vesktop" (capital V) -- StartupWMClass
-# in the desktop entry. Class, not title, is the match: Vesktop windows change
-# title constantly per-server / per-channel, and any other app is free to put
-# "Vesktop" in a title.
+# where it was launched from. XWayland reports WM_CLASS "Vesktop" (capital V,
+# StartupWMClass in the desktop entry), while native Wayland (Electron 45's
+# default) reports app_id "vesktop" (lowercase). Class, not title, is the match:
+# Vesktop windows change title constantly per-server / per-channel, and any
+# other app is free to put "Vesktop" in a title.
 #
 # We pin via a window.open handler rather than a static windowrulev2 to keep
 # the per-window behaviour colocated with the rest of this file's hooks (the
@@ -108,11 +109,19 @@ check() {
   fi
 }
 
-# The case the handler exists for: a Vesktop window maps and gets pinned to 8.
-check "vesktop window.open moves to workspace 8" \
+# The case the handler exists for: a Vesktop window maps and gets pinned to 8
+# (both XWayland "Vesktop" and native Wayland "vesktop").
+check "vesktop (X11 class) window.open moves to workspace 8" \
   'dsp.window.move window=<window> workspace=8' <<'LUA'
 local w = { class = "Vesktop", title = "Vesktop",
             initial_title = "Vesktop", address = "0x1" }
+emit("window.open", w)
+LUA
+
+check "vesktop (Wayland app_id) window.open moves to workspace 8" \
+  'dsp.window.move window=<window> workspace=8' <<'LUA'
+local w = { class = "vesktop", title = "• Discord | Friends",
+            initial_title = "Discord", address = "0x4" }
 emit("window.open", w)
 LUA
 

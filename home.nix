@@ -739,6 +739,30 @@ let
     exec /opt/zoom/zoom "$@"
   '';
 
+  # Vesktop (Discord client + Vencord) wrapped for Arch + Hyprland:
+  # 1. config.lib.nixGL.wrap: without nixGL, Electron 45's GPU process tries to
+  #    open NixOS's /run/opengl-driver/lib/gbm/dri_gbm.so, fails EGL
+  #    initialization (EGL_NOT_INITIALIZED), and loops crashing GPU processes.
+  # 2. NIXOS_SPEECH=False: nixpkgs' vesktop defaults withTTS = true, which adds
+  #    --enable-speech-dispatcher. Without a speech-dispatcher daemon on Arch,
+  #    libspeechd's autospawn fails in fork_exec -> write_err_and_exit ->
+  #    close(), tripping Chromium's FD-ownership check with a SIGTRAP coredump
+  #    on every launch. Wrapping with --set-default avoids rebuilding
+  #    pkgs.vesktop from source (which .override { withTTS = false; } would do).
+  vesktop = config.lib.nixGL.wrap (pkgs.symlinkJoin {
+    name = "vesktop-${pkgs.vesktop.version}-no-speech";
+    paths = [ pkgs.vesktop ];
+    meta = (pkgs.vesktop.meta or { }) // {
+      outputsToInstall = [ "out" ];
+    };
+    nativeBuildInputs = [ pkgs.makeWrapper ];
+    postBuild = ''
+      rm "$out/bin/vesktop"
+      makeWrapper "${pkgs.vesktop}/bin/vesktop" "$out/bin/vesktop" \
+        --set-default NIXOS_SPEECH False
+    '';
+  });
+
   # Steam is the pacman package (system/packages.shiori), but it inherits a PATH
   # whose first entry is ~/.nix-profile/bin, and that breaks it in one measured
   # way. Steam shells out to `xdg-user-dir <key>` (the string in steamclient.so is
@@ -3540,10 +3564,10 @@ in
     pkgs.pwvucontrol
     # Discord client. Was dropped while its build pulled pnpm-10.29.2, which
     # nixpkgs marks insecure (CVE-2026-48995, CVE-2026-50014). Under the current
-    # flake.lock it is vesktop 1.6.7 built with pnpm-11.27.0, which nixpkgs does
-    # not flag, so it needs no permittedInsecurePackages entry --
+    # flake.lock it needs no permittedInsecurePackages entry --
     # tests/insecure-packages.sh is what keeps that true across a lock bump.
-    pkgs.vesktop
+    # nixGL + NIXOS_SPEECH=False wrapper; see `vesktop` above.
+    vesktop
     pkgs.signal-desktop
     # Parsec remote-desktop client. nixGL-wrapped: a nixpkgs GL app
     # on Arch cannot find the host's mesa drivers on its own.

@@ -266,9 +266,11 @@ in
       }
 
       # Pin Vesktop to workspace 8. Vesktop is the user's Discord client and
-      # should live on ws8 regardless of where it was launched from. WM_CLASS is
-      # "Vesktop" (capital V) -- from the StartupWMClass in
-      # /nix/store/.../share/applications/vesktop.desktop. Static windowrulev2
+      # should live on ws8 regardless of where it was launched from. Under
+      # XWayland, WM_CLASS is "Vesktop" (capital V, matching StartupWMClass in
+      # vesktop.desktop); under native Wayland (Electron 45's default), the
+      # xdg-toplevel app_id is "vesktop" (lowercase). Match both so a platform
+      # switch never strands it on the active workspace. Static windowrulev2
       # would also work; using a window.open handler keeps the per-window
       # behaviour colocated with the rest of this file's hooks.
       {
@@ -276,7 +278,7 @@ in
           "window.open"
           (mkLuaInline ''
             function(w)
-              if w.class ~= "Vesktop" then return end
+              if w.class ~= "Vesktop" and w.class ~= "vesktop" then return end
               hl.dispatch(hl.dsp.window.move({ workspace = 8, window = w }))
             end'')
         ];

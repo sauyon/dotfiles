@@ -4281,31 +4281,32 @@ in
         mpris = {
           format = "{player_icon} {dynamic}";
           format-paused = "{status_icon} {dynamic}";
-          player-icons.default = "";
-          status-icons.paused = "";
+          player-icons.default = "󰐊";
+          status-icons.paused = "󰏤";
           dynamic-len = 40;
         };
         wireplumber = {
           format = "{icon} {volume}%";
           format-muted = "󰝟";
-          format-icons = [ "" "" "" ];
+          format-icons = [ "󰕿" "󰖀" "󰕾" ];
           on-click = "${pkgs.pwvucontrol}/bin/pwvucontrol";
+          on-click-right = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle";
           scroll-step = 5;
         };
         network = {
           format-wifi = "{icon} {essid}";
           format-icons = [ "󰤯" "󰤟" "󰤢" "󰤥" "󰤨" ];
-          format-ethernet = " {ifname}";
+          format-ethernet = "󰈀 {ifname}";
           format-disconnected = "󰖪 offline";
           tooltip-format = "{ifname}: {ipaddr}\n󰤨 {signalStrength}%";
           max-length = 30;
           on-click = "ghostty -e nmtui";
         };
         bluetooth = {
-          format = " {status}";
+          format = "󰂯 {status}";
           format-disabled = "󰂲";
-          format-connected = " {device_alias}";
-          format-connected-battery = " {device_alias} {device_battery_percentage}%";
+          format-connected = "󰂱 {device_alias}";
+          format-connected-battery = "󰂱 {device_alias} {device_battery_percentage}%";
           tooltip-format = "{controller_alias}\n{num_connections} connected";
           on-click = "ghostty -e bluetui";
         };

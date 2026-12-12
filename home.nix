@@ -346,6 +346,10 @@ let
   # Gas City: gc + the bd it drives + the dolt it manages as the city's data
   # plane. Only on gascityHosts; tests/gascity-packages.sh.
   gascity-pkg = import ./nix/gascity.nix { inherit pkgs; };
+  # Linux Superstrike: native HID++ 2.0 control app for the Logitech PRO X 2/3
+  # Superstrike mouse. Installed (nixGL-wrapped) on desktop Linux hosts below;
+  # pairs with system/etc/udev/rules.d/70-logitech-superstrike.rules.
+  superstrike-pkg = import ./nix/superstrike.nix { inherit pkgs; };
 
   # CVE-2026-111497: fixed in Brotli 1.2.1 (2026-10-21) and Node 24.22.2.
   # nixpkgs has both now, so the patched-toolchain shims below are inert
@@ -3581,6 +3585,12 @@ in
     # udev rule in system/etc/udev/rules.d/92-vial.rules to see the keyboard at
     # all -- deployed separately, this package alone is not enough.
     pkgs.vial
+    # Control app for the Logitech PRO X 2/3 Superstrike mouse (DPI, polling
+    # rate, haptics, button remapping, onboard profiles). nixGL-wrapped so
+    # WebKitGTK's WebGL 3D viewer finds the host's mesa drivers on Arch. Needs
+    # system/etc/udev/rules.d/70-logitech-superstrike.rules for non-root
+    # /dev/hidraw* access; tests/superstrike.sh.
+    (config.lib.nixGL.wrap superstrike-pkg)
     zoom # wayland wrapper bypassing Zoom's xcb-forcing launcher; see above
     # wl-copy/wl-paste: tridactyl's externalclipboardcmd and shell pipes. hyprshot
     # and elephant only reference it by store path, so it is not on PATH

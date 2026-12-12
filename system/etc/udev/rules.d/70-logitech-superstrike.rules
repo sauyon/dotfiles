@@ -1,0 +1,17 @@
+# Grant the logged-in user read/write access to Logitech HID++ devices so the
+# Superstrike control panel can run without root.
+#
+# IMPORTANT: this file MUST be numbered below 73 (we use 70). systemd's
+# 73-seat-late.rules is what turns the "uaccess" tag into a per-user ACL, and
+# udev applies rules in lexical order. A uaccess tag added by a 99-* rule is set
+# *after* 73 already ran, so it never becomes an ACL and the device stays
+# root-only (the classic "works until reboot, then no device" bug).
+#
+# TAG+="uaccess" handles seated sessions (e.g. fujiwara). GROUP="input" is the
+# fallback for hosts where logind does not treat the session as seated
+# (systemd-homed users absent from /etc/passwd; see 92-vial.rules).
+
+# All Logitech (046d) USB devices, including the LIGHTSPEED receiver and the
+# directly-attached (wired) mouse.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", GROUP="input", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"

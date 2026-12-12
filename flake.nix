@@ -350,6 +350,13 @@
     packages.aarch64-darwin.fj = import ./nix/forgejo-cli.nix {
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
     };
+    # Native Linux control app for the Logitech PRO X 2/3 Superstrike mouse
+    # (see ./nix/superstrike.nix). Also installed (nixGL-wrapped) on desktop
+    # Linux hosts in home.nix; exposed here so `nix build .#superstrike` works
+    # without evaluating a whole home-manager configuration.
+    packages.x86_64-linux.superstrike = import ./nix/superstrike.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    };
     # `nix develop .#phone`: adb and friends for debugging an Android phone
     # over USB (see ./nix/phone-shell.nix for what is in it and why it is a
     # shell and not part of home.packages). Linux only: the phone gets plugged

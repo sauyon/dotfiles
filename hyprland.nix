@@ -2,6 +2,7 @@
   pkgs,
   config,
   edgeGap,
+  edgeGapOutput,
   laptopScale,
   hyprDpmsPhysical,
   hostname,
@@ -227,14 +228,18 @@ in
       mirror = "eDP-1";
     };
 
+    # OLED burn-in edge gap for the Samsung S90F TV only (matched by EDID
+    # description so other monitors on HDMI-A-1 or any other port stay at 0).
+    # Hyprland's Lua HL.CssGap takes a named table, not a positional array
+    # (a list like [0 20 20 20] silently parses as [0, 0, 0, 0]).
     workspace_rule = {
-      workspace = "m[HDMI-A-1]";
-      gaps_out = [
-        0
-        edgeGap
-        edgeGap
-        edgeGap
-      ];
+      workspace = "m[desc:${edgeGapOutput}]";
+      gaps_out = {
+        top = 0;
+        right = edgeGap;
+        bottom = edgeGap;
+        left = edgeGap;
+      };
     };
 
     device = map (name: {

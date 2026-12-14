@@ -266,7 +266,13 @@ let
     ghosttyFontSize = 14;
   };
 
-  edgeGap = if hostname == "fujiwara" then 20 else 0;
+  # Samsung S90F 4K OLED TV (EDID make + model + serial). Shared across
+  # kanshi's profile criteria, Waybar's `output` matcher, and Hyprland's
+  # `m[desc:...]` workspace rule so the 20px burn-in edge gap applies only to
+  # this TV regardless of host or port, while every other monitor gets a
+  # 0-margin Waybar and 0 gaps_out.
+  edgeGapOutput = "Samsung Electric Company S90F 0x01000E00";
+  edgeGap = 20;
   # Compositor scale for the internal panel, consumed by hyprland.nix's eDP-1
   # rule. Per-host because the panels differ: shiori's is 2880x1920 in 280x190mm
   # (~260dpi), which wants 2x; utsuho's is the 2560x1600 16" in the kanshi
@@ -4042,7 +4048,7 @@ in
           profile = {
             name = "fujiwara";
             outputs = [
-              { criteria = "Samsung Electric Company S90F 0x01000E00"; mode = "3840x2160"; position = "0,0"; scale = 1.0; }
+              { criteria = edgeGapOutput; mode = "3840x2160"; position = "0,0"; scale = 1.0; }
             ];
           };
         }
@@ -4142,7 +4148,7 @@ in
   # through config.lib.nixGL.wrap even after the shim learned to refuse it.
   targets.genericLinux.nixGL.defaultWrapper = lib.mkIf (!isDarwin && isDesktop) glWrapper;
 
-  wayland.windowManager.hyprland = lib.optionalAttrs (!isDarwin && isDesktop) (import ./hyprland.nix { inherit pkgs config edgeGap laptopScale hyprDpmsPhysical hostname; });
+  wayland.windowManager.hyprland = lib.optionalAttrs (!isDarwin && isDesktop) (import ./hyprland.nix { inherit pkgs config edgeGap edgeGapOutput laptopScale hyprDpmsPhysical hostname; });
 
   # Replaces the hyprland module's reload hook. With no compositor running,
   # hyprctl 0.56 prints "\n]\n" (no opening bracket) for `instances -j`, and the
@@ -4386,6 +4392,11 @@ in
           on-click = "${caffeine}/bin/caffeine toggle";
         };
       };
+      external = shared // {
+        modules-left = [ "hyprland/workspaces" "hyprland/window" ];
+        modules-center = [ "mpris" ];
+        modules-right = [ "wireplumber" "network" "bluetooth" "tray" "memory" "cpu" "custom/caffeine" "clock" "custom/notifications" ];
+      };
     in {
       enable = !isDarwin && isDesktop;
       systemd.enable = !isDarwin && isDesktop;
@@ -4401,14 +4412,14 @@ in
           modules-center = [ "mpris" ];
           modules-right = [ "wireplumber" "network" "battery" "tray" "memory" "cpu" "custom/caffeine" "clock" "custom/notifications" ];
         })
-        (shared // {
-          output = [ "!eDP-1" "*" ];
+        (external // {
+          output = [ edgeGapOutput ];
           margin-top = edgeGap;
           margin-left = edgeGap;
           margin-right = edgeGap;
-          modules-left = [ "hyprland/workspaces" "hyprland/window" ];
-          modules-center = [ "mpris" ];
-          modules-right = [ "wireplumber" "network" "bluetooth" "tray" "memory" "cpu" "custom/caffeine" "clock" "custom/notifications" ];
+        })
+        (external // {
+          output = [ "!eDP-1" "!${edgeGapOutput}" "*" ];
         })
       ];
       style = ''

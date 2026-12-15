@@ -114,7 +114,7 @@ LUA
 check "colemak-to-colemak focus changes apply once" "$COLEMAK" <<'LUA'
 emit("window.active", { class = "com.mitchellh.ghostty" })
 emit("window.active", { class = "zen-beta" })
-emit("window.active", { class = "Vesktop" })
+emit("window.active", { class = "com.discord.libdiscord" })
 LUA
 
 # Focus can land on nothing (last window closed, empty workspace).

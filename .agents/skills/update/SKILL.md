@@ -22,7 +22,7 @@ every change before accepting it, verify, push to `master`, and apply with
    ```
 3. Check hand-pinned packages in the repo for newer releases and bump versions,
    revs, and hashes where available (e.g. `orca.nix` + its skills rev and
-   generated hooks, `cursor-agent.nix`, `kimi-code.nix`, `delta.nix`,
+   generated hooks, `cursor-agent.nix`, `kimi-code.nix`, `delta.nix`, `discord-phoenix.nix`,
    `gwscli.nix`, `bitwarden-agent-access.nix`, `nix/gascity.nix`, `nix/forgejo-cli.nix`, NUR / `claude-code` /
    `claude-agent-acp` pins in `home.nix`, and all pinned tools in `mise.toml` —
    keeping `[tasks.bootstrap].tools.sops` in sync with `[tools].sops` and

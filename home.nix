@@ -873,30 +873,6 @@ let
     exec /opt/zoom/zoom "$@"
   '';
 
-  # Vesktop (Discord client + Vencord) wrapped for Arch + Hyprland:
-  # 1. config.lib.nixGL.wrap: without nixGL, Electron 45's GPU process tries to
-  #    open NixOS's /run/opengl-driver/lib/gbm/dri_gbm.so, fails EGL
-  #    initialization (EGL_NOT_INITIALIZED), and loops crashing GPU processes.
-  # 2. NIXOS_SPEECH=False: nixpkgs' vesktop defaults withTTS = true, which adds
-  #    --enable-speech-dispatcher. Without a speech-dispatcher daemon on Arch,
-  #    libspeechd's autospawn fails in fork_exec -> write_err_and_exit ->
-  #    close(), tripping Chromium's FD-ownership check with a SIGTRAP coredump
-  #    on every launch. Wrapping with --set-default avoids rebuilding
-  #    pkgs.vesktop from source (which .override { withTTS = false; } would do).
-  vesktop = config.lib.nixGL.wrap (pkgs.symlinkJoin {
-    name = "vesktop-${pkgs.vesktop.version}-no-speech";
-    paths = [ pkgs.vesktop ];
-    meta = (pkgs.vesktop.meta or { }) // {
-      outputsToInstall = [ "out" ];
-    };
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-    postBuild = ''
-      rm "$out/bin/vesktop"
-      makeWrapper "${pkgs.vesktop}/bin/vesktop" "$out/bin/vesktop" \
-        --set-default NIXOS_SPEECH False
-    '';
-  });
-
   # Steam is the pacman package (system/packages.shiori), but it inherits a PATH
   # whose first entry is ~/.nix-profile/bin, and that breaks it in one measured
   # way. Steam shells out to `xdg-user-dir <key>` (the string in steamclient.so is
@@ -2579,7 +2555,7 @@ attr=$attr
   '';
 in
 {
-  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ];
+  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./discord-phoenix.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ];
 
   home.stateVersion = "26.05";
 
@@ -3804,12 +3780,11 @@ in
     pkgs.hyprpicker
     pkgs.psi-notify
     pkgs.pwvucontrol
-    # Discord client. Was dropped while its build pulled pnpm-10.29.2, which
-    # nixpkgs marks insecure (CVE-2026-48995, CVE-2026-50014). Under the current
-    # flake.lock it needs no permittedInsecurePackages entry --
-    # tests/insecure-packages.sh is what keeps that true across a lock bump.
-    # nixGL + NIXOS_SPEECH=False wrapper; see `vesktop` above.
-    vesktop
+    # Discord Phoenix (native Rust/GPUI desktop client; packaged from the
+    # upstream .distro payload in discord-phoenix.nix until NixOS/nixpkgs#600743
+    # lands in nixpkgs-unstable). nixGL-wrapped so GPUI/CEF/media find the
+    # matching nixpkgs mesa drivers on Arch; tests/discord-phoenix.sh.
+    (config.lib.nixGL.wrap pkgs.discord-phoenix)
     pkgs.signal-desktop
     # Parsec remote-desktop client. nixGL-wrapped: a nixpkgs GL app
     # on Arch cannot find the host's mesa drivers on its own.

@@ -3760,9 +3760,16 @@ in
       # reach that socket can already `hyprctl dispatch focuswindow`, which
       # focuses unconditionally, whereas CWindow::activate() still honours
       # misc:focus_on_activate and per-window suppressevent rules.
+      # Also carries hyprland-idle-notify-noop-inhibit.patch: Hyprland 0.57.2's
+      # CIdleNotifyProtocol::setInhibit(bool) unconditionally calls n->update()
+      # even when isInhibited didn't change, so every window map/unmap (e.g.
+      # background Steam friend toast popups) invokes recheckIdleInhibitorStatus()
+      # -> setInhibit(false) -> ext_idle_notification_v1::resumed, waking DPMS
+      # with zero user input. Covered by tests/hyprland-idle-notify-noop-inhibit.sh.
       hyprland = prev.hyprland.overrideAttrs (old: {
         patches = (old.patches or []) ++ [
           ./patches/hyprland-activation-token-over-ipc.patch
+          ./patches/hyprland-idle-notify-noop-inhibit.patch
         ];
       });
     })

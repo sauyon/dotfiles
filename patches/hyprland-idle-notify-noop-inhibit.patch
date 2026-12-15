@@ -1,0 +1,39 @@
+Make `CIdleNotifyProtocol::setInhibit(bool)` a no-op when the state is unchanged.
+
+`CInputManager::recheckIdleInhibitorStatus()` is invoked on every window map,
+unmap, focus change, and fullscreen transition, and unconditionally calls
+`PROTO::idle->setInhibit(false)` whenever no idle inhibitor is active.
+
+In Hyprland 0.57.2, `CIdleNotifyProtocol::setInhibit(bool inhibited)` writes
+`isInhibited = inhibited` and calls `n->update()` on every `ext-idle-notify-v1`
+notification that obeys inhibitors without checking whether `isInhibited`
+actually changed. `CExtIdleNotification::update(0)` cancels the timer, calls
+`reset()` (emitting `ext_idle_notification_v1::resumed` if currently idled),
+and restarts the countdown from zero.
+
+As a result, any background window mapping or unmapping while the session is
+idle — for example Steam's 5-second XWayland `notificationtoasts_*_desktop`
+popups — wakes `hypridle`, triggers DPMS on, and resets the idle timer even
+with no user input and no active idle inhibitor.
+
+Guarding `setInhibit` with `if (isInhibited == inhibited) return;` makes
+repeated redundant calls (false -> false or true -> true) true no-ops while
+preserving real transitions:
+  - false -> true: stops timers and resets (resumes) obeying notifications.
+  - true -> false: starts fresh countdown timers from zero once inhibition ends.
+Notifications created while `isInhibited` is already true handle their own
+initial state in `CExtIdleNotification`'s constructor via `update()`.
+
+diff --git a/src/protocols/IdleNotify.cpp b/src/protocols/IdleNotify.cpp
+--- a/src/protocols/IdleNotify.cpp
++++ b/src/protocols/IdleNotify.cpp
+@@ -112,6 +112,9 @@ void CIdleNotifyProtocol::onActivity() {
+ }
+ 
+ void CIdleNotifyProtocol::setInhibit(bool inhibited) {
++    if (isInhibited == inhibited)
++        return;
++
+     isInhibited = inhibited;
+     for (auto const& n : m_notifications) {
+         if (n->inhibitorsAreObeyed())

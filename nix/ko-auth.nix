@@ -22,6 +22,8 @@ pkgs.buildGoModule {
   env.CGO_ENABLED = "0";
   env.GOTOOLCHAIN = "local";
 
+  # pkgs.buildGoModule sets GOFLAGS="-mod=vendor -trimpath" by default;
+  # installCheckPhase verifies -trimpath=true is recorded in build info.
   ldflags = [
     "-s"
     "-w"
@@ -34,6 +36,16 @@ pkgs.buildGoModule {
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
+
+    build_info=$(go version -m "$out/bin/ko-auth")
+    case "$build_info" in
+      *"-trimpath=true"*) ;;
+      *)
+        echo "ko-auth binary was not built with -trimpath" >&2
+        echo "$build_info" >&2
+        exit 1
+        ;;
+    esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
     for sub in request gcp-exec kube-exec revoke; do

@@ -10,7 +10,7 @@
 # defaults `--proxy-url` to `wss://ap.lesspassword.dev` with no native env var.
 # So we wrap `aac` to both prepend `bitwarden-cli` and `which` to PATH (making
 # `aac listen` self-contained even under a minimal environment) and inject
-# `--proxy-url "${AAC_PROXY_URL:-wss://ap.ko.ag}"` when no `--proxy-url` is
+# `--proxy-url "${AAC_PROXY_URL:-wss://koap.up.railway.app}"` when no `--proxy-url` is
 # passed and the invocation is not a help/version query or local-only
 # subcommand (`AAC_PROXY_URL=default` or explicit `--proxy-url` opts back into
 # upstream). We also install `pkgs.bitwarden-cli` in home.packages so
@@ -30,7 +30,7 @@
 #     | sha256sum | awk '{print $1}' | xargs nix hash convert --hash-algo sha256 --to sri
 let
   version = "0.11.0";
-  defaultProxyUrl = "wss://ap.ko.ag";
+  defaultProxyUrl = "wss://koap.up.railway.app";
 
   platformSpec =
     {

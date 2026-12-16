@@ -8,7 +8,7 @@
 #     (matching isCursorHost / tests/agent-clis.sh).
 #   * Building `bitwarden-agent-access` for this host produces a working `aac`
 #     wrapper whose `--version` matches the derivation, puts `bitwarden-cli`
-#     and `which` on PATH, defaults `--proxy-url` to `wss://ap.ko.ag` (with
+#     and `which` on PATH, defaults `--proxy-url` to `wss://koap.up.railway.app` (with
 #     `AAC_PROXY_URL` / `AAC_PROXY_URL=default` / explicit `--proxy-url`
 #     overrides, skipping help/version/connections), and ships a non-empty
 #     SKILL.md.
@@ -132,31 +132,31 @@ assert_argv() {
 }
 
 assert_argv "injects default relay for top-level --domain fetch" \
-  "[--proxy-url][wss://ap.ko.ag][--domain][example.com][--output][json]" \
+  "[--proxy-url][wss://koap.up.railway.app][--domain][example.com][--output][json]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" --domain example.com --output json
 
 assert_argv "injects default relay for connect" \
-  "[--proxy-url][wss://ap.ko.ag][connect][--domain][example.com]" \
+  "[--proxy-url][wss://koap.up.railway.app][connect][--domain][example.com]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" connect --domain example.com
 
 assert_argv "injects default relay for listen" \
-  "[--proxy-url][wss://ap.ko.ag][listen][--reusable-psk]" \
+  "[--proxy-url][wss://koap.up.railway.app][listen][--reusable-psk]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" listen --reusable-psk
 
 assert_argv "injects default relay for run even when child command has --help and --proxy-url after --" \
-  "[--proxy-url][wss://ap.ko.ag][run][--domain][example.com][--env-all][--][mycmd][--help][--proxy-url][http://ignored]" \
+  "[--proxy-url][wss://koap.up.railway.app][run][--domain][example.com][--env-all][--][mycmd][--help][--proxy-url][http://ignored]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" run --domain example.com --env-all -- mycmd --help --proxy-url http://ignored
 
 assert_argv "injects default relay for run without -- when child command has --help" \
-  "[--proxy-url][wss://ap.ko.ag][run][--domain][example.com][--env-all][mycmd][--help]" \
+  "[--proxy-url][wss://koap.up.railway.app][run][--domain][example.com][--env-all][mycmd][--help]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" run --domain example.com --env-all mycmd --help
 
 assert_argv "respects AAC_PROXY_URL override" \
   "[--proxy-url][wss://custom.example][--domain][example.com]" \
   env AAC_PROXY_URL=wss://custom.example "$tmp_dir/aac" --domain example.com
 
-assert_argv "empty AAC_PROXY_URL falls back to default wss://ap.ko.ag" \
-  "[--proxy-url][wss://ap.ko.ag][listen]" \
+assert_argv "empty AAC_PROXY_URL falls back to default wss://koap.up.railway.app" \
+  "[--proxy-url][wss://koap.up.railway.app][listen]" \
   env AAC_PROXY_URL= "$tmp_dir/aac" listen
 
 assert_argv "AAC_PROXY_URL=default omits --proxy-url (upstream default)" \
@@ -216,11 +216,11 @@ assert_argv "does not inject for -v connections clear" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" -v connections clear
 
 assert_argv "option value named help does not suppress injection" \
-  "[--proxy-url][wss://ap.ko.ag][--domain][help]" \
+  "[--proxy-url][wss://koap.up.railway.app][--domain][help]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" --domain help
 
 assert_argv "preserves whitespace in arguments" \
-  "[--proxy-url][wss://ap.ko.ag][--domain][my host]" \
+  "[--proxy-url][wss://koap.up.railway.app][--domain][my host]" \
   env -u AAC_PROXY_URL "$tmp_dir/aac" --domain "my host"
 
 env -u AAC_PROXY_URL STUB_EXIT_CODE=4 "$tmp_dir/aac" --domain example.com >/dev/null 2>&1

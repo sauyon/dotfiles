@@ -82,6 +82,11 @@ let
   # it only defines the package; this gates who installs it.
   isCursorHost = hostname == "utsuho";
 
+  # Local Mumble voice server (Murmur; pkgs.murmur): fujiwara only.
+  # Keeps the package, ini file, and systemd user unit under one gate;
+  # tests/mumble-server.sh pins this host scoping and unit/config wiring.
+  isMumbleHost = hostname == "fujiwara";
+
   # The body of every programs.zen-browser.profiles entry (see the profiles
   # attrset merge down in the zen block for why there is more than one).
   zenSharedProfile = {
@@ -3378,6 +3383,47 @@ in
     };
   };
 
+  # ── Mumble server (Murmur) ──────────────────────────────────────────────────
+  # Local/LAN voice server on fujiwara. Murmur auto-generates its self-signed
+  # TLS cert inside the SQLite database on first boot; `bonjour=false` because
+  # avahi-daemon is not active on fujiwara; empty `logfile=` sends logs to
+  # stderr -> journald (run `journalctl --user -u mumble-server` if the
+  # generated SuperUser password is ever needed).
+  xdg.configFile."mumble-server/mumble-server.ini" = lib.mkIf isMumbleHost {
+    text = ''
+      database=${config.xdg.dataHome}/mumble-server/mumble-server.sqlite
+      port=64738
+      host=
+      serverpassword=
+      bandwidth=558000
+      users=50
+      welcometext="Welcome to fujiwara Mumble."
+      logfile=
+      bonjour=false
+      allowping=true
+    '';
+  };
+
+  systemd.user.services.mumble-server = lib.mkIf isMumbleHost {
+    Unit = {
+      Description = "Mumble voice server (Murmur)";
+      After = [ "network-online.target" ];
+      Wants = [ "network-online.target" ];
+      X-Restart-Triggers = [
+        config.xdg.configFile."mumble-server/mumble-server.ini".source
+      ];
+    };
+    Service = {
+      Type = "simple";
+      ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p ${config.xdg.dataHome}/mumble-server";
+      ExecStart = "${lib.getExe pkgs.murmur} -fg -ini ${config.xdg.configHome}/mumble-server/mumble-server.ini";
+      ExecReload = "${pkgs.coreutils}/bin/kill -USR1 $MAINPID";
+      Restart = "on-failure";
+      RestartSec = 5;
+    };
+    Install.WantedBy = [ "default.target" ];
+  };
+
   home.packages = [
     # Unpinned: the fork's focus-steal fixes are not in v0.9.1, but upstream
     # #1621 closed COMPLETED and the pin no longer builds under zig 0.16.
@@ -3624,6 +3670,7 @@ in
   # package list.
   ++ private.waypipe.packages
   ++ lib.optional isCursorHost pkgs.cursor-agent-cli
+  ++ lib.optional isMumbleHost pkgs.murmur
   ++ lib.optionals isGascityHost [
     gascity-pkg
     pkgs.beads

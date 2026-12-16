@@ -8,7 +8,10 @@
 #     (matching isCursorHost / tests/agent-clis.sh).
 #   * Building `bitwarden-agent-access` for this host produces a working `aac`
 #     wrapper whose `--version` matches the derivation, puts `bitwarden-cli`
-#     and `which` on PATH, and ships a non-empty SKILL.md.
+#     and `which` on PATH, defaults `--proxy-url` to `wss://ap.ko.ag` (with
+#     `AAC_PROXY_URL` / `AAC_PROXY_URL=default` / explicit `--proxy-url`
+#     overrides, skipping help/version/connections), and ships a non-empty
+#     SKILL.md.
 #
 # Usage:
 #   ./tests/bitwarden-agent-access.sh
@@ -90,6 +93,188 @@ if [ -s "$skill" ] && grep -q '^name: agent-access$' "$skill"; then
   ok "bitwarden-agent-access ships share/bitwarden-agent-access/skills/agent-access/SKILL.md"
 else
   bad "bitwarden-agent-access SKILL.md missing or malformed in $out"
+fi
+
+# --- Wrapper unit tests (substituting real_aac with an argv-recording stub) ---
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+
+{
+  printf '#!%s\n' "$BASH"
+  cat <<'EOF'
+if [ -n "${STUB_PRINT_PATH:-}" ]; then
+  printf '%s\n' "$PATH"
+  exit 0
+fi
+for a in "$@"; do
+  printf '[%s]' "$a"
+done
+printf '\n'
+exit "${STUB_EXIT_CODE:-0}"
+EOF
+} > "$tmp_dir/stub-aac"
+chmod 0755 "$tmp_dir/stub-aac"
+
+sed "s|^real_aac=.*|real_aac=\"$tmp_dir/stub-aac\"|" "$out/bin/aac" > "$tmp_dir/aac"
+chmod 0755 "$tmp_dir/aac"
+
+assert_argv() {
+  local label="$1" want="$2"
+  shift 2
+  local got rc
+  got=$("$@" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ "$got" = "$want" ]; then
+    ok "wrapper: $label"
+  else
+    bad "wrapper: $label (rc=$rc): got '$got', want '$want'"
+  fi
+}
+
+assert_argv "injects default relay for top-level --domain fetch" \
+  "[--proxy-url][wss://ap.ko.ag][--domain][example.com][--output][json]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --domain example.com --output json
+
+assert_argv "injects default relay for connect" \
+  "[--proxy-url][wss://ap.ko.ag][connect][--domain][example.com]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" connect --domain example.com
+
+assert_argv "injects default relay for listen" \
+  "[--proxy-url][wss://ap.ko.ag][listen][--reusable-psk]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" listen --reusable-psk
+
+assert_argv "injects default relay for run even when child command has --help and --proxy-url after --" \
+  "[--proxy-url][wss://ap.ko.ag][run][--domain][example.com][--env-all][--][mycmd][--help][--proxy-url][http://ignored]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" run --domain example.com --env-all -- mycmd --help --proxy-url http://ignored
+
+assert_argv "injects default relay for run without -- when child command has --help" \
+  "[--proxy-url][wss://ap.ko.ag][run][--domain][example.com][--env-all][mycmd][--help]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" run --domain example.com --env-all mycmd --help
+
+assert_argv "respects AAC_PROXY_URL override" \
+  "[--proxy-url][wss://custom.example][--domain][example.com]" \
+  env AAC_PROXY_URL=wss://custom.example "$tmp_dir/aac" --domain example.com
+
+assert_argv "empty AAC_PROXY_URL falls back to default wss://ap.ko.ag" \
+  "[--proxy-url][wss://ap.ko.ag][listen]" \
+  env AAC_PROXY_URL= "$tmp_dir/aac" listen
+
+assert_argv "AAC_PROXY_URL=default omits --proxy-url (upstream default)" \
+  "[--domain][example.com]" \
+  env AAC_PROXY_URL=default "$tmp_dir/aac" --domain example.com
+
+assert_argv "explicit --proxy-url (separate arg) skips injection" \
+  "[--proxy-url][wss://ap.lesspassword.dev][--domain][example.com]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --proxy-url wss://ap.lesspassword.dev --domain example.com
+
+assert_argv "explicit --proxy-url= skips injection" \
+  "[--proxy-url=wss://ap.lesspassword.dev][listen]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --proxy-url=wss://ap.lesspassword.dev listen
+
+assert_argv "explicit --proxy-url after subcommand skips injection" \
+  "[connect][--proxy-url][wss://other.example][--domain][example.com]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" connect --proxy-url wss://other.example --domain example.com
+
+assert_argv "does not inject for --help" \
+  "[--help]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --help
+
+assert_argv "does not inject for -h" \
+  "[-h]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" -h
+
+assert_argv "does not inject for --version" \
+  "[--version]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --version
+
+assert_argv "does not inject for -V" \
+  "[-V]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" -V
+
+assert_argv "does not inject for combined short -vh" \
+  "[-vh]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" -vh
+
+assert_argv "does not inject for help subcommand" \
+  "[help][connect]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" help connect
+
+assert_argv "does not inject for subcommand --help" \
+  "[listen][--help]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" listen --help
+
+assert_argv "does not inject for no arguments" \
+  "" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac"
+
+assert_argv "does not inject for connections list" \
+  "[connections][list]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" connections list
+
+assert_argv "does not inject for -v connections clear" \
+  "[-v][connections][clear]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" -v connections clear
+
+assert_argv "option value named help does not suppress injection" \
+  "[--proxy-url][wss://ap.ko.ag][--domain][help]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --domain help
+
+assert_argv "preserves whitespace in arguments" \
+  "[--proxy-url][wss://ap.ko.ag][--domain][my host]" \
+  env -u AAC_PROXY_URL "$tmp_dir/aac" --domain "my host"
+
+env -u AAC_PROXY_URL STUB_EXIT_CODE=4 "$tmp_dir/aac" --domain example.com >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 4 ]; then
+  ok "wrapper: preserves non-zero exit code from wrapped binary"
+else
+  bad "wrapper: expected exit code 4, got $rc"
+fi
+
+got_path=$(env -i STUB_PRINT_PATH=1 "$tmp_dir/aac" --version)
+if printf '%s\n' "$got_path" | grep -q 'bitwarden-cli-[^/]*/bin' \
+   && printf '%s\n' "$got_path" | grep -q 'which-[^/]*/bin'; then
+  ok "wrapper: works with empty env and prepends bitwarden-cli and which to PATH"
+else
+  bad "wrapper: unexpected PATH under empty env: '$got_path'"
+fi
+
+# --- Real binary integration checks (no network required) ---
+if "$out/bin/aac" --help >/dev/null 2>&1; then
+  ok "real aac --help succeeds"
+else
+  bad "real aac --help failed"
+fi
+
+if "$out/bin/aac" connections list >/dev/null 2>&1; then
+  ok "real aac connections list succeeds"
+else
+  bad "real aac connections list failed"
+fi
+
+json_out=$(AAC_PROXY_URL=not-a-url "$out/bin/aac" --domain example.com --output json 2>/dev/null)
+rc=$?
+if [ "$rc" -eq 1 ] && printf '%s\n' "$json_out" | grep -Fq '"success":false' \
+   && printf '%s\n' "$json_out" | grep -Fq 'URL scheme not supported'; then
+  ok "real aac honors injected AAC_PROXY_URL and preserves JSON error + exit code"
+else
+  bad "real aac JSON/AAC_PROXY_URL check failed (rc=$rc): '$json_out'"
+fi
+
+override_out=$(AAC_PROXY_URL=not-a-url "$out/bin/aac" --proxy-url ws://127.0.0.1:1 --domain example.com --output json 2>/dev/null)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$override_out" | grep -Fq 'Connection refused'; then
+  ok "real aac lets explicit --proxy-url override AAC_PROXY_URL"
+else
+  bad "real aac explicit --proxy-url override failed (rc=$rc): '$override_out'"
+fi
+
+listen_out=$(AAC_PROXY_URL=not-a-url "$out/bin/aac" listen --provider example 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$listen_out" | grep -Fq 'URL scheme not supported'; then
+  ok "real aac listen receives injected AAC_PROXY_URL"
+else
+  bad "real aac listen AAC_PROXY_URL check failed (rc=$rc): '$listen_out'"
 fi
 
 [ "$fails" -eq 0 ]

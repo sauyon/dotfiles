@@ -5022,14 +5022,25 @@ in
       };
     };
 
-    ssh = lib.optionalAttrs (!isDarwin) {
-      enable = true;
+    ssh = lib.optionalAttrs (!isDarwin) (
+      let
+        clusterSshBase =
+          private.endpoints.clusterSsh
+          // lib.optionalAttrs isArchHost {
+            # Fail closed on our own NixOS cluster nodes: PQ-hybrid KEX only and
+            # PQ-hybrid/Ed25519 host keys only (no classical ECDH/DH, RSA, or NIST ECDSA).
+            KexAlgorithms = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com";
+            HostKeyAlgorithms = "ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519";
+          };
+      in
+      {
+        enable = true;
 
-      enableDefaultConfig = false;
+        enableDefaultConfig = false;
 
-      # Freeform `settings` API (not the deprecated matchBlocks/extraOptions):
-      # attribute names are Host patterns, values use OpenSSH directive names.
-      settings = {
+        # Freeform `settings` API (not the deprecated matchBlocks/extraOptions):
+        # attribute names are Host patterns, values use OpenSSH directive names.
+        settings = {
         "aur" = {
           HostName = "aur.archlinux.org";
           User = "aur";
@@ -5061,14 +5072,12 @@ in
           User = "root";
           Port = 59048;
         };
-        "yui mio meiko setsuna unzan ritsu mugi azusa" = private.endpoints.clusterSsh // {
+        "yui mio meiko setsuna unzan ritsu mugi" = clusterSshBase // {
           ForwardAgent = true;
-        } // lib.optionalAttrs isArchHost {
-          # Fail closed on our own NixOS cluster nodes: PQ-hybrid KEX only and
-          # PQ-hybrid/Ed25519 host keys only (no classical ECDH/DH, RSA, or NIST ECDSA).
-          KexAlgorithms = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com";
-          HostKeyAlgorithms = "ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519";
         };
+        # Cloud VM: matches kakugyouki's posture (no ForwardAgent so a
+        # compromised cloud VM cannot reach the local SSH agent).
+        "azusa" = clusterSshBase;
         "testserver" = {
           HostName = "35.163.118.10";
           User = "ubuntu";
@@ -5149,7 +5158,8 @@ in
           PubkeyAcceptedAlgorithms = "^ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519";
         };
       };
-    };
+      }
+    );
 
     starship = {
       enable = false;

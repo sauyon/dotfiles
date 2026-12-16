@@ -87,18 +87,25 @@ if fuji=$(eval_ssh fujiwara 2>"$D/eval.err"); then
   printf '%s\n' "$fuji" > "$D/fuji_ssh_config"
   ok "homeConfigurations.fujiwara .ssh/config evaluates"
 
-  # Host * must appear AFTER the cluster block (OpenSSH first-match-wins).
+  # Host * must appear AFTER the cluster blocks (OpenSSH first-match-wins).
   cluster_line=$(grep -n '^Host yui ' "$D/fuji_ssh_config" | cut -d: -f1)
+  azusa_line=$(grep -n '^Host azusa$' "$D/fuji_ssh_config" | cut -d: -f1)
   star_line=$(grep -n '^Host \*$' "$D/fuji_ssh_config" | cut -d: -f1)
-  if [ -n "$cluster_line" ] && [ -n "$star_line" ] && [ "$star_line" -gt "$cluster_line" ]; then
-    ok "Host * appears after the cluster block (first-match-wins preserved)"
+  if [ -n "$cluster_line" ] && [ -n "$azusa_line" ] && [ -n "$star_line" ] \
+     && [ "$star_line" -gt "$cluster_line" ] && [ "$star_line" -gt "$azusa_line" ]; then
+    ok "Host * appears after the cluster and azusa blocks (first-match-wins preserved)"
   else
-    bad "Host * ordering wrong (cluster=${cluster_line:-missing}, star=${star_line:-missing})"
+    bad "Host * ordering wrong (cluster=${cluster_line:-missing}, azusa=${azusa_line:-missing}, star=${star_line:-missing})"
   fi
 
   if ssh -Q key 2>/dev/null | grep -qx 'ssh-mldsa44-ed25519'; then
     yui_kex=$(ssh -F "$D/fuji_ssh_config" -G yui | awk '$1=="kexalgorithms"{print $2}')
     yui_hk=$(ssh -F "$D/fuji_ssh_config" -G yui | awk '$1=="hostkeyalgorithms"{print $2}')
+    yui_fa=$(ssh -F "$D/fuji_ssh_config" -G yui | awk '$1=="forwardagent"{print $2}')
+    azusa_kex=$(ssh -F "$D/fuji_ssh_config" -G azusa | awk '$1=="kexalgorithms"{print $2}')
+    azusa_hk=$(ssh -F "$D/fuji_ssh_config" -G azusa | awk '$1=="hostkeyalgorithms"{print $2}')
+    azusa_fa=$(ssh -F "$D/fuji_ssh_config" -G azusa | awk '$1=="forwardagent"{print $2}')
+    azusa_hn=$(ssh -F "$D/fuji_ssh_config" -G azusa | awk '$1=="hostname"{print $2}')
     gh_kex=$(ssh -F "$D/fuji_ssh_config" -G github | awk '$1=="kexalgorithms"{print $2}')
     gh_hk=$(ssh -F "$D/fuji_ssh_config" -G github | awk '$1=="hostkeyalgorithms"{print $2}')
 
@@ -112,6 +119,36 @@ if fuji=$(eval_ssh fujiwara 2>"$D/eval.err"); then
       ok "cluster host (yui) restricts HostKeyAlgorithms to mldsa44-ed25519 and ed25519"
     else
       bad "cluster host (yui) HostKeyAlgorithms unexpected: $yui_hk"
+    fi
+
+    if [ "$yui_fa" = "yes" ]; then
+      ok "on-prem cluster host (yui) keeps ForwardAgent yes"
+    else
+      bad "on-prem cluster host (yui) ForwardAgent unexpected: $yui_fa"
+    fi
+
+    if [ "$azusa_fa" = "no" ]; then
+      ok "cloud VM (azusa) disables ForwardAgent"
+    else
+      bad "cloud VM (azusa) should not forward SSH agent, got ForwardAgent=$azusa_fa"
+    fi
+
+    if [ -n "$azusa_hn" ] && [ "$azusa_hn" != "azusa" ]; then
+      ok "cloud VM (azusa) preserves cluster HostName expansion"
+    else
+      bad "cloud VM (azusa) lost cluster HostName expansion: ${azusa_hn:-<empty>}"
+    fi
+
+    if [ "$azusa_kex" = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com" ]; then
+      ok "cloud VM (azusa) keeps PQ-hybrid KEX only"
+    else
+      bad "cloud VM (azusa) KexAlgorithms unexpected: $azusa_kex"
+    fi
+
+    if [ "$azusa_hk" = "ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519,ssh-ed25519-cert-v01@openssh.com,ssh-ed25519" ]; then
+      ok "cloud VM (azusa) keeps mldsa44-ed25519 and ed25519 HostKeyAlgorithms"
+    else
+      bad "cloud VM (azusa) HostKeyAlgorithms unexpected: $azusa_hk"
     fi
 
     case "$gh_kex" in
@@ -136,10 +173,17 @@ else
 fi
 
 if kyuu=$(eval_ssh kyuusaku 2>"$D/eval_k.err"); then
+  printf '%s\n' "$kyuu" > "$D/kyuu_ssh_config"
   if printf '%s\n' "$kyuu" | grep -qE 'mlkem768|mldsa44'; then
     bad "kyuusaku (non-Arch) received OpenSSH 10.6-only PQ directives"
   else
     ok "kyuusaku (non-Arch) omits OpenSSH 10.6-only PQ directives"
+  fi
+  kyuu_azusa_fa=$(ssh -F "$D/kyuu_ssh_config" -G azusa | awk '$1=="forwardagent"{print $2}')
+  if [ "$kyuu_azusa_fa" = "no" ]; then
+    ok "kyuusaku (non-Arch) disables ForwardAgent for azusa"
+  else
+    bad "kyuusaku (non-Arch) should not forward SSH agent to azusa, got ForwardAgent=$kyuu_azusa_fa"
   fi
 else
   bad "failed to evaluate kyuusaku .ssh/config: $(cat "$D/eval_k.err")"

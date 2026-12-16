@@ -39,9 +39,9 @@ steps that cannot be committed to git.
     keeping `ssh-mldsa44-ed25519`, Ed25519, FIDO2 `sk-*`, and
     `ecdsa-sha2-nistp256` (required by `ssh-tpm-agent`).
 - **Client (`home.nix`, gated on `isArchHost`):**
-  - Cluster block (`yui mio meiko setsuna unzan ritsu mugi azusa`): fails closed
-    on PQ-hybrid KEX only and `ssh-mldsa44-ed25519` / `ssh-ed25519` host keys
-    only.
+  - Cluster blocks (`yui mio meiko setsuna unzan ritsu mugi`, plus `azusa`
+    without `ForwardAgent`): fail closed on PQ-hybrid KEX only and
+    `ssh-mldsa44-ed25519` / `ssh-ed25519` host keys only.
   - `Host *`: prefers PQ-hybrid KEX with `curve25519-sha256` fallback (drops
     NIST ECDH and FFDHE) and prepends `^ssh-mldsa44-ed25519-cert,ssh-mldsa44-ed25519`
     ahead of OpenSSH defaults for `HostKeyAlgorithms` and

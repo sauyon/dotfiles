@@ -95,6 +95,24 @@
         "type": "github"
       }
     },
+    "kube": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797400640,
+        "narHash": "sha256-VyjCyDAmFDkmJ/oppwgKqfeE2q1SriYnqJ/oNxA29SQ=",
+        "ref": "refs/heads/main",
+        "rev": "01dddd589de269494ba4c251ac55852046f3ca4d",
+        "shallow": true,
+        "type": "git",
+        "url": "https://forge.ko.ag/sauyon/kube.git"
+      },
+      "original": {
+        "rev": "01dddd589de269494ba4c251ac55852046f3ca4d",
+        "shallow": true,
+        "type": "git",
+        "url": "https://forge.ko.ag/sauyon/kube.git"
+      }
+    },
     "mattpocock-skills": {
       "flake": false,
       "locked": {
@@ -222,6 +240,7 @@
         "cloudflare-security-audit-skill": "cloudflare-security-audit-skill",
         "dotfiles-private": "dotfiles-private",
         "home-manager": "home-manager",
+        "kube": "kube",
         "mattpocock-skills": "mattpocock-skills",
         "nix-darwin": "nix-darwin",
         "nixgl": "nixgl",

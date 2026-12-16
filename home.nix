@@ -11,6 +11,7 @@
   zen-browser,
   rex,
   dotfiles-private,
+  kube,
   machine,
 
   system,
@@ -364,6 +365,9 @@ let
   # JetKVM CLI & MCP server (binary: jetkvm; nix/jetkvm-cli.nix): screenshots,
   # keyboard/mouse input, and power control over local JetKVM devices.
   jetkvm-cli-pkg = import ./nix/jetkvm-cli.nix { inherit pkgs; };
+  # ko-auth JIT credential broker CLI (binary: ko-auth; nix/ko-auth.nix):
+  # phone-approved, short-lived OIDC JWTs for GCP WIF and Kubernetes.
+  ko-auth-pkg = import ./nix/ko-auth.nix { inherit pkgs kube; };
 
   # CVE-2026-111497: fixed in Brotli 1.2.1 (2026-10-21) and Node 24.22.2.
   # nixpkgs has both now, so the patched-toolchain shims below are inert
@@ -3584,6 +3588,7 @@ in
     kubelogin-oidc
     kube-capacity
     kubectx
+    ko-auth-pkg  # JIT credential broker CLI (GCP WIF + Kubernetes OIDC); tests/ko-auth.sh
     tmux
     unzip
     zip

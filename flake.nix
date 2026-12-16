@@ -43,6 +43,14 @@
     # git-credential-fj (home.nix), in CI a netrc line from FORGE_TOKEN.
     dotfiles-private.url = "git+https://forge.ko.ag/sauyon/dotfiles-private.git";
     dotfiles-private.flake = false;
+    # Homelab Kubernetes / infrastructure repo (private on forge.ko.ag; fetched
+    # via git-credential-fj locally and FORGE_TOKEN in CI, matching
+    # dotfiles-private above). Pinned strictly to the commit carrying
+    # images/secguard/cmd/ko-auth so `nix flake update` does not silently drift
+    # it out of sync with nix/ko-auth.nix's vendorHash; shallow=1 pulls only
+    # the pinned commit instead of full repo history.
+    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=01dddd589de269494ba4c251ac55852046f3ca4d&shallow=1";
+    kube.flake = false;
     # Zen browser. Not in nixpkgs (checked against this lock), so it comes from
     # the community flake, which ships the `zen-beta` package plus a
     # home-manager module built on home-manager's own mkFirefoxModule — so
@@ -61,7 +69,7 @@
     rex.inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  outputs = { nixpkgs, home-manager, nix-darwin, sops-nix, walker, nixgl, mattpocock-skills, cloudflare-security-audit-skill, token-economizer, zen-browser, rex, ssh-oidc, dotfiles-private, ... }:
+  outputs = { nixpkgs, home-manager, nix-darwin, sops-nix, walker, nixgl, mattpocock-skills, cloudflare-security-audit-skill, token-economizer, zen-browser, rex, ssh-oidc, dotfiles-private, kube, ... }:
   let
     # Single overlay applied to every host's `pkgs`: `fj` (forgejo-cli) gets the
     # cross-process flock patch so a bare `fj whoami` can never race the
@@ -114,7 +122,7 @@
       pkgs = (nixpkgs.legacyPackages.${system}.appendOverlays [ fjOverlay ]);
       extraSpecialArgs = {
         inherit sops-nix walker mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex machine;
-        inherit dotfiles-private;
+        inherit dotfiles-private kube;
         inherit system;
         nixgl = nixgl // {
           packages = (nixgl.packages or { }) // {
@@ -366,6 +374,18 @@
     };
     packages.aarch64-darwin.jetkvm-cli = import ./nix/jetkvm-cli.nix {
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+    };
+    # ko-auth JIT credential broker CLI from kube (images/secguard/cmd/ko-auth;
+    # see ./nix/ko-auth.nix). Installed across Linux and macOS hosts in
+    # home.nix; exposed here so `nix build .#ko-auth` works without evaluating
+    # a whole home-manager configuration.
+    packages.x86_64-linux.ko-auth = import ./nix/ko-auth.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      inherit kube;
+    };
+    packages.aarch64-darwin.ko-auth = import ./nix/ko-auth.nix {
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      inherit kube;
     };
     # `nix develop .#phone`: adb and friends for debugging an Android phone
     # over USB (see ./nix/phone-shell.nix for what is in it and why it is a

@@ -357,6 +357,16 @@
     packages.x86_64-linux.superstrike = import ./nix/superstrike.nix {
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
     };
+    # JetKVM CLI & MCP server (binary: jetkvm; see ./nix/jetkvm-cli.nix).
+    # Installed across Linux and macOS hosts in home.nix; exposed here so
+    # `nix build .#jetkvm-cli` works without evaluating a whole home-manager
+    # configuration.
+    packages.x86_64-linux.jetkvm-cli = import ./nix/jetkvm-cli.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+    };
+    packages.aarch64-darwin.jetkvm-cli = import ./nix/jetkvm-cli.nix {
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+    };
     # `nix develop .#phone`: adb and friends for debugging an Android phone
     # over USB (see ./nix/phone-shell.nix for what is in it and why it is a
     # shell and not part of home.packages). Linux only: the phone gets plugged

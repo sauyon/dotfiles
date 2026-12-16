@@ -356,6 +356,9 @@ let
   # Superstrike mouse. Installed (nixGL-wrapped) on desktop Linux hosts below;
   # pairs with system/etc/udev/rules.d/70-logitech-superstrike.rules.
   superstrike-pkg = import ./nix/superstrike.nix { inherit pkgs; };
+  # JetKVM CLI & MCP server (binary: jetkvm; nix/jetkvm-cli.nix): screenshots,
+  # keyboard/mouse input, and power control over local JetKVM devices.
+  jetkvm-cli-pkg = import ./nix/jetkvm-cli.nix { inherit pkgs; };
 
   # CVE-2026-111497: fixed in Brotli 1.2.1 (2026-10-21) and Node 24.22.2.
   # nixpkgs has both now, so the patched-toolchain shims below are inert
@@ -3479,6 +3482,7 @@ in
     tcpdump
     whois
     forgejo-cli  # Forgejo-native CLI (binary: fj) for Codeberg and forge.ko.ag
+    jetkvm-cli-pkg  # JetKVM CLI & MCP server (binary: jetkvm); tests/jetkvm-cli.sh
     bat
     rustup
     nixfmt

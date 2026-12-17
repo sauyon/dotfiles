@@ -720,7 +720,14 @@ in
     Service = {
       Type = "simple";
       ExecStart = "${lib.getExe orcaCli} serve --port 6768 --pairing-address ${pairingAddress} --supervise --no-pairing";
-      Environment = [ "LIBGL_ALWAYS_SOFTWARE=1" ];
+      # Self-hosted relay director and push gateway (ko.ag) replace Orca's
+      # default onorca.dev endpoints for headless serve; pairing invites carry
+      # directorUrl to connecting clients automatically.
+      Environment = [
+        "LIBGL_ALWAYS_SOFTWARE=1"
+        "ORCA_RELAY_URL=https://orca-relay.ko.ag"
+        "ORCA_PUSH_GATEWAY_URL=https://orca-push.ko.ag"
+      ];
       KillMode = "process";
       Restart = "on-failure";
       RestartSec = 10;

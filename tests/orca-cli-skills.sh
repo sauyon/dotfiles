@@ -282,6 +282,27 @@ else
   fail "orca-serve hosts" "no host defines systemd.user.services.orca-serve"
 fi
 
+# Fleet-wide orca-serve relay/push environment (eval-only, --max-jobs 0): every
+# host defining systemd.user.services.orca-serve must point at the self-hosted
+# relay director and push gateway while preserving LIBGL_ALWAYS_SOFTWARE=1.
+want_serve_env='[ "LIBGL_ALWAYS_SOFTWARE=1" "ORCA_RELAY_URL=https://orca-relay.ko.ag" "ORCA_PUSH_GATEWAY_URL=https://orca-push.ko.ag" ]'
+for h in utsuho shiori fujiwara chiyari kyuusaku mari; do
+  env_check=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.$h.config.systemd.user.services" --apply "
+    s: if !(s ? orca-serve) then \"none\" else
+      let
+        raw = s.orca-serve.Service.Environment or [];
+        env = if builtins.isList raw then raw else [ raw ];
+        want = $want_serve_env;
+        missing = builtins.filter (x: !(builtins.elem x env)) want;
+      in if missing == [] then \"ok\" else \"missing:\" + builtins.concatStringsSep \",\" missing
+  " 2>/dev/null) || { fail "$h orca-serve Environment" "eval failed"; continue; }
+  case "$env_check" in
+    none) ;;
+    ok) pass "$h orca-serve sets self-hosted relay and push gateway env vars" ;;
+    *)  fail "$h orca-serve Environment" "$env_check" ;;
+  esac
+done
+
 # Fleet-wide Computer Use CLI helpers (eval-only, --max-jobs 0): desktop Linux
 # Orca hosts need grim (Wayland screenshots) and wl-clipboard (pasteText);
 # orca-serve hosts run under Xvfb (X11) and need xdotool (hotkeys, modified

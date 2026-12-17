@@ -119,6 +119,115 @@ let
     };
   };
 
+  # Declarative overrides merged into each managed Zen profile's writable
+  # customKeys.json at activation (see home.activation.zenCustomKeys below).
+  #
+  # In Zen 1.25.1b, Zen took accel+shift+C for zen-copy-url and patched en-US's
+  # devtools/startup/key-shortcuts.ftl so DevTools Inspector (key_inspector)
+  # uses accel+shift+L. With ui.key.accelKey = 91 above (and Cmd on macOS),
+  # accel+shift+L collides with Bitwarden's autofill_login, and Zen's
+  # devtoolsKeyset wins. Setting "key_inspector": {} unbinds the element picker
+  # while leaving accel+shift+I (devtools-commandkey-toggle-toolbox) intact and
+  # freeing Win+Shift+L / Cmd+Shift+L for Bitwarden.
+  zenCustomKeysOverrides = {
+    key_inspector = { };
+  };
+
+  zenCustomKeysOverridesFile = pkgs.writeText "zen-custom-keys-overrides.json"
+    (builtins.toJSON zenCustomKeysOverrides);
+
+  # Idempotent, atomic merger for a Zen profile's customKeys.json.
+  # Usage: zen-custom-keys-merge <path/to/customKeys.json>
+  #
+  # Why a dedicated activation script instead of zen-browser-flake's
+  # `profiles.<name>.keyboardShortcuts`:
+  #   - The flake module's state-writer.nix carries no $DRY_RUN_CMD, so
+  #     `home-manager switch -n` rewrites the live profile for real.
+  #   - state-writer.nix overwrites in place with `cp` rather than atomic
+  #     rename, and skips the update whenever Zen holds `.parentlock` (so an
+  #     `hms` run while Zen is open silently drops it). CustomKeys.sys.mjs
+  #     reads customKeys.json at startup and only writes it on about:keyboard
+  #     edits (not on shutdown), so an atomic rename is safe while Zen runs
+  #     and takes effect on next launch.
+  #   - Keeping customKeys.json as a regular writable file (never a Nix store
+  #     symlink) lets Zen's about:keyboard save user shortcut customizations.
+  zenCustomKeysMerge = pkgs.writeShellScript "zen-custom-keys-merge" ''
+    set -euo pipefail
+
+    if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+      echo "usage: zen-custom-keys-merge <customKeys.json>" >&2
+      exit 2
+    fi
+
+    dest="$1"
+    dir="$(${pkgs.coreutils}/bin/dirname -- "$dest")"
+    overrides="${zenCustomKeysOverridesFile}"
+
+    if [ -d "$dest" ]; then
+      echo "zen-custom-keys: $dest is a directory; leaving untouched" >&2
+      exit 0
+    fi
+
+    if [ -L "$dest" ]; then
+      target="$(${pkgs.coreutils}/bin/readlink -f -- "$dest" 2>/dev/null || true)"
+      case "$target" in
+        /nix/store/*)
+          echo "zen-custom-keys: $dest resolves into /nix/store; refusing to overwrite" >&2
+          exit 0
+          ;;
+      esac
+    fi
+
+    if [ -e "$dest" ]; then
+      if [ ! -r "$dest" ]; then
+        echo "zen-custom-keys: $dest is not readable; leaving untouched" >&2
+        exit 0
+      fi
+      if [ -s "$dest" ]; then
+        if ! ${pkgs.jq}/bin/jq -se 'length == 1 and (.[0] | type == "object")' "$dest" >/dev/null 2>&1; then
+          echo "zen-custom-keys: $dest is not a valid JSON object; leaving untouched" >&2
+          exit 0
+        fi
+        # Fast-path idempotence: skip rewriting when already a user-writable
+        # regular file and every override key already holds its target value.
+        # Uses stat -c '%A' (not `[ -w ]`) so 0444 files are repaired even when
+        # tested under root.
+        case "$(${pkgs.coreutils}/bin/stat -c '%A' -- "$dest")" in
+          -rw*)
+            if ${pkgs.jq}/bin/jq -e --slurpfile overrides "$overrides" \
+              '(. + $overrides[0]) == .' "$dest" >/dev/null 2>&1; then
+              exit 0
+            fi
+            ;;
+        esac
+      fi
+    fi
+
+    ${pkgs.coreutils}/bin/mkdir -p -- "$dir"
+
+    tmp="$(${pkgs.coreutils}/bin/mktemp -- "$dir/.customKeys.json.nix.XXXXXX")"
+    trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
+
+    # Top-level `+` (not recursive `*`) so an empty-object override such as
+    # {"key_inspector": {}} replaces any existing non-empty binding instead of
+    # merging into it as an identity element, while preserving all other keys.
+    if [ -e "$dest" ] && [ -s "$dest" ]; then
+      ${pkgs.jq}/bin/jq --slurpfile overrides "$overrides" '. + $overrides[0]' "$dest" > "$tmp"
+    else
+      ${pkgs.jq}/bin/jq '.' "$overrides" > "$tmp"
+    fi
+
+    if [ -e "$dest" ]; then
+      ${pkgs.coreutils}/bin/chmod --reference="$dest" -- "$tmp"
+      ${pkgs.coreutils}/bin/chmod u+rw -- "$tmp"
+    else
+      ${pkgs.coreutils}/bin/chmod 0644 -- "$tmp"
+    fi
+
+    ${pkgs.coreutils}/bin/mv -f -- "$tmp" "$dest"
+    trap - EXIT
+  '';
+
   # ── sops trust root (dotfiles domain) ───────────────────────────────────────
   # Design: ~/devel/reports/Homelab secrets bootstrap trust root.md, Part A.
   #
@@ -2698,6 +2807,22 @@ in
     $DRY_RUN_CMD rm -f "${config.programs.zen-browser.configPath}/installs.ini"
   '';
 
+  # Merge zenCustomKeysOverrides (clearing key_inspector so Win+Shift+L /
+  # Cmd+Shift+L reaches Bitwarden autofill instead of Zen's DevTools element
+  # picker) into every managed Zen profile's writable customKeys.json. Scoped
+  # to hosts with Zen enabled; uses profilesPath (not configPath) so macOS
+  # targets ~/Library/Application Support/Zen/Profiles.
+  # tests/zen-custom-keys.sh pins host/profile scoping, dry-run safety, and
+  # merge semantics.
+  home.activation.zenCustomKeys = lib.mkIf config.programs.zen-browser.enable (
+    lib.hm.dag.entryAfter [ "writeBoundary" ] (
+      lib.concatMapStringsSep "\n" (
+        profile:
+        ''$DRY_RUN_CMD ${zenCustomKeysMerge} ${lib.escapeShellArg "${config.programs.zen-browser.profilesPath}/${profile.path}/customKeys.json"}''
+      ) (builtins.attrValues config.programs.zen-browser.profiles)
+    )
+  );
+
   xdg.userDirs.setSessionVariables = true;
 
   # getEnv is "" under pure eval, so these always take the fallback; hosts whose
@@ -4856,15 +4981,19 @@ in
         pkgs.tridactyl-native
       ];
       # Read hm-module/activation.nix before reaching for profiles.<n>.presets.*,
-      # extensionButtons, mods or sine.*. The module's second activation entry
-      # (zen-browser-default) is NOT gated on them — it is in every generation
-      # already, running the preset-prefs-cleanup and extension-buttons scripts
-      # under one lsof guard, and they exit early only because every declared set
-      # is empty. What those options arm is the mutation: the scripts rewrite
-      # prefs.js and browser.uiCustomization.state, and carry no $DRY_RUN_CMD
-      # anywhere, so the first non-empty set makes `switch -n` rewrite the live
-      # profile for real. mods/sine go further and curl unpinned `main`-branch
-      # code from GitHub at activation, to be run with chrome privileges.
+      # keyboardShortcuts, extensionButtons, mods or sine.*. The module's second
+      # activation entry (zen-browser-default) is NOT gated on them — it is in
+      # every generation already, running the preset-prefs-cleanup and
+      # extension-buttons scripts under one lsof guard, and they exit early only
+      # because every declared set is empty. What those options arm is the
+      # mutation: the scripts rewrite prefs.js, customKeys.json and
+      # browser.uiCustomization.state, and carry no $DRY_RUN_CMD anywhere, so
+      # the first non-empty set makes `switch -n` rewrite the live profile for
+      # real (and skips updates whenever Zen holds .parentlock). Shortcut
+      # overrides therefore live in `zenCustomKeysOverrides` /
+      # `home.activation.zenCustomKeys` above instead. mods/sine go further and
+      # curl unpinned `main`-branch code from GitHub at activation, to be run
+      # with chrome privileges.
       #
       # profiles is an attrset merge rather than two profile blocks because
       # both profiles carry the identical body below: the work profile exists

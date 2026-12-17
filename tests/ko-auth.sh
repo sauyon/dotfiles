@@ -9,8 +9,13 @@
 #   * Building `ko-auth` for this host produces a working, statically linked
 #     `bin/ko-auth` whose `--help` exposes all subcommands (`request`,
 #     `gcp-exec`, `kube-exec`, `mail-exec`, `token`, `status`, `revoke`), each
-#     subcommand prints its flag usage (including mail scopes and
-#     `-mail-send-file`), and CLI argv secret flags are rejected fail-closed.
+#     subcommand prints its flag usage (including mail scopes,
+#     `-mail-send-file`, `kube:secrets`, `kube:breakglass`, and `-namespace`),
+#     `kube:secrets` / `--namespace` / `kube:breakglass` validation holds,
+#     `gcp-exec` / `kube-exec` fail closed without a cached session with an
+#     actionable `ko-auth request ... --reason` error, explicit non-empty
+#     `--reason` is enforced on `request` / `mail-exec` / `token`, and CLI
+#     argv secret flags are rejected fail-closed.
 #
 #   ./tests/ko-auth.sh                  # tests this checkout
 #   ./tests/ko-auth.sh /path/to/flake
@@ -124,6 +129,140 @@ for sub in request mail-exec token; do
     fi
   done
 done
+
+for tok in kube:secrets kube:breakglass --namespace; do
+  if grep -Fq -- "$tok" <<<"$help_out"; then
+    pass "$host: --help documents $tok"
+  else
+    fail "$host" "--help missing '$tok'"
+  fi
+done
+
+for sub in request kube-exec token; do
+  sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
+  for tok in -namespace kube:secrets kube:breakglass; do
+    if grep -Fq -- "$tok" <<<"$sub_out"; then
+      pass "$host: ko-auth $sub --help documents $tok"
+    else
+      fail "$host" "ko-auth $sub --help missing '$tok'"
+    fi
+  done
+done
+
+for sub in status revoke; do
+  sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
+  for tok in -namespace kube:secrets; do
+    if grep -Fq -- "$tok" <<<"$sub_out"; then
+      pass "$host: ko-auth $sub --help documents $tok"
+    else
+      fail "$host" "ko-auth $sub --help missing '$tok'"
+    fi
+  done
+done
+
+printf 'test-dummy-secret\n' > "$T/secret"
+chmod 0600 "$T/secret"
+
+check_fail_contains() {
+  local desc="$1"
+  local want_rc="$2"
+  local want_substr="$3"
+  shift 3
+  local cmd_out cmd_rc
+  cmd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$T/cache" KO_AUTH_SECRET_FILE="$T/secret" "$bin" "$@" 2>&1)
+  cmd_rc=$?
+  if [ "$cmd_rc" -eq "$want_rc" ] && grep -Fq -- "$want_substr" <<<"$cmd_out"; then
+    pass "$host: $desc"
+  else
+    fail "$host" "$desc (want rc=$want_rc containing '$want_substr', got rc=$cmd_rc output=$cmd_out)"
+  fi
+}
+
+# kube:secrets + --namespace & kube:breakglass validation
+check_fail_contains "request kube:secrets requires --namespace" 1 \
+  "--namespace is required for scope kube:secrets" \
+  request --target kube --scope kube:secrets --reason "test secrets"
+check_fail_contains "request kube:secrets rejects invalid --namespace" 1 \
+  "invalid --namespace" \
+  request --target kube --scope kube:secrets --namespace Bad_NS --reason "test secrets"
+check_fail_contains "request kube:view rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  request --target kube --scope kube:view --namespace default --reason "test view"
+check_fail_contains "request kube:breakglass rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  request --target kube --scope kube:breakglass --namespace default --reason "test breakglass"
+check_fail_contains "kube-exec kube:secrets requires --namespace" 1 \
+  "--namespace is required for scope kube:secrets" \
+  kube-exec --scope kube:secrets
+check_fail_contains "kube-exec kube:secrets rejects invalid --namespace" 1 \
+  "invalid --namespace" \
+  kube-exec --scope kube:secrets --namespace Bad_NS
+check_fail_contains "kube-exec kube:view rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  kube-exec --scope kube:view --namespace default
+check_fail_contains "kube-exec kube:breakglass rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  kube-exec --scope kube:breakglass --namespace default
+check_fail_contains "status kube:view rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  status --scope kube:view --namespace default
+check_fail_contains "revoke target gcp rejects --namespace" 1 \
+  "--namespace is only permitted for target kube" \
+  revoke --target gcp --namespace default
+
+# fail-closed gcp-exec / kube-exec when no cached session exists
+gcp_stdout=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$T/cache" KO_AUTH_SECRET_FILE="$T/secret" \
+  "$bin" gcp-exec --scope tf:plan 2>"$T/gcp.stderr")
+gcp_rc=$?
+gcp_stderr=$(cat "$T/gcp.stderr")
+gcp_msg=$(jq -r '.message // ""' <<<"$gcp_stdout" 2>/dev/null || true)
+gcp_ok=$(jq -r 'if .version == 1 and .success == false then "ok" else "bad" end' <<<"$gcp_stdout" 2>/dev/null || true)
+if [ "$gcp_rc" -eq 1 ] && [ "$gcp_ok" = "ok" ] \
+  && grep -Fq -- "ko-auth request --target gcp --scope tf:plan --reason" <<<"$gcp_msg" \
+  && grep -Fq -- "ko-auth request --target gcp --scope tf:plan --reason" <<<"$gcp_stderr"; then
+  pass "$host: gcp-exec fails closed without cached session (JSON + actionable request hint)"
+else
+  fail "$host" "gcp-exec fail-closed check failed (rc=$gcp_rc ok=$gcp_ok stdout=$gcp_stdout stderr=$gcp_stderr)"
+fi
+
+check_fail_contains "gcp-exec --no-prompt=false still fails closed without cached session" 1 \
+  "ko-auth request --target gcp --scope tf:apply --reason" \
+  gcp-exec --scope tf:apply --no-prompt=false
+check_fail_contains "kube-exec kube:view fails closed without cached session" 1 \
+  "ko-auth request --target kube --scope kube:view --reason" \
+  kube-exec --scope kube:view
+check_fail_contains "kube-exec kube:secrets fails closed with namespace request hint" 1 \
+  "ko-auth request --target kube --scope kube:secrets --namespace default --reason" \
+  kube-exec --scope kube:secrets --namespace default
+check_fail_contains "kube-exec kube:breakglass --no-prompt=false fails closed" 1 \
+  "ko-auth request --target kube --scope kube:breakglass --reason" \
+  kube-exec --scope kube:breakglass --no-prompt=false
+
+# explicit non-empty --reason enforcement on request / mail-exec / token
+check_fail_contains "request rejects missing --reason" 1 \
+  "--reason is required" \
+  request --target kube --scope kube:view
+check_fail_contains "request rejects whitespace-only --reason" 1 \
+  "--reason is required" \
+  request --target kube --scope kube:view --reason "   "
+check_fail_contains "request kube:secrets rejects empty --reason" 1 \
+  "--reason is required" \
+  request --target kube --scope kube:secrets --namespace default --reason ""
+check_fail_contains "request kube:breakglass rejects missing --reason" 1 \
+  "--reason is required" \
+  request --target kube --scope kube:breakglass
+check_fail_contains "mail-exec rejects missing --reason when prompting" 1 \
+  "--reason is required" \
+  mail-exec --scope mail:read
+check_fail_contains "mail-exec rejects whitespace-only --reason when prompting" 1 \
+  "--reason is required" \
+  mail-exec --scope mail:read --reason "   "
+check_fail_contains "mail-exec --no-prompt fails closed without cached session" 1 \
+  "ko-auth request --target mail --scope mail:read --reason" \
+  mail-exec --scope mail:read --no-prompt
+check_fail_contains "token rejects missing --reason when prompting" 1 \
+  "--reason is required" \
+  token --target kube --scope kube:view
 
 secret_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" --secret=test 2>&1)
 secret_rc=$?

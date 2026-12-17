@@ -48,16 +48,102 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for sub in request gcp-exec kube-exec mail-exec token status revoke; do
+    for tok in request gcp-exec kube-exec mail-exec token status revoke kube:secrets kube:breakglass --namespace; do
       case "$help_out" in
-        *"$sub"*) ;;
+        *"$tok"*) ;;
         *)
-          echo "ko-auth --help missing expected subcommand '$sub'" >&2
+          echo "ko-auth --help missing expected token '$tok'" >&2
           echo "$help_out" >&2
           exit 1
           ;;
       esac
     done
+
+    for sub in request kube-exec token; do
+      sub_out=$("$out/bin/ko-auth" "$sub" --help 2>&1 || true)
+      for tok in -namespace kube:secrets kube:breakglass; do
+        case "$sub_out" in
+          *"$tok"*) ;;
+          *)
+            echo "ko-auth $sub --help missing expected token '$tok'" >&2
+            echo "$sub_out" >&2
+            exit 1
+            ;;
+        esac
+      done
+    done
+
+    check_tmp=$(mktemp -d)
+    trap 'rm -rf "$check_tmp"' EXIT
+    printf 'installcheck-dummy-secret\n' > "$check_tmp/secret"
+    chmod 0600 "$check_tmp/secret"
+
+    assert_fail_contains() {
+      local desc="$1"
+      local expected="$2"
+      shift 2
+      local cmd_out=""
+      local rc=0
+      cmd_out=$(HOME="$check_tmp" XDG_RUNTIME_DIR="$check_tmp" KO_AUTH_CACHE_DIR="$check_tmp/cache" KO_AUTH_SECRET_FILE="$check_tmp/secret" "$out/bin/ko-auth" "$@" 2>&1) || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        echo "ko-auth installCheck failed ($desc): expected non-zero exit, got 0" >&2
+        echo "$cmd_out" >&2
+        exit 1
+      fi
+      case "$cmd_out" in
+        *"$expected"*) ;;
+        *)
+          echo "ko-auth installCheck failed ($desc): output missing '$expected'" >&2
+          echo "$cmd_out" >&2
+          exit 1
+          ;;
+      esac
+    }
+
+    # kube:secrets + --namespace and kube:breakglass validation
+    assert_fail_contains "request kube:secrets missing namespace" \
+      "--namespace is required for scope kube:secrets" \
+      request --target kube --scope kube:secrets --reason "installCheck"
+    assert_fail_contains "request kube:secrets invalid namespace" \
+      "invalid --namespace" \
+      request --target kube --scope kube:secrets --namespace Bad_NS --reason "installCheck"
+    assert_fail_contains "request kube:breakglass rejects namespace" \
+      "--namespace is only permitted for scope kube:secrets" \
+      request --target kube --scope kube:breakglass --namespace default --reason "installCheck"
+    assert_fail_contains "kube-exec kube:secrets missing namespace" \
+      "--namespace is required for scope kube:secrets" \
+      kube-exec --scope kube:secrets
+    assert_fail_contains "kube-exec kube:breakglass rejects namespace" \
+      "--namespace is only permitted for scope kube:secrets" \
+      kube-exec --scope kube:breakglass --namespace default
+
+    # explicit non-empty --reason enforcement
+    assert_fail_contains "request missing reason" \
+      "--reason is required" \
+      request --target kube --scope kube:view
+    assert_fail_contains "request blank reason" \
+      "--reason is required" \
+      request --target kube --scope kube:view --reason "   "
+    assert_fail_contains "mail-exec missing reason" \
+      "--reason is required" \
+      mail-exec --scope mail:read
+    assert_fail_contains "mail-exec blank reason" \
+      "--reason is required" \
+      mail-exec --scope mail:read --reason "   "
+
+    # fail-closed gcp-exec / kube-exec with no cached session
+    assert_fail_contains "gcp-exec fails closed without cached session" \
+      "ko-auth request --target gcp --scope tf:plan --reason" \
+      gcp-exec --scope tf:plan
+    assert_fail_contains "kube-exec kube:view fails closed without cached session" \
+      "ko-auth request --target kube --scope kube:view --reason" \
+      kube-exec --scope kube:view
+    assert_fail_contains "kube-exec kube:secrets fails closed without cached session" \
+      "ko-auth request --target kube --scope kube:secrets --namespace default --reason" \
+      kube-exec --scope kube:secrets --namespace default
+    assert_fail_contains "kube-exec kube:breakglass fails closed without cached session" \
+      "ko-auth request --target kube --scope kube:breakglass --reason" \
+      kube-exec --scope kube:breakglass
 
     runHook postInstallCheck
   '';

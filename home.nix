@@ -368,6 +368,9 @@ let
   # ko-auth JIT credential broker CLI (binary: ko-auth; nix/ko-auth.nix):
   # phone-approved, short-lived OIDC JWTs for GCP WIF and Kubernetes.
   ko-auth-pkg = import ./nix/ko-auth.nix { inherit pkgs kube; };
+  # ko-mail JIT-authorized mail CLI (binary: ko-mail; nix/ko-mail.nix):
+  # talks to mail-gateway using short-lived tokens minted by ko-auth.
+  ko-mail-pkg = import ./nix/ko-mail.nix { inherit pkgs kube; };
 
   # CVE-2026-111497: fixed in Brotli 1.2.1 (2026-10-21) and Node 24.22.2.
   # nixpkgs has both now, so the patched-toolchain shims below are inert
@@ -3589,6 +3592,7 @@ in
     kube-capacity
     kubectx
     ko-auth-pkg  # JIT credential broker CLI (GCP WIF + Kubernetes OIDC); tests/ko-auth.sh
+    ko-mail-pkg  # JIT-authorized mail CLI (mail-gateway); tests/ko-mail.sh
     tmux
     unzip
     zip

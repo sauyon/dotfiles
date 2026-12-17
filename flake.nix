@@ -46,10 +46,11 @@
     # Homelab Kubernetes / infrastructure repo (private on forge.ko.ag; fetched
     # via git-credential-fj locally and FORGE_TOKEN in CI, matching
     # dotfiles-private above). Pinned strictly to the commit carrying
-    # images/secguard/cmd/ko-auth so `nix flake update` does not silently drift
-    # it out of sync with nix/ko-auth.nix's vendorHash; shallow=1 pulls only
+    # images/secguard/cmd/ko-auth and images/mail-gateway/cmd/ko-mail so
+    # `nix flake update` does not silently drift it out of sync with
+    # nix/ko-auth.nix's and nix/ko-mail.nix's vendorHashes; shallow=1 pulls only
     # the pinned commit instead of full repo history.
-    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=8d4b5e82fa9869bc1b5c1a4e7a7ac49590ae32d6&shallow=1";
+    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=be97e41b85dec24cba43f6ca7756a68a24be1ad7&shallow=1";
     kube.flake = false;
     # Zen browser. Not in nixpkgs (checked against this lock), so it comes from
     # the community flake, which ships the `zen-beta` package plus a
@@ -384,6 +385,18 @@
       inherit kube;
     };
     packages.aarch64-darwin.ko-auth = import ./nix/ko-auth.nix {
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      inherit kube;
+    };
+    # ko-mail JIT-authorized mail CLI from kube (images/mail-gateway/cmd/ko-mail;
+    # see ./nix/ko-mail.nix). Installed across Linux and macOS hosts in
+    # home.nix; exposed here so `nix build .#ko-mail` works without evaluating
+    # a whole home-manager configuration.
+    packages.x86_64-linux.ko-mail = import ./nix/ko-mail.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      inherit kube;
+    };
+    packages.aarch64-darwin.ko-mail = import ./nix/ko-mail.nix {
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
       inherit kube;
     };

@@ -48,7 +48,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for sub in request gcp-exec kube-exec revoke; do
+    for sub in request gcp-exec kube-exec mail-exec token status revoke; do
       case "$help_out" in
         *"$sub"*) ;;
         *)

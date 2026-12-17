@@ -98,16 +98,16 @@
     "kube": {
       "flake": false,
       "locked": {
-        "lastModified": 1797419900,
-        "narHash": "sha256-JCPKMy8pCzSpAkHskffyaHKcwY6OKV34mHZaT94hQAw=",
+        "lastModified": 1797479467,
+        "narHash": "sha256-/MGcTAiQe638bDRTcI+GuGgbihhupWVO7KRpyjkBomg=",
         "ref": "refs/heads/main",
-        "rev": "6f47b1c570ebcd5a573093c01cec707e7af187fb",
+        "rev": "8d4b5e82fa9869bc1b5c1a4e7a7ac49590ae32d6",
         "shallow": true,
         "type": "git",
         "url": "https://forge.ko.ag/sauyon/kube.git"
       },
       "original": {
-        "rev": "6f47b1c570ebcd5a573093c01cec707e7af187fb",
+        "rev": "8d4b5e82fa9869bc1b5c1a4e7a7ac49590ae32d6",
         "shallow": true,
         "type": "git",
         "url": "https://forge.ko.ag/sauyon/kube.git"

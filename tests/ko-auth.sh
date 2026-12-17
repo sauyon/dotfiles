@@ -8,8 +8,9 @@
 #     `narHash`.
 #   * Building `ko-auth` for this host produces a working, statically linked
 #     `bin/ko-auth` whose `--help` exposes all subcommands (`request`,
-#     `gcp-exec`, `kube-exec`, `revoke`), each subcommand prints its flag usage,
-#     and CLI argv secret flags are rejected fail-closed.
+#     `gcp-exec`, `kube-exec`, `mail-exec`, `token`, `status`, `revoke`), each
+#     subcommand prints its flag usage (including mail scopes and
+#     `-mail-send-file`), and CLI argv secret flags are rejected fail-closed.
 #
 #   ./tests/ko-auth.sh                  # tests this checkout
 #   ./tests/ko-auth.sh /path/to/flake
@@ -98,7 +99,7 @@ else
   fail "$host" "ko-auth --help exited $help_rc"
 fi
 
-for sub in request gcp-exec kube-exec revoke; do
+for sub in request gcp-exec kube-exec mail-exec token status revoke; do
   if grep -Fq "$sub" <<<"$help_out"; then
     pass "$host: --help documents subcommand $sub"
   else
@@ -111,6 +112,17 @@ for sub in request gcp-exec kube-exec revoke; do
   else
     fail "$host" "ko-auth $sub --help missing 'Usage of $sub:' (got: $sub_out)"
   fi
+done
+
+for sub in request mail-exec token; do
+  sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
+  for tok in -mail-send-file mail:read mail:send; do
+    if grep -Fq -- "$tok" <<<"$sub_out"; then
+      pass "$host: ko-auth $sub --help documents $tok"
+    else
+      fail "$host" "ko-auth $sub --help missing '$tok'"
+    fi
+  done
 done
 
 secret_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" --secret=test 2>&1)

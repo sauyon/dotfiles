@@ -48,16 +48,105 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-mail" --help 2>&1)
-    for sub in mailboxes list search read thread send revoke; do
+    for tok in mailboxes list search read thread send revoke --from --reason KO_MAIL_DRAFT_TOKEN_FILE; do
       case "$help_out" in
-        *"$sub"*) ;;
+        *"$tok"*) ;;
         *)
-          echo "ko-mail --help missing expected subcommand '$sub'" >&2
+          echo "ko-mail --help missing expected token '$tok'" >&2
           echo "$help_out" >&2
           exit 1
           ;;
       esac
     done
+
+    send_help=$("$out/bin/ko-mail" send --help 2>&1 || true)
+    for tok in -from -reason -body-file -body-stdin -to -subject -in-reply-to; do
+      case "$send_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-mail send --help missing expected token '$tok'" >&2
+          echo "$send_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    check_tmp=$(mktemp -d)
+    trap 'rm -rf "$check_tmp"' EXIT
+    printf 'hello world\n' > "$check_tmp/body.txt"
+    printf '#!/bin/sh\ntouch "%s/ko-auth-called"\nexit 99\n' "$check_tmp" > "$check_tmp/ko-auth-spy"
+    chmod 0700 "$check_tmp/ko-auth-spy"
+
+    assert_fail_contains() {
+      local desc="$1"
+      local expected_rc="$2"
+      local expected="$3"
+      shift 3
+      local cmd_out=""
+      local rc=0
+      cmd_out=$(HOME="$check_tmp" XDG_RUNTIME_DIR="$check_tmp" XDG_CONFIG_HOME="$check_tmp/xdg" KO_AUTH_BIN="$check_tmp/ko-auth-spy" KO_MAIL_URL="http://non-loopback.invalid" "$out/bin/ko-mail" "$@" 2>&1) || rc=$?
+      if [ "$rc" -ne "$expected_rc" ]; then
+        echo "ko-mail installCheck failed ($desc): expected exit $expected_rc, got $rc" >&2
+        echo "$cmd_out" >&2
+        exit 1
+      fi
+      case "$cmd_out" in
+        *"$expected"*) ;;
+        *)
+          echo "ko-mail installCheck failed ($desc): output missing '$expected'" >&2
+          echo "$cmd_out" >&2
+          exit 1
+          ;;
+      esac
+    }
+
+    # required non-empty --reason enforcement (zero network/auth calls)
+    assert_fail_contains "send missing reason" 2 "--reason is required" \
+      send --to recipient@example.com --subject "Check" --body-file "$check_tmp/body.txt"
+    assert_fail_contains "send empty reason" 2 "--reason is required" \
+      send --to recipient@example.com --subject "Check" --reason "" --body-file "$check_tmp/body.txt"
+    assert_fail_contains "send blank reason" 2 "--reason is required" \
+      send --to recipient@example.com --subject "Check" --reason "   " --body-file "$check_tmp/body.txt"
+    assert_fail_contains "mailboxes missing reason" 2 "--reason is required" \
+      mailboxes
+
+    # --from addr-spec fail-closed validation
+    assert_fail_contains "send blank from" 1 "from:" \
+      send --from "   " --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+    assert_fail_contains "send invalid from" 1 "from:" \
+      send --from "not-an-email" --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+    assert_fail_contains "send whitespace from" 1 "from:" \
+      send --from "bad addr@example.com" --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+
+    # sensitive argv rejection (including --draft-token)
+    assert_fail_contains "reject --draft-token on argv" 2 "refusing sensitive value on argv" \
+      --draft-token=dummy
+
+    # draft-token file fail-closed checks
+    assert_fail_contains "missing draft token file" 1 "open draft token file" \
+      send --from alias@example.com --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+
+    printf 'dummy-draft-token\n' > "$check_tmp/loose-token"
+    chmod 0644 "$check_tmp/loose-token"
+    KO_MAIL_DRAFT_TOKEN_FILE="$check_tmp/loose-token" \
+      assert_fail_contains "permissive 0644 draft token file" 1 "overly permissive mode" \
+      send --from alias@example.com --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+
+    printf 'dummy-draft-token\n' > "$check_tmp/valid-token"
+    chmod 0600 "$check_tmp/valid-token"
+    ln -s "$check_tmp/valid-token" "$check_tmp/link-token"
+    KO_MAIL_DRAFT_TOKEN_FILE="$check_tmp/link-token" \
+      assert_fail_contains "symlink draft token file" 1 "open draft token file" \
+      send --from alias@example.com --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+
+    KO_MAIL_DRAFT_TOKEN_FILE="$check_tmp/valid-token" \
+      assert_fail_contains "valid 0600 draft token reaches gateway URL guard" 1 "refusing plaintext http:// KO_MAIL_URL" \
+      send --from alias@example.com --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+
+    if [ -e "$check_tmp/ko-auth-called" ]; then
+      echo "ko-mail installCheck failed: ko-auth spy was invoked during offline fail-closed checks" >&2
+      exit 1
+    fi
 
     runHook postInstallCheck
   '';

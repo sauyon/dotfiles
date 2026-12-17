@@ -8,9 +8,13 @@
 #     `narHash`.
 #   * Building `ko-mail` for this host produces a working, statically linked
 #     `bin/ko-mail` whose `--help` exposes all subcommands (`mailboxes`,
-#     `list`, `search`, `read`, `thread`, `send`, `revoke`), flag-bearing
-#     subcommands print their flag usage (including `send` body/envelope flags),
-#     and CLI argv secret/token/body flags are rejected fail-closed.
+#     `list`, `search`, `read`, `thread`, `send`, `revoke`) plus v2 flags/env
+#     (`--from`, `--reason`, `KO_MAIL_DRAFT_TOKEN_FILE`), flag-bearing
+#     subcommands print their flag usage (including `send` `-from`, `-reason`,
+#     and body/envelope flags), missing/blank `--reason` and invalid `--from`
+#     fail closed with zero network/auth calls, draft-token file loading and
+#     env resolution fail closed cleanly offline, and CLI argv secret/token/
+#     draft-token/body flags are rejected fail-closed.
 #
 #   ./tests/ko-mail.sh                  # tests this checkout
 #   ./tests/ko-mail.sh /path/to/flake
@@ -107,6 +111,14 @@ for sub in mailboxes list search read thread send revoke; do
   fi
 done
 
+for tok in --from --reason --no-prompt KO_MAIL_DRAFT_TOKEN_FILE; do
+  if grep -Fq -- "$tok" <<<"$help_out"; then
+    pass "$host: --help documents $tok"
+  else
+    fail "$host" "--help missing '$tok'"
+  fi
+done
+
 for sub in mailboxes list search read thread send; do
   sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
   if grep -Fq "Usage of $sub:" <<<"$sub_out"; then
@@ -117,7 +129,7 @@ for sub in mailboxes list search read thread send; do
 done
 
 send_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" send --help 2>&1 || true)
-for tok in -body-file -body-stdin -to -subject -in-reply-to; do
+for tok in -from -reason -body-file -body-stdin -to -subject -in-reply-to; do
   if grep -Fq -- "$tok" <<<"$send_help"; then
     pass "$host: ko-mail send --help documents $tok"
   else
@@ -125,7 +137,126 @@ for tok in -body-file -body-stdin -to -subject -in-reply-to; do
   fi
 done
 
-for flag in --token=test --secret=test --body=test; do
+printf 'offline test body\n' > "$T/body.txt"
+cat > "$T/ko-auth-spy" <<EOF
+#!/usr/bin/env bash
+touch "$T/ko-auth-called"
+exit 99
+EOF
+chmod 0700 "$T/ko-auth-spy"
+
+check_offline_fail() {
+  local desc="$1"
+  local want_rc="$2"
+  local want_substr="$3"
+  shift 3
+  local cmd_out cmd_rc
+  cmd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" KO_MAIL_URL="http://non-loopback.invalid" "$bin" "$@" 2>&1)
+  cmd_rc=$?
+  if [ "$cmd_rc" -eq "$want_rc" ] && grep -Fq -- "$want_substr" <<<"$cmd_out"; then
+    pass "$host: $desc"
+  else
+    fail "$host" "$desc (want rc=$want_rc containing '$want_substr', got rc=$cmd_rc output=$cmd_out)"
+  fi
+}
+
+# Required non-empty --reason enforcement (zero network/auth calls)
+check_offline_fail "send rejects missing --reason (exit 2)" 2 "--reason is required" \
+  send --to recipient@example.com --subject "Test" --body-file "$T/body.txt"
+check_offline_fail "send rejects empty --reason (exit 2)" 2 "--reason is required" \
+  send --to recipient@example.com --subject "Test" --reason "" --body-file "$T/body.txt"
+check_offline_fail "send rejects whitespace-only --reason (exit 2)" 2 "--reason is required" \
+  send --to recipient@example.com --subject "Test" --reason "   " --body-file "$T/body.txt"
+check_offline_fail "send rejects tab/newline --reason (exit 2)" 2 "--reason is required" \
+  send --to recipient@example.com --subject "Test" --reason $'\t \n' --body-file "$T/body.txt"
+check_offline_fail "mailboxes rejects missing --reason without --no-prompt (exit 2)" 2 "--reason is required" \
+  mailboxes
+check_offline_fail "list rejects whitespace-only --reason (exit 2)" 2 "--reason is required" \
+  list --reason "   "
+check_offline_fail "search rejects missing --reason (exit 2)" 2 "--reason is required" \
+  search --query invoice
+check_offline_fail "read rejects missing --reason (exit 2)" 2 "--reason is required" \
+  read 1
+check_offline_fail "thread rejects empty --reason (exit 2)" 2 "--reason is required" \
+  thread '<msg@example.com>' --reason ""
+
+# --from fail-closed addr-spec validation (zero network/auth calls)
+check_offline_fail "send rejects whitespace-only --from" 1 "from:" \
+  send --from "   " --to recipient@example.com --subject "Test" --reason "Offline validation" --body-file "$T/body.txt"
+check_offline_fail "send rejects invalid --from addr-spec" 1 "from:" \
+  send --from "not-an-email" --to recipient@example.com --subject "Test" --reason "Offline validation" --body-file "$T/body.txt"
+check_offline_fail "send rejects --from with embedded whitespace" 1 "from:" \
+  send --from "bad addr@example.com" --to recipient@example.com --subject "Test" --reason "Offline validation" --body-file "$T/body.txt"
+check_offline_fail "send rejects --from with display name / angle brackets" 1 "from:" \
+  send --from "Display <alias@example.com>" --to recipient@example.com --subject "Test" --reason "Offline validation" --body-file "$T/body.txt"
+check_offline_fail "send rejects --from with single-label domain" 1 "from:" \
+  send --from "alias@localhost" --to recipient@example.com --subject "Test" --reason "Offline validation" --body-file "$T/body.txt"
+check_offline_fail "send rejects --from with control character" 1 "from:" \
+  send --from $'alias@example.com\n' --to recipient@example.com --subject "Test" --reason "Offline validation" --body-file "$T/body.txt"
+
+# Draft-token / draft-staging flag & env handling in offline test mode
+env -u KO_MAIL_DRAFT_TOKEN_FILE -u XDG_CONFIG_HOME \
+  HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" KO_MAIL_URL="http://non-loopback.invalid" \
+  "$bin" send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft default path" --body-file "$T/body.txt" >"$T/default-tok.out" 2>&1
+default_tok_rc=$?
+default_tok_out=$(cat "$T/default-tok.out")
+if [ "$default_tok_rc" -eq 1 ] && grep -Fq -- "$T/.config/ko-mail/draft-token" <<<"$default_tok_out"; then
+  pass "$host: default draft-token resolves to ~/.config/ko-mail/draft-token and fails closed when missing"
+else
+  fail "$host" "default draft-token path check failed (rc=$default_tok_rc output=$default_tok_out)"
+fi
+
+env -u KO_MAIL_DRAFT_TOKEN_FILE \
+  HOME="$T" XDG_CONFIG_HOME="$T/xdg" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" KO_MAIL_URL="http://non-loopback.invalid" \
+  "$bin" send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft XDG path" --body-file "$T/body.txt" >"$T/xdg-tok.out" 2>&1
+xdg_tok_rc=$?
+xdg_tok_out=$(cat "$T/xdg-tok.out")
+if [ "$xdg_tok_rc" -eq 1 ] && grep -Fq -- "$T/xdg/ko-mail/draft-token" <<<"$xdg_tok_out"; then
+  pass "$host: XDG_CONFIG_HOME draft-token resolves to \$XDG_CONFIG_HOME/ko-mail/draft-token"
+else
+  fail "$host" "XDG_CONFIG_HOME draft-token path check failed (rc=$xdg_tok_rc output=$xdg_tok_out)"
+fi
+
+KO_MAIL_DRAFT_TOKEN_FILE="$T/missing-token" \
+  check_offline_fail "missing KO_MAIL_DRAFT_TOKEN_FILE fails closed" 1 "open draft token file" \
+  send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft missing" --body-file "$T/body.txt"
+
+printf 'offline-draft-token\n' > "$T/loose-token"
+chmod 0644 "$T/loose-token"
+KO_MAIL_DRAFT_TOKEN_FILE="$T/loose-token" \
+  check_offline_fail "permissive 0644 KO_MAIL_DRAFT_TOKEN_FILE fails closed" 1 "overly permissive mode" \
+  send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft permissive" --body-file "$T/body.txt"
+
+printf '   \n' > "$T/empty-token"
+chmod 0600 "$T/empty-token"
+KO_MAIL_DRAFT_TOKEN_FILE="$T/empty-token" \
+  check_offline_fail "empty 0600 KO_MAIL_DRAFT_TOKEN_FILE fails closed" 1 "is empty" \
+  send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft empty" --body-file "$T/body.txt"
+
+mkdir -p "$T/token-dir"
+chmod 0700 "$T/token-dir"
+KO_MAIL_DRAFT_TOKEN_FILE="$T/token-dir" \
+  check_offline_fail "directory KO_MAIL_DRAFT_TOKEN_FILE fails closed" 1 "must be a regular file" \
+  send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft dir" --body-file "$T/body.txt"
+
+printf 'offline-draft-token\n' > "$T/valid-token"
+chmod 0600 "$T/valid-token"
+ln -s "$T/valid-token" "$T/link-token"
+KO_MAIL_DRAFT_TOKEN_FILE="$T/link-token" \
+  check_offline_fail "symlink KO_MAIL_DRAFT_TOKEN_FILE rejected via O_NOFOLLOW" 1 "open draft token file" \
+  send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft symlink" --body-file "$T/body.txt"
+
+KO_MAIL_DRAFT_TOKEN_FILE="$T/valid-token" \
+  check_offline_fail "valid 0600 KO_MAIL_DRAFT_TOKEN_FILE reaches draft staging gateway URL check cleanly" 1 "stage draft: refusing plaintext http:// KO_MAIL_URL" \
+  send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft staging offline" --body-file "$T/body.txt"
+
+if [ ! -e "$T/ko-auth-called" ]; then
+  pass "$host: offline fail-closed checks made zero ko-auth calls"
+else
+  fail "$host" "ko-auth spy was unexpectedly invoked during offline fail-closed checks"
+fi
+
+for flag in --token=test --secret=test --body=test --draft-token=test -draft-token=test; do
   sens_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$flag" 2>&1)
   sens_rc=$?
   if [ "$sens_rc" -eq 2 ] && grep -Fq "refusing sensitive value on argv" <<<"$sens_out"; then

@@ -388,3 +388,14 @@ Verify `.sops.yaml` and `secrets.yaml` recipient agreement with
 `./tests/sops-recipients.sh`. For the full post-quantum posture (SSH hardening,
 WireGuard PSK preservation, TPM 2.0 rationale, and per-host rollout steps), see
 [docs/pqc.md](docs/pqc.md).
+
+## Phone-approved sudo (fujiwara)
+
+fujiwara has no `NOPASSWD: ALL`. Every `sudo` there rings the owner's phone
+through ko-secguard (`host:sudo`) and is verified locally against a pinned
+ML-DSA-65 key; when that path is down, a hardware-key touch plus the password
+at the machine is the break-glass. `system/deploy` manages `/etc/sudoers`,
+`/etc/sudoers.d/` and `/etc/pam.d/sudo` there, asks for root once per run, and
+fails if any NOPASSWD: ALL comes back. Inventory, apply order and recovery:
+[docs/phone-approved-sudo.md](docs/phone-approved-sudo.md). Tests:
+`tests/ko-sudo.sh` (sandbox only; see its header).

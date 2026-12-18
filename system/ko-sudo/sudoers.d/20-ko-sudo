@@ -1,0 +1,21 @@
+## Managed by dotfiles system/ko-sudo/.
+##
+## timestamp_timeout=0: no credential cache. Each phone approval is bound to
+## one exact command line (ko-sudo-approve); a cached timestamp would turn one
+## approved command into minutes of unapproved root for the same tty.
+Defaults timestamp_timeout=0
+##
+## passwd_tries=1: a denied or unanswered approval must not re-ring the phone.
+## sudo's default of 3 re-runs the whole PAM auth stack after a failure.
+Defaults passwd_tries=1
+##
+## noninteractive_auth stays OFF (sudo's default): `sudo -n` never reaches PAM
+## when authentication is needed, so probes like `sudo -n true` fail fast and
+## never page the owner. Agents that need root run plain `sudo <cmd>`.
+Defaults !noninteractive_auth
+##
+## Never authenticate as root/target: always the invoking user.
+Defaults !rootpw, !targetpw, !runaspw
+##
+## The command line and requester must not be bent by the caller's env.
+Defaults !setenv

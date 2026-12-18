@@ -1,14 +1,92 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Run as your normal user (e.g. `mise run deploy`), NOT under sudo: the sops
-# steps below decrypt with your GCP key under $HOME and each privileged install
-# sudo's itself. Running the whole script as root points $HOME at /root, so sops
-# can't find the key (and root has no KMS creds) -- fail fast instead.
-if [ "$(id -u)" -eq 0 ]; then
+# Run as your normal user (e.g. `mise run system:deploy`), NOT under sudo.
+#
+# Two phases, ONE sudo. With phone-approved sudo (system/ko-sudo/, fujiwara)
+# every sudo invocation is its own phone push with no timestamp cache, and the
+# ~35 `sudo` calls below would be ~35 pushes -- well past ko-secguard's rate
+# limit of 6 per requester per 10 minutes. So the user phase only records the
+# bits of the caller's environment the root phase needs, then re-execs this
+# same script under a single `sudo` (one approval, showing this script's path).
+#
+# The root phase still runs everything that needs the user's credentials AS the
+# user: sops decrypts with the user's GCP/WIF credential and nix builds with the
+# user's flake access, via as_user (runuser, a clean env). Root's own commands
+# keep sudo's secure_path. The `sudo` calls below are kept as written: as root
+# they authenticate nothing and just run the command, and they keep this file
+# readable as "these lines are the privileged ones".
+#
+# Approving this sudo is approving the repo's deploy code as it is on disk
+# right now -- the same trust as before, just asked for once and explicitly.
+if [ "$(id -u)" -ne 0 ]; then
+  self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  # Not on argv (the approval prompt shows argv): PATH is long, and the
+  # credential override is a path the owner did not ask to see on the phone.
+  envfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/ko-deploy-env.XXXXXX")
+  {
+    printf 'PATH=%s\n' "$PATH"
+    [ -z "${GOOGLE_APPLICATION_CREDENTIALS-}" ] \
+      || printf 'GOOGLE_APPLICATION_CREDENTIALS=%s\n' "$GOOGLE_APPLICATION_CREDENTIALS"
+    [ -z "${GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES-}" ] \
+      || printf 'GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=%s\n' "$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+    [ -z "${SKIP_HOST_PACKAGES-}" ] || printf 'SKIP_HOST_PACKAGES=%s\n' "$SKIP_HOST_PACKAGES"
+  } > "$envfile"
+  # The raw-disk guard (./raw-disk.sh, below) also runs here, before the one
+  # sudo, so a box that is root-equivalent for the login never even asks.
+  if [[ "$(uname -s)" == Linux ]]; then
+    # shellcheck source=raw-disk.sh
+    . "$(dirname "$self")/raw-disk.sh"
+    assert_no_raw_disk_access "${USER:-$(id -un)}" /dev || { rm -f -- "$envfile"; exit 1; }
+  fi
+  echo "system/deploy: asking for root once for the privileged phase."
+  exec sudo -- "$self" --root-phase "$envfile"
+fi
+
+# ── root phase ──────────────────────────────────────────────────────────────
+# Only reachable as `sudo deploy --root-phase <envfile>` from the user phase:
+# a bare root shell running deploy would decrypt with root's (absent) creds.
+if [ "${1-}" != --root-phase ] || [ -z "${2-}" ] || [ -z "${SUDO_USER-}" ] || [ "${SUDO_USER}" = root ]; then
   echo "system/deploy: run as your user (try 'mise run system:deploy'), not root." >&2
   exit 1
 fi
+deploy_user=$SUDO_USER
+deploy_uid=$(id -u -- "$deploy_user")
+user_home=$(getent passwd "$deploy_user" | cut -d: -f6)
+envfile=$2
+# Read and removed with the user's privileges, not root's: the path came from
+# the unprivileged side, so root must not be the one following it.
+if ! envtext=$(runuser -u "$deploy_user" -- cat -- "$envfile"); then
+  echo "system/deploy: cannot read $envfile as $deploy_user" >&2
+  exit 1
+fi
+runuser -u "$deploy_user" -- rm -f -- "$envfile" || true
+user_path=/usr/bin
+# Parsed, never sourced: only these keys, values verbatim.
+while IFS= read -r kv || [ -n "$kv" ]; do
+  case ${kv%%=*} in
+    PATH) user_path=${kv#*=} ;;
+    GOOGLE_APPLICATION_CREDENTIALS | GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES | SKIP_HOST_PACKAGES)
+      export "${kv?}" ;;
+  esac
+done <<< "$envtext"
+
+# as_user CMD...: run CMD as the deploying user with a clean environment: their
+# HOME, PATH and runtime dir, plus the sops credential variables once
+# sops_env (below) is known. Used for every nix/sops/jq call.
+as_user() {
+  local extra=()
+  [ -z "${GOOGLE_APPLICATION_CREDENTIALS-}" ] || extra+=("GOOGLE_APPLICATION_CREDENTIALS=$GOOGLE_APPLICATION_CREDENTIALS")
+  [ -z "${GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES-}" ] || extra+=("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES")
+  runuser -u "$deploy_user" -- env -i \
+    HOME="$user_home" USER="$deploy_user" LOGNAME="$deploy_user" PATH="$user_path" \
+    XDG_RUNTIME_DIR="/run/user/$deploy_uid" \
+    ${sops_env[@]+"${sops_env[@]}"} ${extra[@]+"${extra[@]}"} "$@"
+}
+# The seams ./secrets.sh and friends already resolve through.
+NIX="as_user nix"
+JQ="as_user jq"
+SOPS="as_user sops"
 
 cd "$(dirname "$0")"
 
@@ -23,6 +101,13 @@ cd "$(dirname "$0")"
 # without touching /etc. Sourced for its functions; it does nothing on its own.
 # shellcheck source=secrets.sh
 . ./secrets.sh
+
+# Sudoers policy lint and the phone-approved-sudo installer (fujiwara only;
+# see the block near the end and ../docs/phone-approved-sudo.md).
+# shellcheck source=sudoers.sh
+. ./sudoers.sh
+# shellcheck source=ko-sudo.sh
+. ./ko-sudo.sh
 
 # `uname -n`, not $HOSTNAME and not hostname(1): the kernel owns it where an env
 # var is inheritable, the repo derives the host this way in three other places
@@ -48,7 +133,7 @@ host=$(uname -n); host=${host%%.*}
 if [[ "$(uname -s)" == Linux ]]; then
   # shellcheck source=raw-disk.sh
   . ./raw-disk.sh
-  assert_no_raw_disk_access "$USER" /dev || exit 1
+  assert_no_raw_disk_access "$deploy_user" /dev || exit 1
 fi
 
 # ── host packages: converge pacman onto ./packages[.<host>] ──────────────────
@@ -207,6 +292,11 @@ fi
 find etc/ -type d | while read -r d; do sudo mkdir -p "/${d}"; done
 find etc/ -type f | while read -r f; do sudo cp -v "${f}" "/${f}"; done
 
+# etc/tmpfiles.d/* (today: the /run/wrappers/bin/unix_chkpwd symlink nix-built
+# PAM clients need) apply at boot; create them now too so this boot has them.
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/ko-unix-chkpwd.conf \
+  || echo "system/deploy: systemd-tmpfiles --create failed; continuing." >&2
+
 # Reload udev rules (etc/udev/rules.d/*) and re-trigger hidraw + Logitech USB
 # devices so newly deployed device ACLs take effect without replugging or
 # rebooting.
@@ -307,7 +397,7 @@ shiori | fujiwara)
   . ./network.sh
   if install_wg_profile "kon-wireguard/Kon-${host}.nmconnection" \
        "/etc/NetworkManager/system-connections/Kon-${host}.nmconnection" \
-       "$HOME/.config/kon/wg-endpoint"; then
+       "$user_home/.config/kon/wg-endpoint"; then
     sudo nmcli connection reload
     echo "system/deploy: Kon WireGuard profile installed; it takes effect on the profile's next activation."
   else
@@ -377,8 +467,8 @@ sudo ln -sfn /dev/null /etc/systemd/user/gnome-keyring-daemon.service
 
 # Unsealing the gnome-keyring passphrase reads /dev/tpmrm0, which is root:tss 0660.
 # Takes effect at next login, not in the current session.
-if ! id -nG "$USER" | tr ' ' '\n' | grep -qx tss; then
-  sudo gpasswd -a "$USER" tss
+if ! id -nG "$deploy_user" | tr ' ' '\n' | grep -qx tss; then
+  sudo gpasswd -a "$deploy_user" tss
 fi
 
 sudo systemctl daemon-reload
@@ -464,7 +554,7 @@ fi
 # includes it).
 . ./nix-conf.sh
 if install_nix_conf nix-conf/nix.custom.conf /etc/nix/nix.custom.conf \
-     "$HOME/.config/kon/nix-builders"; then
+     "$user_home/.config/kon/nix-builders"; then
   :
 else
   echo "system/deploy: nix.custom.conf not installed; continuing." >&2
@@ -487,6 +577,42 @@ install_secret ../secrets.yaml mariBuilderKey /etc/nix/mari-builder-key
 # Pick up the new substituter, trusted key, netrc, and builder.
 sudo systemctl restart nix-daemon
 
+# ── phone-approved sudo (fujiwara) ───────────────────────────────────────────
+# Replaces `%wheel ALL=(ALL:ALL) NOPASSWD: ALL` with: every sudo rings the
+# owner's phone through ko-secguard (host:sudo) and is verified locally against
+# a pinned ML-DSA-65 key; when that path is down, a hardware-key touch plus the
+# password at the machine. ./ko-sudo.sh carries the order that keeps this from
+# locking anyone out; ../docs/phone-approved-sudo.md is the runbook.
+#
+# The audit at the end runs whether or not the switch happened, and its failure
+# fails the whole deploy (after the steps below it have run): NOPASSWD: ALL must
+# not be able to come back quietly, by hand or by a package.
+ko_sudo_failed=""
+case "$host" in
+fujiwara)
+  sudo install -d -m 0755 -o root -g root /etc/ko-sudo
+  install_secret ../secrets.yaml hostSudoRequestSecret /etc/ko-sudo/request-secret \
+    || echo "system/deploy: hostSudoRequestSecret not installed (see runbook step 3)." >&2
+  ko_sudo_bin=""
+  if ko_sudo_out=$(as_user nix build --no-link --print-out-paths "$(cd .. && pwd)#ko-sudo-approve"); then
+    ko_sudo_bin="$ko_sudo_out/bin/ko-sudo-approve"
+  fi
+  if ko_sudo_preflight ko-sudo "$ko_sudo_bin" "$deploy_user"; then
+    ko_sudo_install_helper ko-sudo "$ko_sudo_bin"
+    if ! /usr/local/libexec/ko-sudo-approve check; then
+      echo "system/deploy: ko-sudo-approve check failed; PAM and sudoers left as they were." >&2
+      ko_sudo_failed=1
+    else
+      ko_sudo_install_pam ko-sudo
+      ko_sudo_install_sudoers ko-sudo || ko_sudo_failed=1
+    fi
+  else
+    echo "system/deploy: phone-approved sudo NOT switched on (unmet requirements above); sudo left as it was." >&2
+  fi
+  ko_sudo_audit_host "$deploy_user" || ko_sudo_failed=1
+  ;;
+esac
+
 # ── tailscaled: patched build from this flake (Linux only) ───────────────────
 # Tailscale SSH calls logind CreateSession before the user's shell runs, so for a
 # systemd-homed user whose LUKS home is still locked it starts user@<uid>.service
@@ -500,7 +626,7 @@ sudo systemctl restart nix-daemon
 # is a permanent GC root, and we reuse it as the stable path tailscaled.service
 # references -- it must resolve at boot, i.e. outside the encrypted home.
 if [[ "$(uname -s)" == Linux ]]; then
-  ts_out="$(nix build --no-link --print-out-paths "$(cd .. && pwd)#tailscale-patched")"
+  ts_out="$(as_user nix build --no-link --print-out-paths "$(cd .. && pwd)#tailscale-patched")"
   sudo ln -sfn "${ts_out}" /nix/var/nix/gcroots/tailscale-patched
   # The CLI too: /usr/bin/tailscale belongs to the distro package, which this
   # replaces. The wrapper dispatches on argv[0], so a symlink named `tailscale`
@@ -523,4 +649,9 @@ fi
 # reading "up" for 12 days without one (kube docs/network-ip-map.md).
 if [[ "$(uname -s)" == Linux && -f /etc/wireguard/wg0.conf ]]; then
   sudo systemctl enable --now wg-quick@wg0
+fi
+
+if [ -n "$ko_sudo_failed" ]; then
+  echo "system/deploy: FAILED: phone-approved sudo audit/install (see ko-sudo lines above)." >&2
+  exit 1
 fi

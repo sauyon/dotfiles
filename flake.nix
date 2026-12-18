@@ -437,6 +437,13 @@
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
       inherit kube;
     };
+    # ko-sudo-approve, the PAM step behind phone-approved sudo on fujiwara
+    # (./nix/ko-sudo-approve.nix). Not in home.packages: system/deploy builds
+    # it and copies it root-owned into /usr/local/libexec.
+    packages.x86_64-linux.ko-sudo-approve = import ./nix/ko-sudo-approve.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      inherit kube;
+    };
     # ko-mail JIT-authorized mail CLI from kube (images/mail-gateway/cmd/ko-mail;
     # see ./nix/ko-mail.nix). Installed across Linux and macOS hosts in
     # home.nix; exposed here so `nix build .#ko-mail` works without evaluating

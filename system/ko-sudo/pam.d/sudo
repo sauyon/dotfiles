@@ -1,0 +1,23 @@
+#%PAM-1.0
+# /etc/pam.d/sudo on fujiwara -- managed by dotfiles system/ko-sudo/.
+# Runbook: docs/phone-approved-sudo.md.
+#
+# 1. Phone approval. ko-sudo-approve asks ko-secguard (host:sudo) to ring the
+#    owner's phone with this exact command, verifies the single-use ML-DSA-65
+#    approval against the pinned key, and exits 0 only on approval. `seteuid`
+#    runs it with ruid=euid=0; `stdout` shows its status lines to the caller.
+#    success=done: an approval is the whole auth. Anything else -- denied,
+#    unanswered, secguard/network down, misconfigured -- falls through to 2.
+auth      [success=done default=ignore]  pam_exec.so quiet stdout seteuid /usr/local/libexec/ko-sudo-approve
+#
+# 2. Break-glass at the machine: hardware key touch FIRST, then password.
+#    requisite: without a touch of an enrolled key the stack stops here, so an
+#    agent's denied sudo never reaches the password prompt and never counts
+#    toward pam_faillock (which would lock the owner out of hyprlock too).
+#    authfile is root-owned, so nobody can enrol a key by editing their home.
+#    origin/appid are fixed so enrolment (pamu2fcfg -o pam://fujiwara) matches.
+auth      requisite                      pam_u2f.so cue authfile=/etc/ko-sudo/u2f_keys origin=pam://fujiwara appid=pam://fujiwara userpresence=1
+auth      include                        system-auth
+account   include                        system-auth
+session   include                        system-auth
+session   optional                       pam_systemd.so class=none

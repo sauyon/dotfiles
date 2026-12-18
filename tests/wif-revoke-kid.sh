@@ -88,6 +88,106 @@ else
   bad "the bucket object is derived from the issuer"
 fi
 
+# --- the bucket write is ko-admin through gcp:admin, never a personal login ---
+# kube docs/gcp-admin.md: the admin host used to write with whatever gcloud
+# login it had. Now it must be a phone-approved gcp:admin session, and gcloud
+# must have no stored login to fall back to.
+req_line=$(printf '%s\n' "$src" | grep -n 'ko-auth request --target gcp --scope gcp:admin' | head -1 | cut -d: -f1)
+fetch_line=$(printf '%s\n' "$src" | grep -n 'before.json" \\$' | head -1 | cut -d: -f1)
+cp_line=$(printf '%s\n' "$src" | grep -n 'gcloud storage cp' | head -1 | cut -d: -f1)
+if [ -n "$req_line" ] && [ -n "$fetch_line" ] && [ -n "$cp_line" ] \
+   && [ "$req_line" -lt "$fetch_line" ] && [ "$fetch_line" -lt "$cp_line" ]; then
+  ok "a gcp:admin session is requested before the JWKS is read and written"
+else
+  bad "a gcp:admin session is requested before the JWKS is read and written"$'\n'\
+"      (request at line ${req_line:-none}, JWKS fetch at ${fetch_line:-none}, upload at ${cp_line:-none})"
+fi
+cp_cmd=$(printf '%s\n' "$src" | grep -B3 'gcloud storage cp' | tr '\n' ' ')
+if grep -q 'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=' <<<"$cp_cmd" && grep -q 'CLOUDSDK_CONFIG=' <<<"$cp_cmd" \
+   && grep -q 'GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1' <<<"$cp_cmd"; then
+  ok "gcloud uploads with the gcp:admin credential file and a scratch CLOUDSDK_CONFIG"
+else
+  bad "gcloud uploads with the gcp:admin credential file and a scratch CLOUDSDK_CONFIG"
+fi
+if printf '%s' "$src" | grep -Ev '^\s*#' | grep -Eq 'gcloud auth|application-default'; then
+  bad "no gcloud login of any kind is used"
+else
+  ok "no gcloud login of any kind is used"
+fi
+if printf '%s' "$src" | grep -q 'ko-auth revoke --target gcp --scope gcp:admin'; then
+  ok "the gcp:admin session is ended when the script is done with it"
+else
+  bad "the gcp:admin session is ended when the script is done with it"
+fi
+
+# --- stubbed run: ssh, scp and curl are fakes; jwks-remove-kid.py is real ----
+# Publish-only mode (no test key), so nothing signs and nothing reaches STS.
+stub=$(mktemp -d); trap 'rm -rf "$stub"' EXIT
+mkdir -p "$stub/bin" "$stub/repo/install"
+cp -r "$repo/install/wif" "$stub/repo/install/wif"
+rm -rf "$stub/repo/install/wif/out"
+cat > "$stub/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+cmd="${*: -1}"
+printf '%s\n--\n' "$cmd" >> "$STUB/ssh.log"
+case "$cmd" in
+  *'ko-auth request --target gcp --scope gcp:admin'*) exit "${STUB_REQUEST_RC:-0}" ;;
+  *'mktemp -d'*) mkdir -p "$STUB/remote"; echo "$STUB/remote" ;;
+esac
+exit 0
+SSH
+cat > "$stub/bin/scp" <<'SCP'
+#!/usr/bin/env bash
+echo "scp $*" >> "$STUB/scp.log"
+SCP
+cat > "$stub/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+doc='{"keys":[{"kty":"EC","crv":"P-256","kid":"kidA","x":"xa","y":"ya"},{"kty":"EC","crv":"P-256","kid":"kidB","x":"xb","y":"yb"}]}'
+out=""
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { out=$2; shift; }; shift; done
+if [ -n "$out" ]; then printf '%s' "$doc" > "$out"; else printf '%s' "$doc"; fi
+CURL
+chmod +x "$stub/bin/"*
+run_stub() {
+  : > "$stub/ssh.log"; : > "$stub/scp.log"
+  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$1" \
+    KO_ADMIN_HOST=admin.invalid KO_WIF_AUDIENCE=aud.invalid KO_WIF_SUB=device:stub \
+    bash "$stub/repo/install/wif/revoke-kid.sh" kidA > "$stub/out" 2>&1
+}
+
+if run_stub 1; then
+  bad "a denied gcp:admin request stops the script"
+elif grep -q 'gcloud storage cp' "$stub/ssh.log" || [ -s "$stub/scp.log" ]; then
+  bad "a denied gcp:admin request writes nothing"$'\n'"$(cat "$stub/ssh.log")"
+else
+  ok "a denied gcp:admin request stops the script before anything is copied or written"
+fi
+
+if ! run_stub 0; then
+  bad "an approved run publishes"$'\n'"$(cat "$stub/out")"
+else
+  order=$(grep -oE 'ko-auth request --target gcp --scope gcp:admin|mktemp -d|gcloud storage cp|ko-auth revoke --target gcp --scope gcp:admin' "$stub/ssh.log" | tr '\n' '|')
+  if [ "$order" = 'ko-auth request --target gcp --scope gcp:admin|mktemp -d|gcloud storage cp|ko-auth revoke --target gcp --scope gcp:admin|' ]; then
+    ok "an approved run requests gcp:admin, uploads, then ends the session"
+  else
+    bad "an approved run requests gcp:admin, uploads, then ends the session (saw: $order)"
+  fi
+  upload=$(awk '/gcloud storage cp/' RS='\n--\n' "$stub/ssh.log")
+  # shellcheck disable=SC2016  # matching the literal text sent to the admin host
+  if grep -q "CLOUDSDK_CONFIG='$stub/remote'/gcloud" <<<"$upload" \
+     && grep -qF 'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="$HOME/.config/ko-auth/gcp-admin.json"' <<<"$upload" \
+     && grep -q 'KO_AUTH_REQUESTER=revoke-kid.sh' <<<"$upload"; then
+    ok "the upload runs with the gcp:admin file, a scratch gcloud config and the fixed requester"
+  else
+    bad "the upload runs with the gcp:admin file, a scratch gcloud config and the fixed requester"$'\n'"$upload"
+  fi
+  if grep -q 'kid kidA from the device JWKS' "$stub/ssh.log"; then
+    ok "the phone prompt's reason names the kid"
+  else
+    bad "the phone prompt's reason names the kid"
+  fi
+fi
+
 echo
 if [ "$fails" = 0 ]; then echo "$n checks, all good"; else echo "$n checks, $fails failed"; fi
 [ "$fails" = 0 ]

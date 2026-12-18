@@ -146,7 +146,7 @@ where it gates the build instead of being checked after the fact.
 ./tests/wif-sts-classify.sh      # sts-classify.py: accepted vs rejected vs void
 ./tests/wif-keygen.sh            # device-keygen.sh: the key path the system signs with
 ./tests/wif-admin-setup.sh       # static contracts on the trust-root publisher
-./tests/wif-revoke-kid.sh        # static contracts on revoke-kid.sh's measurement
+./tests/wif-revoke-kid.sh        # revoke-kid.sh: measurement contracts + a stubbed gcp:admin publish
 ./tests/wif-tpm.sh               # the TPM device key, and whether the old one is revoked
 ```
 

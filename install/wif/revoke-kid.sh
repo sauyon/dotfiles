@@ -11,6 +11,14 @@
 # credentials deliberately do not exist on the device hosts. Without a key
 # argument it only publishes, which is the right mode when the key is gone.
 #
+# The write is made as the keyless ko-admin ServiceAccount, through a ko-auth
+# `gcp:admin` session on the admin host: one phone tap on auth-approve, at most
+# 10 minutes, and every token minted for it is posted to sec-critical (kube
+# repo, docs/gcp-admin.md). No personal gcloud login is involved: gcloud runs
+# with a scratch CLOUDSDK_CONFIG, so it has nothing to fall back to, and the
+# credential file (KO_ADMIN_GCP_CRED, default ~/.config/ko-auth/gcp-admin.json
+# on the admin host) holds no secret, only the `ko-auth gcp-exec` command.
+#
 # This is the step that makes a key migration a migration. Publishing a new key
 # ADDS an identity; nothing is taken away until its predecessor's kid leaves the
 # JWKS, because the JWKS is where authority lives. A private key whose kid is
@@ -52,6 +60,19 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 signer="$repo/home/scripts/ko-wif-token.py"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+# Run on the admin host before every ko-auth/gcloud call. ko-auth comes from the
+# home-manager profile, which a non-interactive ssh shell does not put on PATH;
+# gcloud needs it there too, because it runs the credential file's
+# `ko-auth gcp-exec` itself. A fixed requester keys ko-auth's session cache, so
+# the request, gcloud's mint and the final revoke all use the same session.
+# shellcheck disable=SC2016  # expands on the admin host, not here
+admin_env='export PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$HOME/.local/bin:/nix/var/nix/profiles/default/bin:$PATH" KO_AUTH_REQUESTER=revoke-kid.sh'
+if [ -n "${KO_ADMIN_GCP_CRED:-}" ]; then
+  admin_cred=${KO_ADMIN_GCP_CRED@Q}   # absolute path on the admin host
+else
+  # shellcheck disable=SC2016  # expands on the admin host, not here
+  admin_cred='"$HOME/.config/ko-auth/gcp-admin.json"'
+fi
 
 if [ -z "$kid" ]; then
   echo "usage: $0 <kid> [key-to-test-with]" >&2
@@ -60,7 +81,17 @@ if [ -z "$kid" ]; then
   exit 1
 fi
 
-work=$(mktemp -d); rd=""; trap 'rm -rf "$work"' EXIT
+work=$(mktemp -d); rd=""; admin_session=""; trap 'rm -rf "$work"' EXIT
+reason="revoke-kid.sh: remove kid $kid from the device JWKS"
+# The same trap covers the session from the moment it may exist: an approved
+# gcp:admin session should end when this script does, not 10 minutes later.
+# shellcheck disable=SC2329  # invoked by the EXIT trap
+end_admin_session() {
+  [ -n "${admin_session:-}" ] && "${SSH[@]}" "$admin" "$admin_env
+    ko-auth revoke --target gcp --scope gcp:admin" >/dev/null 2>&1
+  return 0
+}
+trap 'end_admin_session; rm -rf "$work"' EXIT
 
 mint() { # mint -> writes a fresh JWT to $work/tok.jwt, or fails with the reason
   local tok
@@ -132,6 +163,19 @@ except Exception: pass' "$work/sts.json" 2>/dev/null
   echo "baseline: STS accepts $testkey (http 200) before the removal"
 fi
 
+# The admin session, before the JWKS is read, so the copy reduced below is the
+# one that is current when it is written. A denial or a timeout here changes
+# nothing. The phone shows this reason, so it names the kid.
+echo "requesting a gcp:admin session on $admin (approve on the phone) ..."
+if ! "${SSH[@]}" "$admin" "$admin_env
+  command -v ko-auth >/dev/null || { echo 'ko-auth is not on PATH on the admin host' >&2; exit 1; }
+  test -r $admin_cred || { echo 'no gcp:admin credential file: write it with mise run tf:output -- -raw ko_auth_gcp_external_account_config_admin (kube docs/gcp-admin.md)' >&2; exit 1; }
+  ko-auth request --target gcp --scope gcp:admin --reason ${reason@Q} >/dev/null"; then
+  echo "no gcp:admin session (denied, timed out, held after a panic, or not set up); the JWKS is unchanged" >&2
+  exit 1
+fi
+admin_session=1
+
 curl -fsS --max-time 20 "$issuer/.well-known/jwks.json" -o "$work/before.json" \
   || { echo "could not fetch the current JWKS from $issuer" >&2; exit 1; }
 
@@ -167,6 +211,7 @@ rd=$("${SSH[@]}" "$admin" 'mktemp -d ~/.jwks-publish.XXXXXX') \
 # backtick in the admin's $HOME became remote shell injection.
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
+  end_admin_session
   rm -rf "$work"
   [ -n "${rd:-}" ] && "${SSH[@]}" "$admin" "rm -rf ${rd@Q}" >/dev/null 2>&1
   return 0
@@ -174,7 +219,10 @@ cleanup() {
 trap cleanup EXIT
 scp -q -o BatchMode=yes -o ConnectTimeout=10 "$work/after.json" "$admin:$rd/jwks.json" \
   || { echo "scp to $admin failed; the JWKS is unchanged" >&2; exit 1; }
-if ! "${SSH[@]}" "$admin" "export PATH=/nix/var/nix/profiles/default/bin:\$PATH
+# CLOUDSDK_CONFIG points at the scratch dir: gcloud sees no stored login at all,
+# so the override is the only credential it can use.
+if ! "${SSH[@]}" "$admin" "$admin_env
+  export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 CLOUDSDK_CONFIG=${rd@Q}/gcloud CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$admin_cred
   nix shell nixpkgs#google-cloud-sdk -c gcloud storage cp --content-type=application/json \
     --cache-control='public, max-age=60' '$rd/jwks.json' '$bucket'"; then
   # Do not claim "unchanged" -- gcloud can fail after the object has landed, and
@@ -184,6 +232,9 @@ if ! "${SSH[@]}" "$admin" "export PATH=/nix/var/nix/profiles/default/bin:\$PATH
   exit 1
 fi
 start=$(date +%s)
+# The write is done; the admin session has nothing left to do. End it now
+# rather than after a timing loop that can run for half an hour.
+end_admin_session; admin_session=""
 [ -n "${baseline_at:-}" ] && echo "(baseline was $(( start - baseline_at ))s before this removal)"
 echo "removed $kid at $(date -u '+%H:%M:%SZ'); the bucket now serves:"
 echo "  $(published)"

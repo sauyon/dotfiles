@@ -66,6 +66,9 @@ wireless-regdb
 
 # system services
 polkit
+# Root-side JSON parser for deploy's credential selection. It must be the
+# root-owned /usr/bin/jq, never a jq resolved through the deploying user's PATH.
+jq
 # Owns the `tss` group (sysusers.d) and /dev/tpmrm0 udev rules; the CLI tools
 # (`tpm2-tools`) are user-level and live in home.nix.
 tpm2-tss

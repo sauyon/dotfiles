@@ -42,10 +42,10 @@ fix is to keep Cloudflare out of the path. CI likewise avoids it
 1. `system/nix-conf/nix.custom.conf` → `/etc/nix/nix.custom.conf`
    Determinate `!include`s this from `/etc/nix/nix.conf`. Adds the in-cluster
    substituter and trusted key with the **`extra-`** forms (append, don't
-   replace — keeps `cache.nixos.org` and FlakeHub). The `builders` line is an
-   `@NIX_BUILDERS@` placeholder spliced from dotfiles-private by
-   `system/nix-conf.sh` at install (its address and host-key pin are
-   topology; see dotfiles-private/docs/darwin-remote-builder.md).
+   replace — keeps `cache.nixos.org` and FlakeHub). The file is installed
+   verbatim from deploy's root-fetched snapshot. No remote builders are
+   configured: a builders line is root nix-daemon configuration and must never
+   be read from a user-home or dotfiles-private file during deploy.
 
 2. `system/etc/determinate/config.json` → `/etc/determinate/config.json`
    ```json

@@ -133,32 +133,30 @@ What an agent can still do about it:
 
 Phone-approved sudo means nothing while any of these stay open:
 
-1. **polkit admin.** Closed: `10-ko-admin-root-only.rules` makes root the only
-   admin identity, and the audit fails unless root's password is locked (`!`
-   or `*` in `/etc/shadow`; an empty one fails too). Explicit `addRule` grants
-   such as `ko-panic-host` keep working, and `auth_self` actions (Bitwarden's
-   unlock) are untouched. polkit's `allow_active=yes` actions remain
-   (power-off, suspend, systemd's mountfsd/nsresourced unprivileged mounts,
-   home1 self-update); none of them is root.
+1. **polkit admin and sysupdate writes.** Closed: `10-ko-admin-root-only.rules`
+   makes root the only admin identity, and the audit fails unless root's
+   password is locked (`!` or `*` in `/etc/shadow`; an empty one fails too).
+   `12-ko-no-sysupdate.rules` denies every mutating sysupdate action to non-root
+   subjects instead of retaining systemd's `allow_active=yes` default. Explicit
+   `addRule` grants such as `ko-panic-host` keep working, and `auth_self`
+   actions (Bitwarden's unlock) are untouched.
 2. **The nix trusted-user grant.** Removed on master (`9a81013`); the audit
-   fails if it comes back.
+   fails if it comes back. The daemon's builder configuration now comes only
+   from the reviewed, root-fetched snapshot, never from a user-home file.
 3. **Raw block-device write** (`disk`, or any group owning a writable disk
    node). `system/raw-disk.sh` refuses deploy while it holds.
-4. **Agents can push to kube `main`, and ArgoCD syncs it.** fujiwara is an
-   RKE2 agent, and charts with `privileged`/`hostPath` exist, so a pushed
-   privileged pod scheduled on fujiwara is host root with no phone. Not
-   addressed here; closing it is its own task (protected branch, signed-commit
-   sync, or no privileged workloads on fujiwara).
-5. **A Railway login on fujiwara** would let any agent read the signing seed
+4. **A Railway login on fujiwara** would let any agent read the signing seed
    and decide secret, or redeploy secguard. Never `railway login` on fujiwara;
    run every Railway step from another machine.
-6. Flagged, not changed: **`tss`** membership plus a PCR 7-only LUKS TPM2
+5. Flagged, not changed: **`tss`** membership plus a PCR 7-only LUKS TPM2
    token (disk-key exposure, not root by itself).
-7. Flagged, not changed: what deploy's root phase still takes from the user
-   side. sops-decrypted secrets, `~/.config/kon/nix-builders` (spliced into
-   nix.custom.conf; a builder the daemon trusts) and the `tailscale-patched`
-   store path that root links and runs. The PAM helper is pinned by sha256;
-   these are not yet.
+6. **Deploy's root boundary.** Credential JSON is parsed by root-owned
+   `/usr/bin/jq`; only two strictly validated credential variables reach the
+   user-side clean environment, and none is exported into root. Sops plaintext
+   is passed as data on stdin, never sourced, evaluated, or placed in root
+   command arguments. Tailscaled uses the distro's root-owned binaries; deploy
+   no longer links or runs a user-built store path. The PAM helper remains
+   pinned by sha256.
 
 ## Inventory: what ran sudo unattended (2026-12-18)
 
@@ -311,5 +309,8 @@ waiting for Railway.
 - Transport to Railway: TLS (Go offers X25519MLKEM768). Classical server
   authentication is what binds the prompt text the phone shows; the token
   binds the command (challenge over argv), not the prompt text.
+- Hardening follow-up (not a blocker here): bind the complete rendered prompt,
+  including caller and cwd, into the signed approval rather than relying on TLS
+  alone for those fields.
 - Console fallback: `pam_u2f` (FIDO2 ECDSA P-256 / Ed25519), **classical**,
   local only.

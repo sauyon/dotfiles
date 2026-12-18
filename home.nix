@@ -348,12 +348,6 @@ let
   # the same surface sops.environment uses, minus the credential.
   konWgEndpoint = private.endpoints.konWgEndpoint;
 
-  # The nix remote-builder line, materialized from dotfiles-private for
-  # system/deploy to splice into /etc/nix/nix.custom.conf -- the daemon
-  # reads that file at boot, before any home-manager generation exists.
-  # See ~/.config/kon/nix-builders below.
-  nixBuildersLine = private.endpoints.nixBuildersLine;
-
   # Emacs is NOT part of the desktop stack: it runs headless as a daemon and is
   # reached over tty/SSH with `emacsclient -t` (zsh.nix's non_gui branch already
   # assumes exactly that). Only the graphical *frame* needs a GUI, so pick the
@@ -3042,15 +3036,6 @@ in
   # for system/deploy to fill.
   xdg.configFile."kon/wg-endpoint" = lib.mkIf (hostname == "shiori" || hostname == "fujiwara") {
     text = konWgEndpoint + "\n";
-  };
-
-  # The private half of the nix remote-builder line, same file-shape as the
-  # WG endpoint above: system/deploy splices it into /etc/nix/nix.custom.conf
-  # at @NIX_BUILDERS@, because the daemon reads that file at boot, before any
-  # hms generation exists to eval a flake against. Every Arch host deploy
-  # runs on, so no mkIf -- darwin never runs system/deploy.
-  xdg.configFile."kon/nix-builders" = {
-    text = nixBuildersLine + "\n";
   };
 
   # ── p10k ───────────────────────────────────────────────────────────────────

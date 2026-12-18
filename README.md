@@ -113,7 +113,7 @@ where it gates the build instead of being checked after the fact.
 ./tests/orca-gui-unsandboxed.sh  # orca's children see the host; headless render, sandboxed renderers; serve dies with its CLI
 ./tests/ligature-nerd-font.sh    # JetBrainsMono Nerd Font installed, with powerline glyphs and ligatures (calt)
 ./tests/brotli-cve-2026-111497.sh # every node in the profile loads a libbrotlidec with the fix
-./tests/system-secrets.sh        # sources system/secrets.sh, drives 20 cases
+./tests/system-secrets.sh        # sources system/secrets.sh, drives 32 cases
 ./tests/raw-disk-guard.sh        # sources system/raw-disk.sh with stub id/stat, drives 18 cases
 ./tests/thermald-setup.sh        # drives 8 cases against system/thermald-setup
 ./tests/ghostty-p10k-prompt.sh   # drives 13 cases against the live zsh config
@@ -394,8 +394,8 @@ through ko-secguard (`host:sudo`) showing exactly what will run, and is
 verified locally against a pinned ML-DSA-65 key. A deny or bad token fails
 outright. Only when secguard is unreachable, and only at a text console that
 first shows the command, does sudo fall back to a hardware-key touch plus the
-password. polkit admin (pkexec, run0, systemctl) is root-only, and agents get
-no NetworkManager or rfkill control. `system/deploy` asks for root once per
+password. polkit admin (pkexec, run0, systemctl) is root-only, sysupdate writes
+are denied, and agents get no NetworkManager or rfkill control. `system/deploy` asks for root once per
 run, runs a root-owned snapshot of the pushed commit, and fails if any of this
 regresses. Inventory, apply order and recovery:
 [docs/phone-approved-sudo.md](docs/phone-approved-sudo.md). Tests:

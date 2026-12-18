@@ -391,8 +391,9 @@ WireGuard PSK preservation, TPM 2.0 rationale, and per-host rollout steps), see
 
 fujiwara has no `NOPASSWD: ALL`. Every `sudo` there rings the owner's phone
 through ko-secguard (`host:sudo`) and is verified locally against a pinned
-ML-DSA-65 key; when that path is down, a hardware-key touch plus the password
-at the machine is the break-glass. `system/deploy` manages `/etc/sudoers`,
+ML-DSA-65 key. An approval is sufficient on its own; a deny or bad token fails
+outright. Only when secguard is unreachable does sudo fall back to a
+hardware-key touch plus the password at the machine. `system/deploy` manages `/etc/sudoers`,
 `/etc/sudoers.d/` and `/etc/pam.d/sudo` there, asks for root once per run, and
 fails if any NOPASSWD: ALL comes back. Inventory, apply order and recovery:
 [docs/phone-approved-sudo.md](docs/phone-approved-sudo.md). Tests:

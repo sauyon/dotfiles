@@ -95,15 +95,95 @@ check "lint accepts fixed path + fixed args" "sudoers_narrow_ok '$T/narrowok'"
 
 echo "== PAM stack: phone first, break-glass second, nothing that skips both"
 mapfile -t auth < <(grep -E '^[[:space:]]*-?auth' "$SRC/pam.d/sudo")
-[[ "${auth[0]}" =~ ^auth[[:space:]]+\[success=done\ default=ignore\][[:space:]]+pam_exec\.so[[:space:]].*seteuid[[:space:]]/usr/local/libexec/ko-sudo-approve$ ]] \
-  && ok "auth 1 is the phone approval (success=done, seteuid, fixed path)" || no "auth 1 is the phone approval" "${auth[0]}"
-[[ "${auth[1]}" =~ ^auth[[:space:]]+requisite[[:space:]]+pam_u2f\.so[[:space:]].*authfile=/etc/ko-sudo/u2f_keys ]] \
-  && ok "auth 2 is a requisite hardware-key touch from a root-owned authfile" || no "auth 2 is pam_u2f requisite" "${auth[1]}"
-[[ "${auth[2]}" =~ ^auth[[:space:]]+include[[:space:]]+system-auth$ ]] \
-  && ok "auth 3 is the password (system-auth, with faillock)" || no "auth 3 is system-auth" "${auth[2]}"
-[ "${#auth[@]}" = 3 ] && ok "exactly three auth lines" || no "exactly three auth lines" "${#auth[@]}"
+[[ "${auth[0]-}" =~ ^auth[[:space:]]+\[success=done\ default=ignore\][[:space:]]+pam_exec\.so[[:space:]].*seteuid[[:space:]]/usr/local/libexec/ko-sudo-approve$ ]] \
+  && ok "auth 1 is the phone approval, sufficient alone (success=done)" || no "auth 1 is the phone approval" "${auth[0]-}"
+[[ "${auth[1]-}" =~ ^auth[[:space:]]+requisite[[:space:]]+pam_exec\.so[[:space:]].*seteuid[[:space:]]/usr/local/libexec/ko-sudo-approve[[:space:]]fallback-gate$ ]] \
+  && ok "auth 2 is the requisite fallback gate" || no "auth 2 is the fallback gate" "${auth[1]-}"
+[[ "${auth[2]-}" =~ ^auth[[:space:]]+requisite[[:space:]]+pam_u2f\.so[[:space:]].*authfile=/etc/ko-sudo/u2f_keys ]] \
+  && ok "auth 3 is a requisite hardware-key touch from a root-owned authfile" || no "auth 3 is pam_u2f requisite" "${auth[2]-}"
+[[ "${auth[3]-}" =~ ^auth[[:space:]]+include[[:space:]]+system-auth$ ]] \
+  && ok "auth 4 is the password (system-auth, with faillock)" || no "auth 4 is system-auth" "${auth[3]-}"
+[ "${#auth[@]}" = 4 ] && ok "exactly four auth lines" || no "exactly four auth lines" "${#auth[@]}"
 refuses "no sufficient/permit/optional auth line could bypass both" "grep -Eq '^[[:space:]]*-?auth[[:space:]]+(sufficient|optional|\[[^]]*success=(ok|done)[^]]*\][[:space:]]+pam_(permit|rootok|succeed_if))' '$SRC/pam.d/sudo'"
 check "pam_exec never exposes the auth token to the helper" "! grep -q expose_authtok '$SRC/pam.d/sudo'"
+
+
+echo "== PAM stack against real libpam (stub modules via pam_exec)"
+# The managed file, with only the module *implementations* swapped for stubs:
+# ko-sudo-approve -> a stub that plays one outcome (and, like the real helper,
+# leaves a fallback marker only for "unreachable"), pam_u2f -> a stub that
+# succeeds only if a touch happened, system-auth -> a stub password check.
+# Control flags and line order are the real file's, evaluated by libpam.
+if ! command -v gcc >/dev/null || [ ! -e /usr/include/security/pam_appl.h ]; then
+  no "libpam harness" "gcc or pam headers missing"
+else
+  P=$T/pam; mkdir -p "$P/conf"
+  cat > "$P/h.c" <<'C'
+#include <security/pam_appl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static int conv(int n, const struct pam_message **m, struct pam_response **r, void *d) {
+  (void)d; *r = calloc(n, sizeof **r);
+  for (int i = 0; i < n; i++) {
+    if (m[i]->msg_style == PAM_TEXT_INFO || m[i]->msg_style == PAM_ERROR_MSG) continue;
+    return PAM_CONV_ERR; /* no tty: nobody answers prompts */
+  }
+  return PAM_SUCCESS;
+}
+int main(int c, char **v) {
+  struct pam_conv pc = {conv, NULL}; pam_handle_t *h;
+  if (c != 2 || pam_start_confdir("sudo", "sauyon", &pc, v[1], &h) != PAM_SUCCESS) return 99;
+  int rc = pam_authenticate(h, 0);
+  printf("%d\n", rc); pam_end(h, rc); return 0;
+}
+C
+  gcc -o "$P/h" "$P/h.c" -lpam 2>"$P/gcc.err" || no "harness compiles" "$(cat "$P/gcc.err")"
+  cat > "$P/approve" <<SH
+#!/bin/sh
+if [ "\${1-}" = fallback-gate ]; then
+  echo gate >> "$P/calls"
+  [ -e "$P/marker" ] && rm -f "$P/marker" && exit 0
+  exit 1
+fi
+echo approve >> "$P/calls"
+rm -f "$P/marker"
+case \$(cat "$P/scenario") in
+  approve) exit 0 ;;
+  deny|invalid|ratelimited|unanswered) exit 1 ;;
+  unreachable) : > "$P/marker"; exit 2 ;;
+esac
+exit 1
+SH
+  printf '#!/bin/sh\necho u2f >> %s/calls\n[ -e %s/touch ]\n' "$P" "$P" > "$P/u2f"
+  printf '#!/bin/sh\necho password >> %s/calls\n[ -e %s/password-ok ]\n' "$P" "$P" > "$P/password"
+  chmod +x "$P/approve" "$P/u2f" "$P/password"
+  sed -e "s|/usr/local/libexec/ko-sudo-approve|$P/approve|" \
+      -e "s|pam_u2f.so .*|pam_exec.so quiet $P/u2f|" "$SRC/pam.d/sudo" > "$P/conf/sudo"
+  printf 'auth required pam_exec.so quiet %s/password\naccount required pam_permit.so\nsession required pam_permit.so\n' "$P" > "$P/conf/system-auth"
+
+  pamcase() { # pamcase NAME SCENARIO TOUCH(0/1) PASSWORD(0/1) WANT(ok/fail) WANT_CALLS
+    rm -f "$P/calls" "$P/touch" "$P/password-ok" "$P/marker"
+    printf '%s' "$2" > "$P/scenario"
+    [ "$3" = 1 ] && : > "$P/touch"
+    [ "$4" = 1 ] && : > "$P/password-ok"
+    local rc calls
+    rc=$("$P/h" "$P/conf"); calls=$(tr '\n' ' ' < "$P/calls" 2>/dev/null); calls=${calls% }
+    if { [ "$5" = ok ] && [ "$rc" = 0 ]; } || { [ "$5" = fail ] && [ "$rc" != 0 ] && [ -n "$rc" ]; }; then
+      [ "$calls" = "$6" ] && ok "$1" || no "$1" "modules run: '$calls', want '$6'"
+    else
+      no "$1" "pam_authenticate=$rc (want $5), modules run: '$calls'"
+    fi
+  }
+  pamcase "approve: phone alone is enough, no key, no password" approve 0 0 ok "approve"
+  pamcase "deny: fails outright, never offers the key or password" deny 1 1 fail "approve gate"
+  pamcase "invalid token: fails outright, no fallback" invalid 1 1 fail "approve gate"
+  pamcase "rate limited (agent spamming): no fallback" ratelimited 1 1 fail "approve gate"
+  pamcase "unanswered prompt: no fallback" unanswered 1 1 fail "approve gate"
+  pamcase "unreachable -> key touch -> password: succeeds" unreachable 1 1 ok "approve gate u2f password"
+  pamcase "unreachable, no touch: fails before the password (no faillock)" unreachable 0 1 fail "approve gate u2f"
+  pamcase "unreachable, touch, wrong password: fails" unreachable 1 0 fail "approve gate u2f password"
+fi
 
 echo "== config"
 check "config.json is JSON" "jq -e . '$SRC/config.json'"

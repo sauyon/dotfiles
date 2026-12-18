@@ -18,4 +18,5 @@ Defaults !noninteractive_auth
 Defaults !rootpw, !targetpw, !runaspw
 ##
 ## The command line and requester must not be bent by the caller's env.
+## (Belt and braces: the rule's NOSETENV tag in 10-wheel is what binds.)
 Defaults !setenv

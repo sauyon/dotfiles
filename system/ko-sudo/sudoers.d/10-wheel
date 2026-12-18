@@ -1,3 +1,8 @@
 ## Managed by dotfiles system/ko-sudo/. wheel gets root only after PAM auth.
 ## Never NOPASSWD here: narrow unauthenticated rules live in 30-ko-nopasswd.
-%wheel ALL=(ALL:ALL) ALL
+##
+## NOSETENV is load-bearing: for a rule whose command is ALL, sudo implies
+## SETENV, and `Defaults !setenv` does not override it. Without the tag the
+## caller could run `sudo LD_PRELOAD=/home/x/evil.so <approved command>` or
+## `sudo -E`. tests/ko-sudo.sh runs real sudo against this policy.
+%wheel ALL=(ALL:ALL) NOSETENV: ALL

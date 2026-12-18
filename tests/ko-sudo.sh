@@ -50,7 +50,9 @@ check "visudo accepts sudoers with the managed drop-ins included" "visudo -cqf '
 echo "== policy content"
 check "no NOPASSWD: ALL anywhere in the managed set" "sudoers_no_blanket '$SRC/sudoers' '$SRC'/sudoers.d/*"
 check "30-ko-nopasswd passes the narrow-rule lint" "sudoers_narrow_ok '$SRC/sudoers.d/30-ko-nopasswd'"
-check "wheel requires authentication" "grep -qx '%wheel ALL=(ALL:ALL) ALL' '$SRC/sudoers.d/10-wheel'"
+check "wheel requires authentication and cannot set env (NOSETENV)" "grep -qx '%wheel ALL=(ALL:ALL) NOSETENV: ALL' '$SRC/sudoers.d/10-wheel'"
+check "env_keep is replaced, not appended (TERM only)" "grep -qx 'Defaults env_keep = \"TERM\"' '$SRC/sudoers'"
+check "config.json env_keep/secure_path match sudoers" "jq -e '.env_keep == [\"TERM\"] and .secure_path == \"/usr/local/sbin:/usr/local/bin:/usr/bin\"' '$SRC/config.json' && grep -qx 'Defaults secure_path=\"/usr/local/sbin:/usr/local/bin:/usr/bin\"' '$SRC/sudoers'"
 check "no credential cache (one approval = one command)" "grep -qx 'Defaults timestamp_timeout=0' '$SRC/sudoers.d/20-ko-sudo'"
 check "one auth attempt (a denial must not re-ring)" "grep -qx 'Defaults passwd_tries=1' '$SRC/sudoers.d/20-ko-sudo'"
 check "sudo -n never reaches PAM (no phone spam from probes)" "grep -qx 'Defaults !noninteractive_auth' '$SRC/sudoers.d/20-ko-sudo'"
@@ -185,6 +187,50 @@ SH
   pamcase "unreachable, touch, wrong password: fails" unreachable 1 0 fail "approve gate u2f password"
 fi
 
+
+# Real sudo against the managed policy (env_reset, env_keep, NOSETENV) needs
+# /etc/sudoers bound over, which this sandbox cannot do from inside: see
+# tests/ko-sudo-env.sh, which builds its own sandbox.
+
+echo "== polkit: no admin but root, no NetworkManager control for sauyon"
+if ! command -v node >/dev/null; then
+  no "polkit rules evaluated" "node not on PATH"
+else
+  node - "$SRC/polkit/10-ko-admin-root-only.rules" "$SRC/polkit/11-ko-no-network-control.rules" <<'JS' && ok "polkit rules evaluated (admin=root only; NM denied to sauyon only)" || no "polkit rules evaluated"
+const fs = require('fs'), vm = require('vm');
+const rules = [], admin = [];
+const polkit = { Result: { YES: 'yes', NO: 'no' }, addRule: f => rules.push(f), addAdminRule: f => admin.push(f) };
+for (const p of process.argv.slice(2)) vm.runInNewContext(fs.readFileSync(p, 'utf8'), { polkit });
+const decide = (id, user) => { for (const r of rules) { const v = r({ id }, { user }); if (v !== undefined) return v; } };
+const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(m + ': ' + JSON.stringify(a)); };
+eq(admin.length, 1, 'one admin rule');
+eq(admin[0]({ id: 'org.freedesktop.policykit.exec' }, { user: 'sauyon' }), ['unix-user:0'], 'pkexec admin');
+eq(admin[0]({ id: 'org.freedesktop.systemd1.manage-units' }, { user: 'sauyon' }), ['unix-user:0'], 'systemctl admin');
+for (const a of ['network-control', 'enable-disable-network', 'enable-disable-wifi', 'settings.modify.system', 'settings.modify.own'])
+  eq(decide('org.freedesktop.NetworkManager.' + a, 'sauyon'), 'no', a);
+eq(decide('org.freedesktop.NetworkManager.network-control', 'root'), undefined, 'root untouched');
+eq(decide('org.freedesktop.login1.power-off', 'sauyon'), undefined, 'other actions untouched');
+JS
+fi
+check "udev drops uaccess from /dev/rfkill" "grep -qx 'SUBSYSTEM==\"misc\", KERNEL==\"rfkill\", TAG-=\"uaccess\"' '$SRC/udev/71-ko-no-rfkill-uaccess.rules'"
+
+echo "== host audit catches every other way to skip per-command auth"
+i=0
+for bad in \
+  'Defaults exempt_group=wheel' \
+  'Defaults timestamp_timeout=-1' \
+  'Defaults:sauyon timestamp_timeout=5' \
+  'Defaults setenv' \
+  'sauyon ALL=(ALL) SETENV: /usr/bin/true ""' \
+  '%wheel ALL=(ALL) NOPASSWD: /usr/bin/bash' \
+  'sauyon ALL=(root) NOPASSWD: /usr/bin/env, /usr/bin/tee' \
+  'sauyon ALL=(root) NOPASSWD: sudoedit /etc/sudoers.d/*' \
+  '@include /etc/other-sudoers'; do
+  i=$((i + 1)); printf '%s\n' "$bad" > "$T/hp$i"; printf '@includedir /etc/sudoers.d\n' > "$T/hpmain"
+  refuses "host audit refuses: $bad" "sudoers_host_policy_ok '$T/hpmain' '$T/hp$i'"
+done
+check "host audit accepts the managed set" "sudoers_host_policy_ok '$SRC/sudoers' '$SRC'/sudoers.d/*"
+
 echo "== config"
 check "config.json is JSON" "jq -e . '$SRC/config.json'"
 check "config.json pins https secguard" "jq -e '.secguard_url | startswith(\"https://\")' '$SRC/config.json'"
@@ -194,6 +240,10 @@ check "config.json is for fujiwara" "jq -e '.host == \"fujiwara\"' '$SRC/config.
 echo "== deploy wiring"
 D=$ROOT/system/deploy
 check "deploy asks for root exactly once" "[ \"\$(grep -c 'exec sudo -- ' '$D')\" = 1 ]"
+check "the one sudo runs the fixed bootstrap with the commit on argv, not this checkout" "grep -q 'exec sudo -- /usr/bin/bash -c \"\$KO_DEPLOY_BOOT\" ko-deploy \"\$sha\" \"\$envfile\"' '$D'"
+check "the request secret is not taken from sops" "! grep -q hostSudoRequestSecret '$D'"
+check "root trusts the user-built helper only through the pin" "grep -q 'ko_sudo_pinned_copy ko-sudo' '$D'"
+check "the switch waits for the online self-test" "grep -q 'ko_sudo_selftest ko-sudo' '$D'"
 check "deploy root phase refuses a bare root run" "grep -q 'run as your user' '$D'"
 check "deploy installs ko-sudo only on fujiwara" "awk '/^case \"\\\$host\" in\$/{c=1} c&&/^fujiwara\\)\$/{f=1} f&&/ko_sudo_preflight/{print; exit}' '$D' | grep -q ko_sudo_preflight"
 check "deploy runs the NOPASSWD audit" "grep -q 'ko_sudo_audit_host \"\$deploy_user\" || ko_sudo_failed=1' '$D'"
@@ -214,6 +264,7 @@ mkroot() {
   printf '#%%PAM-1.0\nauth include system-auth\n' > "$R/etc/pam.d/sudo"
   printf 'disk:x:993:\nwheel:x:998:sauyon\n' > "$R/etc/group"
   printf 'extra-substituters = x\n' > "$R/etc/nix/nix.custom.conf"
+  printf 'root:!*:20000::::::\nsauyon:$6$x:20000::::::\n' > "$R/etc/shadow"
 }
 mkroot
 cp -r "$SRC" "$T/src"
@@ -258,6 +309,8 @@ check "sudoers install (validated, swapped)" "ko_sudo_install_sudoers '$T/src'"
 check "installed tree passes visudo -c" "visudo -cqf '$R/etc/sudoers'"
 check "NOPASSWD: ALL is gone" "sudoers_no_blanket '$R/etc/sudoers' '$R'/etc/sudoers.d/*"
 check "sudoers files are 0440 root" "[ \"\$(stat -c '%a %u' '$R/etc/sudoers' '$R/etc/sudoers.d/10-wheel' | sort -u)\" = '440 0' ]"
+refuses "audit fails before the polkit lockdown is installed" "ko_sudo_audit_host sauyon"
+check "polkit/udev lockdown install" "ko_sudo_install_lockdown '$T/src'"
 check "audit passes on the converged host" "ko_sudo_audit_host sauyon"
 check "re-running the install is a no-op success" "ko_sudo_install_sudoers '$T/src' && ko_sudo_audit_host sauyon"
 
@@ -268,6 +321,61 @@ refuses "audit fails when NOPASSWD: ALL reappears in a managed file" "ko_sudo_au
 check "...and the next install puts the managed file back" "ko_sudo_install_sudoers '$T/src' && ko_sudo_audit_host sauyon"
 printf 'extra-trusted-users = sauyon\n' >> "$R/etc/nix/nix.custom.conf"
 refuses "audit fails while the user is a nix trusted-user" "ko_sudo_audit_host sauyon"
+printf 'extra-substituters = x\n' > "$R/etc/nix/nix.custom.conf"
+printf 'root:$6$abc:20000::::::\n' > "$R/etc/shadow"
+refuses "audit fails while root has a usable password (su)" "ko_sudo_audit_host sauyon"
+printf 'root::20000::::::\n' > "$R/etc/shadow"
+refuses "audit fails while root has an EMPTY password" "ko_sudo_audit_host sauyon"
+printf 'root:!*:20000::::::\n' > "$R/etc/shadow"
+rm -f "$R/etc/polkit-1/rules.d/10-ko-admin-root-only.rules"
+refuses "audit fails without the polkit admin rule" "ko_sudo_audit_host sauyon"
+
+echo "== request secret, helper pin, online self-test"
+rm -f "$R/etc/ko-sudo/request-secret"
+check "request secret is generated as root, 0600, 64 hex" "ko_sudo_ensure_request_secret 2>/dev/null && [ \"\$(stat -c %a '$R/etc/ko-sudo/request-secret')\" = 600 ] && grep -Eqx '[0-9a-f]{64}' '$R/etc/ko-sudo/request-secret'"
+sec1=$(sha256sum < "$R/etc/ko-sudo/request-secret")
+ko_sudo_ensure_request_secret
+check "...and never regenerated" "[ \"\$(sha256sum < '$R/etc/ko-sudo/request-secret')\" = '$sec1' ]"
+printf 'helper-v1\n' > "$T/hbin"; sha256sum < "$T/hbin" | cut -d' ' -f1 > "$T/src/ko-sudo-approve.sha256"
+check "pinned helper is accepted (as a root-owned copy)" "p=\$(TMPDIR=$T ko_sudo_pinned_copy '$T/src' '$T/hbin') && cmp -s \"\$p\" '$T/hbin'"
+printf 'helper-evil\n' > "$T/hbin2"
+refuses "a helper that does not match the pin is refused" "TMPDIR=$T ko_sudo_pinned_copy '$T/src' '$T/hbin2'"
+mkcurl() { # mkcurl HTTP_CODE: a curl stub that insists on the secret arriving via -H @file
+  cat > "$T/curl" <<STUB
+#!/bin/sh
+for a; do case "\$a" in @*) grep -q '^Authorization: Bearer [0-9a-f]\{64\}\$' "\${a#@}" || exit 9 ;; esac; done
+echo "$1"
+STUB
+  chmod +x "$T/curl"
+}
+mkcurl 404; check "self-test passes when secguard accepts the secret (404 for an unknown id)" "CURL='$T/curl' ko_sudo_selftest '$T/src'"
+mkcurl 401; refuses "self-test fails when Railway has another secret (401)" "CURL='$T/curl' ko_sudo_selftest '$T/src'"
+mkcurl 000; refuses "self-test fails when secguard is unreachable" "CURL='$T/curl' ko_sudo_selftest '$T/src'"
+
+echo "== deploy bootstrap: root runs a fetched snapshot of the approved commit"
+B=$T/boot; mkdir -p "$B/work"
+git init -q --bare "$B/remote.git"
+git -C "$B/work" init -q; mkdir -p "$B/work/system"
+printf '#!/bin/bash\necho "SNAPSHOT-DEPLOY $*"; d=$(cd "$(dirname "$0")/.." && pwd); echo "owner=$(stat -c %%u "$d") mode=$(stat -c %%a "$d") git=$([ -e "$d/.git" ] && echo yes || echo no) marker=$(cat "$d/marker")"\n' > "$B/work/system/deploy"
+echo committed > "$B/work/marker"
+git -C "$B/work" add -A; git -C "$B/work" -c user.name=t -c user.email=t@t commit -qm snap
+git -C "$B/work" push -q "$B/remote.git" HEAD:refs/heads/master
+bsha=$(git -C "$B/work" rev-parse HEAD)
+echo tampered-after-commit > "$B/work/marker"
+boot=$(bash -c 'source <(sed -n "/^KO_DEPLOY_BOOT=/,/--root-phase \"\$envfile\" \"\$sha\"'"'"'\$/p" "$1"); printf %s "$KO_DEPLOY_BOOT"' _ "$D")
+boot=${boot//https:\/\/forge.ko.ag\/sauyon\/dotfiles.git/file:\/\/$B\/remote.git}
+[[ "$boot" == *"file://$B/remote.git"* ]] && ok "bootstrap extracted" || no "bootstrap extracted" "$boot"
+out=$(TMPDIR=$T bash -c "${boot//\/var\/tmp\//$T/}" ko-deploy "$bsha" /envfile 2>&1)
+[[ "$out" == *"SNAPSHOT-DEPLOY --root-phase /envfile $bsha"* ]] && ok "bootstrap runs the snapshot's deploy with the commit" || no "bootstrap runs the snapshot" "$out"
+[[ "$out" == *"owner=0 mode=755 git=no marker=committed"* ]] && ok "snapshot is root-owned, 0755, no .git, and has the COMMITTED content (not the local edit)" || no "snapshot properties" "$out"
+[ -z "$(ls -d "$T"/ko-deploy.* 2>/dev/null)" ] && ok "snapshot removed afterwards" || no "snapshot removed afterwards"
+out=$(bash -c "${boot//\/var\/tmp\//$T/}" ko-deploy "not-a-sha" /envfile 2>&1; echo "rc=$?")
+[[ "$out" == *"rc=2"* ]] && ok "bootstrap refuses a malformed commit" || no "bootstrap refuses a malformed commit" "$out"
+out=$(bash -c "${boot//\/var\/tmp\//$T/}" ko-deploy "$(printf 'f%.0s' $(seq 40))" /envfile 2>&1; echo "rc=$?")
+[[ "$out" != *"SNAPSHOT-DEPLOY"* && "$out" != *"rc=0"* ]] && ok "bootstrap refuses a commit the forge does not have" || no "bootstrap refuses an unknown commit" "$out"
+mkdir -p "$T/fakeco/system" "$T/fakeco/.git"; cp "$D" "$T/fakeco/system/deploy"
+out=$(SUDO_USER=sauyon bash "$T/fakeco/system/deploy" --root-phase /envfile "$bsha" 2>&1; echo "rc=$?")
+[[ "$out" == *"root-owned snapshot"* && "$out" == *"rc=1"* ]] && ok "root phase refuses to run from a git checkout" || no "root phase refuses a checkout" "$out"
 
 printf '\n=== ko-sudo tests: %d passed, %d failed ===\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

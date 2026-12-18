@@ -392,11 +392,13 @@ WireGuard PSK preservation, TPM 2.0 rationale, and per-host rollout steps), see
 ## Phone-approved sudo (fujiwara)
 
 fujiwara has no `NOPASSWD: ALL`. Every `sudo` there rings the owner's phone
-through ko-secguard (`host:sudo`) and is verified locally against a pinned
-ML-DSA-65 key. An approval is sufficient on its own; a deny or bad token fails
-outright. Only when secguard is unreachable does sudo fall back to a
-hardware-key touch plus the password at the machine. `system/deploy` manages `/etc/sudoers`,
-`/etc/sudoers.d/` and `/etc/pam.d/sudo` there, asks for root once per run, and
-fails if any NOPASSWD: ALL comes back. Inventory, apply order and recovery:
+through ko-secguard (`host:sudo`) showing exactly what will run, and is
+verified locally against a pinned ML-DSA-65 key. A deny or bad token fails
+outright. Only when secguard is unreachable, and only at a text console that
+first shows the command, does sudo fall back to a hardware-key touch plus the
+password. polkit admin (pkexec, run0, systemctl) is root-only, and agents get
+no NetworkManager or rfkill control. `system/deploy` asks for root once per
+run, runs a root-owned snapshot of the pushed commit, and fails if any of this
+regresses. Inventory, apply order and recovery:
 [docs/phone-approved-sudo.md](docs/phone-approved-sudo.md). Tests:
-`tests/ko-sudo.sh` (sandbox only; see its header).
+`tests/ko-sudo.sh` (sandbox), `tests/ko-sudo-env.sh`, `tests/ko-sudo-pin.sh`.

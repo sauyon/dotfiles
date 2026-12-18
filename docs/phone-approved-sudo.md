@@ -10,7 +10,8 @@ Now:
 | --- | --- |
 | `sudo <cmd>` (normal) | The owner taps **Approve sudo (1x)** on `oriko`. The prompt shows the exact command (secret-looking arguments redacted), the process chain that asked (with the Orca session id) and the cwd. The approval is valid for that one invocation only. |
 | `sudo -n <cmd>` | Fails at once with `a password is required`. It never pages the phone, so probes are harmless. |
-| `sudo` while ko-secguard or the network is down, or after a deny | A touch of an enrolled hardware key **and** the account password, at the machine. |
+| A deny, an unanswered prompt, or a token that fails verification | Nothing. sudo fails outright, with no key or password prompt. |
+| `sudo` while ko-secguard or the network is down (no HTTP response, or a 5xx) | The console fallback: a touch of an enrolled hardware key **and** then the account password, at the machine. |
 | `30-ko-nopasswd` rules | None today. See "Inventory". |
 
 The pieces:
@@ -44,11 +45,44 @@ The pieces:
    - this challenge;
    - a lifetime of at most 60s;
    - a `jti` the helper has not seen before.
-8. It exits 0 only if all of that passed. On any other outcome it exits non-zero
-   and revokes the session, and PAM moves on to the hardware key.
+8. It exits 0 only if all of that passed. An approval is sufficient on its own:
+   no key and no password follow it. On any other outcome it exits non-zero and
+   revokes the session.
+
+### When the fallback opens
+
+| Outcome | PAM result |
+| --- | --- |
+| Approved, token verifies | success, nothing else asked |
+| Denied on the phone | fail, stack ends |
+| No answer within 125s, or Ctrl-C | fail, stack ends |
+| Token fails verification (key, host, session, challenge, lifetime, replay) | fail, stack ends |
+| secguard answers 4xx: refused, rate limited (429), too many pending | fail, stack ends |
+| No HTTP response (DNS, TCP, TLS, timeout) or a 5xx, at any step | **fallback**: key touch, then password |
+| This host's helper config is broken (ownership, wrong host, bad URL) | **fallback** |
+
+pam_exec reports every non-zero exit the same way, so the helper cannot pass
+this decision to PAM in its exit code. Instead, only for the two fallback rows,
+it writes a marker `/run/ko-sudo/fallback/<sudo pid>`. The directory is root
+only, and the marker records the sudo process's start time. The next PAM line,
+`ko-sudo-approve fallback-gate`, succeeds only for a marker of its own parent
+sudo that matches the start time and is under five minutes old, and it deletes
+the marker. Without a marker, that `requisite` line ends the stack.
+
+What an agent can and cannot do about it:
+
+- It cannot write the marker: `/run/ko-sudo` is root `0700`.
+- It cannot reach the fallback by flooding secguard: a 429 is a refusal, not
+  an outage.
+- It **can** force an outage by cutting fujiwara's network. `sauyon` is in group
+  `network`, so `nmcli networking off` works for it. Even then the fallback needs
+  a physical touch of an enrolled key before the password is even asked, so the
+  most it gains is a `touch your key` prompt nobody is there to answer.
+  Removing `sauyon` from `network` would close even that; it is not done here.
 
 `timestamp_timeout=0` means an approval never turns into a few minutes of root
-on that tty. `passwd_tries=1` means a deny does not ring the phone again.
+on that tty. `passwd_tries=1` means a deny does not ring the phone again. Both
+are unchanged.
 
 ## Inventory: what ran sudo unattended (2026-12-18)
 
@@ -176,14 +210,17 @@ waiting on Railway and `hms`.
    1. Run `sudo -k; sudo -n true`. Expect `a password is required` and no push.
    2. Run `sudo true`. The phone shows `[ko-auth SUDO] root on fujiwara`.
       Approve, and the command succeeds.
-   3. Run `sudo true` again and Deny. Expect a prompt to touch the key. Touch
-      it, enter the password, and the command succeeds. That is the
-      break-glass.
-   4. Run `sudo true` once more and Deny. This time do not touch the key. It
-      fails quickly, with no password prompt and no faillock count. Check with
-      `faillock --user sauyon`.
-   5. Check that `nix store info` says `Trusted: 0`.
-   6. From an agent, run `sudo true`. The prompt names the agent's
+   3. Run `sudo true` again and Deny. It fails at once, with no key or password
+      prompt. Check `faillock --user sauyon` shows no new failure.
+   4. Test the fallback at the console. In the root shell, block secguard:
+      `nft add table inet kosudotest; nft add chain inet kosudotest o '{ type filter hook output priority 0; }'; nft add rule inet kosudotest o tcp dport 443 reject`.
+      Run `sudo true`. Expect `secguard unreachable`, then a prompt to touch the
+      key. Touch it, enter the password, and the command succeeds.
+   5. Run `sudo true` again with the block still in place, and do not touch
+      the key. It fails with no password prompt and no faillock count.
+   6. Remove the block: `nft delete table inet kosudotest`.
+   7. Check that `nix store info` says `Trusted: 0`.
+   8. From an agent, run `sudo true`. The prompt names the agent's
       `claude(…) [orca xxxxxxxx]` chain.
 
 8. Close the root shell.
@@ -191,8 +228,12 @@ waiting on Railway and `hms`.
 ## Recovery
 
 - **Secguard or the network is down, and you are at the machine.** Run `sudo`.
-  It prints `phone approval unavailable … falling back to the hardware key`.
-  Touch the key, then enter the password.
+  It prints `secguard unreachable …` and then `touch your hardware key, then
+  enter your password`. Touch the key, then enter the password.
+- **The phone is lost or dead, but secguard is up.** There is no fallback for
+  this on purpose: an unanswered prompt is not an outage. Use the root shell if
+  one is open, or the ISO recovery below. To force the fallback deliberately at
+  the console, block secguard as in apply step 7.4.
 - **Secguard is down and you are only on SSH.** This is a known gap: pam_u2f
   cannot use a key that is plugged in somewhere else. Wait for Railway, use the
   console, or JetKVM plus someone at the machine. Follow-up: a second remote

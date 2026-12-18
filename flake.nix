@@ -377,10 +377,9 @@
     # needed. Overriding `src` to a different tailscale release would NOT be
     # safe this way -- goModules would still be built from the original source.
     #
-    # Deployed by system/deploy, which builds this, pins it with a root-owned GC
-    # root outside the encrypted home (so it survives `nix-collect-garbage` and
-    # is readable at boot before /home/sauyon is unlocked), and points
-    # /etc/systemd/system/tailscaled.service at it.
+    # Not deployed: system/deploy uses the root-owned distro binaries. A future
+    # root-managed package needs a committed content pin before this output may
+    # cross that boundary again; tailscaled.service must not name a user build.
     packages.x86_64-linux.tailscale-patched =
       let
         pkgs = nixpkgs.legacyPackages.x86_64-linux;

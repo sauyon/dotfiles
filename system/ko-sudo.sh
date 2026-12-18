@@ -201,9 +201,9 @@ ko_sudo_audit_host() {
   # pkexec/run0/systemd-run/systemctl cannot be answered with sauyon's
   # password or fingerprint. Also covers `su`.
   local rule
-  for rule in 10-ko-admin-root-only.rules 11-ko-no-network-control.rules; do
+  for rule in 10-ko-admin-root-only.rules 11-ko-no-network-control.rules 12-ko-no-sysupdate.rules; do
     if [ ! -f "$R/etc/polkit-1/rules.d/$rule" ]; then
-      echo "ko-sudo: AUDIT FAILED: /etc/polkit-1/rules.d/$rule missing (polkit admin / network control still open to $user)." >&2
+      echo "ko-sudo: AUDIT FAILED: /etc/polkit-1/rules.d/$rule missing (polkit admin / network / sysupdate control still open to $user)." >&2
       bad=1
     fi
   done

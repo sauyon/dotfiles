@@ -196,7 +196,7 @@ echo "== polkit: no admin but root, no NetworkManager control for sauyon"
 if ! command -v node >/dev/null; then
   no "polkit rules evaluated" "node not on PATH"
 else
-  node - "$SRC/polkit/10-ko-admin-root-only.rules" "$SRC/polkit/11-ko-no-network-control.rules" <<'JS' && ok "polkit rules evaluated (admin=root only; NM denied to sauyon only)" || no "polkit rules evaluated"
+  node - "$SRC/polkit/10-ko-admin-root-only.rules" "$SRC/polkit/11-ko-no-network-control.rules" "$SRC/polkit/12-ko-no-sysupdate.rules" <<'JS' && ok "polkit rules evaluated (admin=root only; NM and sysupdate writes denied)" || no "polkit rules evaluated"
 const fs = require('fs'), vm = require('vm');
 const rules = [], admin = [];
 const polkit = { Result: { YES: 'yes', NO: 'no' }, addRule: f => rules.push(f), addAdminRule: f => admin.push(f) };
@@ -209,6 +209,10 @@ eq(admin[0]({ id: 'org.freedesktop.systemd1.manage-units' }, { user: 'sauyon' })
 for (const a of ['network-control', 'enable-disable-network', 'enable-disable-wifi', 'settings.modify.system', 'settings.modify.own'])
   eq(decide('org.freedesktop.NetworkManager.' + a, 'sauyon'), 'no', a);
 eq(decide('org.freedesktop.NetworkManager.network-control', 'root'), undefined, 'root untouched');
+for (const a of ['update', 'update-to-version', 'vacuum', 'manage-features'])
+  eq(decide('org.freedesktop.sysupdate1.' + a, 'sauyon'), 'no', 'sysupdate ' + a);
+eq(decide('org.freedesktop.sysupdate1.check', 'sauyon'), undefined, 'sysupdate read-only check untouched');
+eq(decide('org.freedesktop.sysupdate1.update', 'root'), undefined, 'root sysupdate untouched');
 eq(decide('org.freedesktop.login1.power-off', 'sauyon'), undefined, 'other actions untouched');
 JS
 fi
@@ -254,6 +258,9 @@ e=$(grep -n 'exec sudo -- ' "$D" | head -1 | cut -d: -f1)
 check "the root phase guards the deploying user, not root" "grep -q 'assert_no_raw_disk_access \"\$deploy_user\" /dev' '$D'"
 check "sops/nix run as the user in the root phase" "grep -q 'SOPS=\"as_user sops\"' '$D' && grep -q 'NIX=\"as_user nix\"' '$D'"
 check "pam-u2f is in fujiwara's package list" "grep -qx 'pam-u2f' '$ROOT/system/packages.fujiwara'"
+check "deploy never builds, links, or runs a user-supplied tailscale-patched path" "! grep -Eq 'as_user nix build.*tailscale-patched|ln -sfn.*tailscale-patched' '$D' && ! grep -q '/nix/var/nix/gcroots/tailscale-patched' '$ROOT/system/etc/systemd/system/tailscaled.service' && grep -q '^ExecStart=/usr/bin/tailscaled ' '$ROOT/system/etc/systemd/system/tailscaled.service'"
+check "runbook has no stale RKE2 side door for fujiwara" "! grep -q 'RKE2' '$ROOT/docs/phone-approved-sudo.md'"
+check "runbook records full-prompt signing as a hardening follow-up" "grep -q 'Hardening follow-up' '$ROOT/docs/phone-approved-sudo.md' && grep -q 'complete rendered prompt' '$ROOT/docs/phone-approved-sudo.md'"
 
 echo "== install against a fake root (fujiwara today: stock PAM, NOPASSWD: ALL)"
 R=$T/root
@@ -329,6 +336,10 @@ refuses "audit fails while root has an EMPTY password" "ko_sudo_audit_host sauyo
 printf 'root:!*:20000::::::\n' > "$R/etc/shadow"
 rm -f "$R/etc/polkit-1/rules.d/10-ko-admin-root-only.rules"
 refuses "audit fails without the polkit admin rule" "ko_sudo_audit_host sauyon"
+ko_sudo_install_lockdown "$T/src"
+rm -f "$R/etc/polkit-1/rules.d/12-ko-no-sysupdate.rules"
+refuses "audit fails without the sysupdate write denial" "ko_sudo_audit_host sauyon"
+ko_sudo_install_lockdown "$T/src"
 
 echo "== request secret, helper pin, online self-test"
 rm -f "$R/etc/ko-sudo/request-secret"

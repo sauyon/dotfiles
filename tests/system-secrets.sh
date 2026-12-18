@@ -31,6 +31,9 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 # shellcheck source=../system/secrets.sh
 . ./system/secrets.sh || { echo "could not source system/secrets.sh" >&2; exit 1; }
+if [ -z "${JQ-}" ]; then
+  JQ=$(command -v jq) || { echo "need jq on PATH (or set JQ to its absolute path)" >&2; exit 1; }
+fi
 
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 fails=0; n=0
@@ -143,7 +146,7 @@ fi
 # immutable, and its own comment says so. An operator-supplied path carries no
 # such guarantee, so the override branch must not turn the interlock on for it.
 mknix '{"GOOGLE_APPLICATION_CREDENTIALS":"/nix/store/xxx-wif-hosts.json","GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES":"1","PATH":""}'
-got=$(GOOGLE_APPLICATION_CREDENTIALS=/tmp/attacker.json sops_env_select . shiori | sort | tr '\n' ' ')
+got=$(sops_env_select . shiori /tmp/attacker.json | sort | tr '\n' ' ')
 if [ "$got" = "GOOGLE_APPLICATION_CREDENTIALS=/tmp/attacker.json " ]; then
   report "an override does NOT enable ALLOW_EXECUTABLES" ok
 else
@@ -152,8 +155,7 @@ fi
 
 # Explicitly asking for it is still honoured -- that is the operator deciding,
 # which is the whole difference.
-got=$(GOOGLE_APPLICATION_CREDENTIALS=/tmp/mine.json GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 \
-      sops_env_select . shiori | sort | tr '\n' ' ')
+got=$(sops_env_select . shiori /tmp/mine.json 1 | sort | tr '\n' ' ')
 if [ "$got" = "GOOGLE_APPLICATION_CREDENTIALS=/tmp/mine.json GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 " ]; then
   report "an explicitly set ALLOW_EXECUTABLES is passed through" ok
 else
@@ -166,6 +168,45 @@ if [ "$got" = "GOOGLE_APPLICATION_CREDENTIALS=/nix/store/xxx-wif-hosts.json GOOG
   report "with no override, the flake's pair comes through intact" ok
 else
   report "with no override, the flake's pair comes through intact" no "got: [$got]"
+fi
+
+# ── forged credential JSON: allowlist, strict values, no root export ─────────
+
+mknix '{"GOOGLE_APPLICATION_CREDENTIALS":"/nix/store/ok-wif.json","GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES":"1","PATH":"/tmp/attacker","BASH_ENV":"/tmp/attacker","LD_PRELOAD":"/tmp/attacker.so","SUDO_USER":"root"}'
+got=$(sops_env_for . shiori | sort | tr '\n' ' ')
+want="GOOGLE_APPLICATION_CREDENTIALS=/nix/store/ok-wif.json GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 "
+if [ "$got" = "$want" ]; then
+  report "forged JSON cannot add PATH, loader, bash, or sudo variables" ok
+else
+  report "forged JSON cannot add PATH, loader, bash, or sudo variables" no "got: [$got]"
+fi
+
+for badjson in \
+  '{"GOOGLE_APPLICATION_CREDENTIALS":"relative/path.json"}' \
+  '{"GOOGLE_APPLICATION_CREDENTIALS":"/tmp/x;touch /tmp/pwned"}' \
+  '{"GOOGLE_APPLICATION_CREDENTIALS":"/tmp/x\nLD_PRELOAD=/tmp/x.so"}' \
+  '{"GOOGLE_APPLICATION_CREDENTIALS":"/tmp/../../root.json"}' \
+  '{"GOOGLE_APPLICATION_CREDENTIALS":"/tmp/ok.json","GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES":"1;touch /tmp/pwned"}'; do
+  mknix "$badjson"
+  got=$(sops_env_for . shiori 2>/dev/null); rc=$?
+  if [ "$rc" -ne 0 ] && [ -z "$got" ]; then
+    report "invalid credential value is rejected: $badjson" ok
+  else
+    report "invalid credential value is rejected: $badjson" no "rc=$rc output=[$got]"
+  fi
+done
+
+got=$(sops_env_select . shiori /tmp/ok.json 2>/dev/null); rc=$?
+if [ "$rc" -eq 0 ] && [ "$got" = GOOGLE_APPLICATION_CREDENTIALS=/tmp/ok.json ]; then
+  report "a valid explicit credential override is data-only" ok
+else
+  report "a valid explicit credential override is data-only" no "rc=$rc output=[$got]"
+fi
+got=$(sops_env_select . shiori /tmp/ok.json '1;export LD_PRELOAD=/tmp/x' 2>/dev/null); rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$got" ]; then
+  report "a shell-looking ALLOW_EXECUTABLES override is rejected" ok
+else
+  report "a shell-looking ALLOW_EXECUTABLES override is rejected" no "rc=$rc output=[$got]"
 fi
 
 # ── install_secret: decrypt first, install only on success ───────────────────
@@ -297,6 +338,19 @@ else
     "argv=[$(cat "$D/argv" 2>/dev/null)] (empty means the install never ran, so this proved nothing)"
 fi
 
+# Secret contents are opaque bytes, even when they look like shell syntax. The
+# payload must reach the file literally and must never create either marker.
+payload="token \$(touch $D/command-substitution-ran) \`touch $D/backtick-ran\` ; export LD_PRELOAD=/tmp/evil.so"
+mksops 0 "$payload"
+rm -f "$D/dest" "$D/command-substitution-ran" "$D/backtick-ran"
+install_secret "$D/secrets.yaml" atticPullToken "$D/dest" 'machine attic.ko.ag password '; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(cat "$D/dest")" = "machine attic.ko.ag password $payload" ] \
+   && [ ! -e "$D/command-substitution-ran" ] && [ ! -e "$D/backtick-ran" ]; then
+  report "shell-looking sops plaintext is installed literally, never evaluated" ok
+else
+  report "shell-looking sops plaintext is installed literally, never evaluated" no "rc=$rc or a command marker appeared"
+fi
+
 # The decrypt-then-install order is what puts the plaintext in a shell variable,
 # and `set -x` traces assignments and builtin arguments. `bash -x system/deploy`
 # is how this script gets debugged and its output gets pasted into commit
@@ -344,12 +398,14 @@ fi
 #
 # --version, not a decrypt: this asserts the task is well-formed and that the
 # credential lookup inside it runs, without needing KMS.
-if command -v mise >/dev/null 2>&1; then
-  if mise run sops -- --version >/dev/null 2>&1; then
+if [ "${KO_DOTFILES_OFFLINE_SANDBOX:-0}" = 1 ]; then
+  report "mise's sops task is well-formed and runs" ok  # fresh /home cannot hold its gcloud tool; no installs offline
+elif command -v mise >/dev/null 2>&1; then
+  if MISE_OFFLINE=1 mise run sops -- --version >/dev/null 2>&1; then
     report "mise's sops task is well-formed and runs" ok
   else
     report "mise's sops task is well-formed and runs" no \
-      "$(mise run sops -- --version 2>&1 | grep -i 'ERROR' | head -2)"
+      "$(MISE_OFFLINE=1 mise run sops -- --version 2>&1 | grep -i 'ERROR' | head -2)"
   fi
 else
   report "mise's sops task is well-formed and runs" ok  # no mise here; not this suite's business
@@ -366,8 +422,25 @@ else
     "$(grep -n '_install_secret' system/deploy | head -3)"
 fi
 
+if ! grep -qE 'export[[:space:]]+"\$\{(sops_env|kv)' system/deploy; then
+  report "deploy never exports parsed credential output into root" ok
+else
+  report "deploy never exports parsed credential output into root" no "parsed export remains"
+fi
+if grep -q '^JQ=/usr/bin/jq$' system/deploy && ! grep -q 'JQ="as_user jq"' system/deploy \
+   && grep -q 'stat -Lc %u -- "\$JQ"' system/deploy && grep -qx jq system/packages; then
+  report "deploy uses and verifies root-owned /usr/bin/jq" ok
+else
+  report "deploy uses and verifies root-owned /usr/bin/jq" no "root-owned jq wiring is incomplete"
+fi
+if ! grep -qE '(^|[[:space:];])eval[[:space:]]+.*\$\{?(val|sops_env)|(^|[[:space:];])(source|\.)[[:space:]]+.*\$\{?(val|sops_env)' system/secrets.sh system/deploy; then
+  report "no sops value is sourced or evaluated by deploy" ok
+else
+  report "no sops value is sourced or evaluated by deploy" no "secret evaluation remains"
+fi
+
 assign=$(grep -n '^host=' system/deploy | head -1 | cut -d: -f1)
-guard=$(grep -n 'SKIP_HOST_PACKAGES:-' system/deploy | head -1 | cut -d: -f1)
+guard=$(grep -n 'if \[ -n "\$skip_host_packages" \]' system/deploy | head -1 | cut -d: -f1)
 if [ -n "$assign" ] && [ -n "$guard" ] && [ "$assign" -lt "$guard" ]; then
   report "deploy assigns \$host before the SKIP_HOST_PACKAGES guard" ok
 else

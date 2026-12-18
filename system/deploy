@@ -105,30 +105,33 @@ if ! envtext=$(runuser -u "$deploy_user" -- cat -- "$envfile"); then
 fi
 runuser -u "$deploy_user" -- rm -f -- "$envfile" || true
 user_path=/usr/bin
-# Parsed, never sourced: only these keys, values verbatim.
+credential_override=
+credential_allow_executables=
+skip_host_packages=
+# Parsed as data, never sourced or exported into root. Credential values are
+# validated by sops_credential_ok after ./secrets.sh is loaded below.
 while IFS= read -r kv || [ -n "$kv" ]; do
   case ${kv%%=*} in
     PATH) user_path=${kv#*=} ;;
-    GOOGLE_APPLICATION_CREDENTIALS | GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES | SKIP_HOST_PACKAGES)
-      export "${kv?}" ;;
+    GOOGLE_APPLICATION_CREDENTIALS) credential_override=${kv#*=} ;;
+    GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES) credential_allow_executables=${kv#*=} ;;
+    SKIP_HOST_PACKAGES) skip_host_packages=${kv#*=} ;;
   esac
 done <<< "$envtext"
 
 # as_user CMD...: run CMD as the deploying user with a clean environment: their
-# HOME, PATH and runtime dir, plus the sops credential variables once
-# sops_env (below) is known. Used for every nix/sops/jq call.
+# HOME, PATH and runtime dir, plus only the validated sops credential variables
+# once sops_env (below) is known. Used for every nix/sops call.
 as_user() {
-  local extra=()
-  [ -z "${GOOGLE_APPLICATION_CREDENTIALS-}" ] || extra+=("GOOGLE_APPLICATION_CREDENTIALS=$GOOGLE_APPLICATION_CREDENTIALS")
-  [ -z "${GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES-}" ] || extra+=("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES")
   runuser -u "$deploy_user" -- env -i \
     HOME="$user_home" USER="$deploy_user" LOGNAME="$deploy_user" PATH="$user_path" \
     XDG_RUNTIME_DIR="/run/user/$deploy_uid" \
-    ${sops_env[@]+"${sops_env[@]}"} ${extra[@]+"${extra[@]}"} "$@"
+    ${sops_env[@]+"${sops_env[@]}"} "$@"
 }
-# The seams ./secrets.sh and friends already resolve through.
+# The seams ./secrets.sh and friends already resolve through. jq parses
+# user-produced JSON as root, so its binary must be the root-owned host package.
 NIX="as_user nix"
-JQ="as_user jq"
+JQ=/usr/bin/jq
 SOPS="as_user sops"
 
 cd "$(dirname "$0")"
@@ -220,7 +223,7 @@ fi
 # so a deploy driven over ssh wants a tty. Without one, pacman takes its defaults
 # or aborts, and either way the warn-and-continue above keeps the rest running.
 #
-if [ -n "${SKIP_HOST_PACKAGES:-}" ]; then
+if [ -n "$skip_host_packages" ]; then
   echo "system/deploy: SKIP_HOST_PACKAGES set -- not touching pacman."
 else
 case "$host" in
@@ -553,51 +556,50 @@ sudo systemctl restart systemd-oomd
 # pipeline, it presented as an empty netrc rather than as an error. ./secrets.sh
 # reads the decision back out of the flake so there is only ever one copy of it.
 #
-# An explicit GOOGLE_APPLICATION_CREDENTIALS still wins, for the case where you
-# are deliberately deploying with some other credential. ./secrets.sh owns that
-# choice -- including the deliberate refusal to turn ALLOW_EXECUTABLES on for an
-# override, which is a code-execution interlock and not a compatibility flag; the
-# reasoning is written out there.
-[ -z "${GOOGLE_APPLICATION_CREDENTIALS-}" ] \
+# An explicit credential path still wins, but neither it nor flake output is
+# exported into this root shell. ./secrets.sh allowlists and validates both
+# credential variables; as_user passes them only to the user-side sops command.
+[ -z "$credential_override" ] \
   || echo "system/deploy: using GOOGLE_APPLICATION_CREDENTIALS from the environment"
 
-# mapfile rather than word-splitting: a credential path could contain spaces,
-# and these lines are KEY=VALUE pairs meant for `export`, not for the shell.
-#
-# No `||` on the mapfile, deliberately. mapfile's exit status is mapfile's own
-# and never the process substitution's -- the same trap the pacman_wants call
-# above documents -- so a `|| exit` there would be dead code claiming a check it
-# does not perform. A failed `nix eval` writes to stderr and nothing to stdout,
-# so it arrives here as an empty array, which the length test catches.
-mapfile -t sops_env < <(sops_env_select .. "$host")
-# Load-bearing beyond the error message: `export "${empty_array[@]}"` expands to
-# zero words, and bare `export` prints the whole environment and succeeds.
-[ "${#sops_env[@]}" -gt 0 ] || {
-  echo "system/deploy: no sops.environment for $host — nix eval failed, or the host has none." >&2
-  echo "system/deploy: nix's own error, if any, is above." >&2
+# jq handles user-produced JSON before any secret is decrypted. Require the
+# root-owned host binary rather than a jq selected by the user's PATH.
+if [ ! -x "$JQ" ] || [ "$(stat -Lc %u -- "$JQ")" != 0 ]; then
+  echo "system/deploy: $JQ must be an executable owned by root." >&2
+  exit 1
+fi
+if ! sops_env_text=$(sops_env_select .. "$host" "$credential_override" "$credential_allow_executables"); then
+  echo "system/deploy: invalid or unavailable sops.environment for $host." >&2
+  exit 1
+fi
+[ -n "$sops_env_text" ] || {
+  echo "system/deploy: no credential in sops.environment for $host." >&2
   exit 1
 }
-export "${sops_env[@]}"
+mapfile -t sops_env <<< "$sops_env_text"
+credential_path=
+for kv in "${sops_env[@]}"; do
+  case $kv in GOOGLE_APPLICATION_CREDENTIALS=*) credential_path=${kv#*=} ;; esac
+done
+[ -n "$credential_path" ] || {
+  echo "system/deploy: sops.environment has no GOOGLE_APPLICATION_CREDENTIALS for $host." >&2
+  exit 1
+}
 
-# Fail here, with the reason, rather than four lines down inside a decrypt. On a
-# WIF host this is a store path from the flake, so it is missing exactly when the
-# home-manager generation that provides it has not been built yet.
-if [ ! -r "$GOOGLE_APPLICATION_CREDENTIALS" ]; then
-  echo "system/deploy: credential config not readable: $GOOGLE_APPLICATION_CREDENTIALS" >&2
+# Check readability with the credential's actual user, not with root's bypass.
+# On a WIF host this is a store path built by the home-manager generation.
+if ! as_user test -r "$credential_path"; then
+  echo "system/deploy: credential config not readable by $deploy_user: $credential_path" >&2
   echo "system/deploy: run 'hms' first (it builds that path), then re-run this." >&2
   exit 1
 fi
 
-# nix.custom.conf is spliced, not plain-copied: its builders line is an
-# @NIX_BUILDERS@ placeholder whose value comes from dotfiles-private via
-# ~/.config/kon/nix-builders (hms materializes it), so it moved out of etc/
-# -- the copy loop there would have installed the raw placeholder. The
-# `!include` below is what makes the daemon read the file at all; it is
-# idempotent and a no-op on Determinate (whose own nix.conf already
-# includes it).
+# nix.custom.conf comes only from this root-fetched snapshot. In particular, no
+# user-home file may supply builders to the root nix-daemon: a builder can run a
+# malicious derivation and turn that input into root. Remote builders therefore
+# require a reviewed commit here, not a dotfiles-private/home-manager splice.
 . ./nix-conf.sh
-if install_nix_conf nix-conf/nix.custom.conf /etc/nix/nix.custom.conf \
-     "$user_home/.config/kon/nix-builders"; then
+if install_nix_conf nix-conf/nix.custom.conf /etc/nix/nix.custom.conf; then
   :
 else
   echo "system/deploy: nix.custom.conf not installed; continuing." >&2
@@ -610,14 +612,11 @@ fi
 install_secret ../secrets.yaml atticPullToken /etc/determinate/netrc.custom 'machine attic.attic.svc.cluster.local password '
 install_secret ../secrets.yaml atticPullToken /etc/nix/netrc 'machine attic.attic.svc.cluster.local password '
 
-# ── remote builder: SSH key the nix daemon uses to reach mari ─────────────────
-# nix.custom.conf delegates aarch64-darwin builds to the darwin box; the
-# builder line's address and host-key pin come from dotfiles-private (spliced
-# above). The daemon (root) authenticates with this key. Private key is
-# sops-encrypted in ../secrets.yaml; install root-owned, 0600. Never printed.
-install_secret ../secrets.yaml mariBuilderKey /etc/nix/mari-builder-key
+# The old remote builder is disabled with its user-supplied configuration; do
+# not leave its root SSH credential provisioned either.
+sudo rm -f /etc/nix/mari-builder-key
 
-# Pick up the new substituter, trusted key, netrc, and builder.
+# Pick up the new substituter, trusted key, and netrc.
 sudo systemctl restart nix-daemon
 
 # ── phone-approved sudo (fujiwara) ───────────────────────────────────────────
@@ -664,26 +663,14 @@ fujiwara)
   ;;
 esac
 
-# ── tailscaled: patched build from this flake (Linux only) ───────────────────
-# Tailscale SSH calls logind CreateSession before the user's shell runs, so for a
-# systemd-homed user whose LUKS home is still locked it starts user@<uid>.service
-# against homed's fallback home ("/") and permanently breaks that user manager's
-# unit search path for the rest of the boot. The patch makes tailscaled ask homed
-# for the user's state first and skip session creation when the home isn't active.
-# See ../patches/tailscale-ssh-skip-logind-session-for-locked-homed-user.patch
-#
-# Build as the invoking user (root's nix may lack flakes and our substituters),
-# then have root pin the result. A symlink placed directly in /nix/var/nix/gcroots
-# is a permanent GC root, and we reuse it as the stable path tailscaled.service
-# references -- it must resolve at boot, i.e. outside the encrypted home.
+# ── tailscaled: root-owned distro binaries only (Linux only) ─────────────────
+# The previous patched build crossed the root boundary as a user-selected store
+# path. The service now names /usr/bin/tailscaled directly, and deploy removes
+# the old fixed symlinks rather than linking or executing anything a user built.
+# The patch and flake output remain available for a future content-pinned,
+# root-managed package; they are deliberately not part of this deploy.
 if [[ "$(uname -s)" == Linux ]]; then
-  ts_out="$(as_user nix build --no-link --print-out-paths "$(cd .. && pwd)#tailscale-patched")"
-  sudo ln -sfn "${ts_out}" /nix/var/nix/gcroots/tailscale-patched
-  # The CLI too: /usr/bin/tailscale belongs to the distro package, which this
-  # replaces. The wrapper dispatches on argv[0], so a symlink named `tailscale`
-  # gets CLI behaviour rather than the daemon.
-  sudo install -d /usr/local/bin
-  sudo ln -sfn /nix/var/nix/gcroots/tailscale-patched/bin/tailscale /usr/local/bin/tailscale
+  sudo rm -f /usr/local/bin/tailscale /nix/var/nix/gcroots/tailscale-patched
   sudo systemctl daemon-reload
   sudo systemctl restart tailscaled
 fi

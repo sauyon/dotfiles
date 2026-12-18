@@ -1,0 +1,16 @@
+// Managed by dotfiles system/ko-sudo/ (fujiwara). Runbook:
+// docs/phone-approved-sudo.md.
+//
+// systemd's stock policy gives an active local session allow_active=yes for
+// sysupdate writes. That installs an update without the phone, so every
+// mutating sysupdate action is denied to non-root subjects. Read-only checks and
+// cancellation retain their stock policy; root still uses phone-approved sudo.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "root" &&
+        (action.id === "org.freedesktop.sysupdate1.update" ||
+         action.id === "org.freedesktop.sysupdate1.update-to-version" ||
+         action.id === "org.freedesktop.sysupdate1.vacuum" ||
+         action.id === "org.freedesktop.sysupdate1.manage-features")) {
+        return polkit.Result.NO;
+    }
+});

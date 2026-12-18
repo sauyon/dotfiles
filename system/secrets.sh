@@ -8,58 +8,81 @@
 # ./pacman.sh gives: the tests set SUDO to the empty string to mean "write as
 # me", which the :- form would quietly turn back into sudo.
 
-# The sops credential environment for <host>, as KEY=VALUE lines.
-#
-# home.nix already makes this decision, once, per host: a host in wifHosts gets
-# a WIF credential config (a store path, plus the ALLOW_EXECUTABLES flag Google's
-# auth library requires for executable-sourced credentials), and every other host
-# gets the GCP service-account key under $HOME. Reading `sops.environment` back
-# out of the flake is what keeps that decision in one place.
-#
-# ./deploy used to hardcode the service-account path instead. That made it
-# impossible to decrypt on the one WIF host -- the host which, by design, has no
-# decryption key on disk at all -- and because the failure landed inside a
-# pipeline (see install_secret) it presented as an empty credential file rather
-# than as an error.
-#
-# PATH is dropped. sops-nix puts PATH="" in that attrset for sops-install-secrets'
-# own sandboxed activation; exporting it here would blank ./deploy's PATH and
-# break every command after the export.
-sops_env_for() { # sops_env_for <repo> <host>
-  local repo=$1 host=$2
-  ${NIX-nix} eval --json "$repo#homeConfigurations.$host.config.sops.environment" \
-    | ${JQ-jq} -r 'to_entries[] | select(.key != "PATH") | "\(.key)=\(.value)"'
+# Only these credential variables may cross from a flake evaluation into the
+# deploying user's clean environment. They are data, never shell source, and are
+# never exported into deploy's root environment.
+sops_credential_ok() { # sops_credential_ok <name> <value>
+  local key=$1 value=$2
+  case $key in
+    GOOGLE_APPLICATION_CREDENTIALS)
+      [[ $value =~ ^/[A-Za-z0-9._/-]+$ ]] && [[ $value != *..* ]]
+      ;;
+    GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES)
+      [[ $value =~ ^[01]$ ]]
+      ;;
+    *) return 1 ;;
+  esac
 }
 
-# The same, unless the caller set GOOGLE_APPLICATION_CREDENTIALS, in which case
-# that wins -- for deliberately deploying with some other credential.
-#
-# What this deliberately does NOT do is default
-# GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES on for that override. That flag is
-# not a compatibility toggle: an external_account credential config carries
-# `credential_source.executable.command`, an arbitrary command line, and the flag
-# is the interlock Google ships so the auth library will not run it. Off means a
-# credential config is data; on means it is code.
-#
-# home.nix sets it because the path it names is a writeText store path --
-# immutable, and its own comment says as much. An operator-supplied path carries
-# no such guarantee, and credential configs are documented as safe-to-commit
-# artifacts, so they circulate: pasted into an issue, downloaded during a
-# bootstrap, sitting in a world-writable directory. Turning the interlock on for
-# a path someone was handed would make running deploy with it code execution as
-# the user -- and in the bootstrap path, one NOPASSWD sudo away from root.
-#
-# So an override may still ask for it, explicitly. That is the operator
-# deciding; it is just not decided for them.
-sops_env_select() { # sops_env_select <repo> <host>
-  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS-}" ]; then
-    printf 'GOOGLE_APPLICATION_CREDENTIALS=%s\n' "$GOOGLE_APPLICATION_CREDENTIALS"
-    [ -z "${GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES-}" ] \
-      || printf 'GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=%s\n' \
-           "$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+sops_credential_emit() { # sops_credential_emit <name> <value>
+  if ! sops_credential_ok "$1" "$2"; then
+    echo "sops: refusing invalid credential setting $1" >&2
+    return 1
+  fi
+  printf '%s=%s\n' "$1" "$2"
+}
+
+# The sops credential environment for <host>, as validated KEY=VALUE lines.
+# home.nix already makes this decision once per host. jq runs from the caller's
+# root-owned absolute path in ./deploy, not through the user's PATH; its filter
+# and the shell-side check are both allowlists so forged JSON cannot introduce
+# another environment variable. PATH and every other sops-nix key are excluded.
+sops_env_for() { # sops_env_for <repo> <host>
+  local repo=$1 host=$2 json entries entry key value validated=
+  json=$(${NIX-nix} eval --json "$repo#homeConfigurations.$host.config.sops.environment") || return 1
+  entries=$(${JQ-jq} -r \
+    'to_entries[] | select(.key == "GOOGLE_APPLICATION_CREDENTIALS" or .key == "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES") | "\(.key)=\(.value)"' \
+    <<<"$json") || return 1
+  while IFS= read -r entry || [ -n "$entry" ]; do
+    [ -n "$entry" ] || continue
+    key=${entry%%=*}
+    value=${entry#*=}
+    sops_credential_ok "$key" "$value" || {
+      echo "sops: refusing invalid credential setting $key" >&2
+      return 1
+    }
+    validated+="$key=$value"$'\n'
+  done <<< "$entries"
+  printf '%s' "$validated"
+}
+
+# Explicit arguments are the unprivileged envfile's credential overrides. They
+# are validated exactly like flake output and do not implicitly enable
+# executable-sourced credentials: that flag is a code-execution interlock.
+sops_env_select() { # sops_env_select <repo> <host> [credential-path] [allow-executables]
+  local repo=$1 host=$2 credential=${3-} allow=${4-}
+  if [ -n "$credential" ]; then
+    sops_credential_ok GOOGLE_APPLICATION_CREDENTIALS "$credential" || {
+      echo "sops: refusing invalid credential-path override" >&2
+      return 1
+    }
+    if [ -n "$allow" ]; then
+      sops_credential_ok GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES "$allow" || {
+        echo "sops: refusing invalid ALLOW_EXECUTABLES override" >&2
+        return 1
+      }
+    fi
+    sops_credential_emit GOOGLE_APPLICATION_CREDENTIALS "$credential" || return 1
+    if [ -n "$allow" ]; then
+      sops_credential_emit GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES "$allow" || return 1
+    fi
     return 0
   fi
-  sops_env_for "$1" "$2"
+  if [ -n "$allow" ]; then
+    echo "sops: ALLOW_EXECUTABLES override requires a credential-path override" >&2
+    return 1
+  fi
+  sops_env_for "$repo" "$host"
 }
 
 # Decrypt <key> from <secrets-file> and install it at <dest>, root-owned 0600,

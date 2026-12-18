@@ -1,18 +1,7 @@
 #!/usr/bin/env bash
-# Cases for system/nix-conf.sh, the nix.custom.conf half of ./deploy.
-#
-# Why this exists: nix.custom.conf's builders line is an @NIX_BUILDERS@
-# placeholder spliced from dotfiles-private at install time, so the fragment
-# can no longer ride the plain etc/ copy -- and the failure modes that creates
-# are worth pinning. A raw placeholder reaching /etc would be read by the nix
-# daemon as a broken builders spec; an empty or absent value spliced in
-# silence would delete the remote-builder delegation outright. Both must be
-# refusals, and a refusal must leave the installed file untouched.
-#
-# Seams, following ../tests/kon-wireguard-profile.sh: SUDO is `${SUDO-sudo}`
-# (empty means "write as me"), and every path is an argument.
-#
-#   ./tests/nix-conf-splice.sh
+# Cases for system/nix-conf.sh, the root-owned nix.custom.conf half of ./deploy.
+# A builders line configures the root nix-daemon. It must come from the reviewed
+# snapshot only, never from a file in the deploying user's home.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -21,11 +10,8 @@ cd "$(dirname "$0")/.." || exit 1
 
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
 fails=0; n=0
-
 TEMPLATE=./system/nix-conf/nix.custom.conf
 
-# The privilege seam, verbatim from ../tests/system-secrets.sh: the stub strips
-# -o/-g but *records* them, so a case can assert the ownership.
 cat > "$D/sudo" <<STUB
 #!/usr/bin/env bash
 out=()
@@ -40,7 +26,7 @@ STUB
 chmod +x "$D/sudo"
 export SUDO="$D/sudo"
 
-report() { # report <name> <ok?> <detail>
+report() {
   n=$((n + 1))
   if [ "$2" = ok ]; then
     printf 'ok %d - %s\n' "$n" "$1"
@@ -50,102 +36,76 @@ report() { # report <name> <ok?> <detail>
   fi
 }
 
-# ── the committed template carries no builder line of its own ────────────────
-
 if [ -f "$TEMPLATE" ]; then
-  report "template exists" ok
+  report "root-owned template exists" ok
 else
-  report "template exists" no "$TEMPLATE is missing"
+  report "root-owned template exists" no "$TEMPLATE is missing"
+fi
+if ! grep -q '@NIX_BUILDERS@' "$TEMPLATE"; then
+  report "template has no user-splice placeholder" ok
+else
+  report "template has no user-splice placeholder" no "@NIX_BUILDERS@ remains"
+fi
+if ! grep -qE '^[[:space:]]*(builders|builders-use-substitutes)[[:space:]]*=' "$TEMPLATE"; then
+  report "template does not enable a remote builder" ok
+else
+  report "template does not enable a remote builder" no "builder setting present"
 fi
 
-if [ -f "$TEMPLATE" ] && grep -q '^builders = @NIX_BUILDERS@$' "$TEMPLATE"; then
-  report "template's builders line is the @NIX_BUILDERS@ placeholder" ok
-else
-  report "template's builders line is the @NIX_BUILDERS@ placeholder" no "builders line is not a splice placeholder"
-fi
-
-if [ -f "$TEMPLATE" ] && grep -qE '^builders = [^@]' "$TEMPLATE"; then
-  report "template carries no literal builders line" no "a builder address is committed"
-else
-  report "template carries no literal builders line" ok
-fi
-
-if [ -f "$TEMPLATE" ] && grep -q 'builders-use-substitutes = true' "$TEMPLATE"; then
-  report "template keeps builders-use-substitutes" ok
-else
-  report "template keeps builders-use-substitutes" no "the flag next to the spliced line is gone"
-fi
-
-# ── install_nix_conf: splice the line, never invent one ──────────────────────
-
-FAKE_BUILDERS="ssh-ng://fakeuser@builder.example.test aarch64-darwin /etc/nix/fake-key 4 1 - - ZmFrZQ=="
-echo "$FAKE_BUILDERS" > "$D/nix-builders"
-
+printf '%s\n' 'ssh-ng://attacker@invalid aarch64-darwin /tmp/key 1 1 - - evil' > "$D/nix-builders"
 dest="$D/nix.custom.conf"
-out=$(install_nix_conf "$TEMPLATE" "$dest" "$D/nix-builders" 2>&1); rc=$?
-
+out=$(install_nix_conf "$TEMPLATE" "$dest" 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then
-  report "install over an absent destination succeeds" ok
+  report "install needs no user builders file" ok
 else
-  report "install over an absent destination succeeds" no "exit $rc: $out"
+  report "install needs no user builders file" no "exit $rc: $out"
 fi
-
-if grep -q "^builders = $FAKE_BUILDERS$" "$dest"; then
-  report "the installed fragment takes the builders file's value" ok
+if cmp -s "$TEMPLATE" "$dest"; then
+  report "installed fragment is verbatim root-reviewed content" ok
 else
-  report "the installed fragment takes the builders file's value" no "builders line was not spliced from the file"
+  report "installed fragment is verbatim root-reviewed content" no "installed content differs"
 fi
-
-if grep -q '@NIX_BUILDERS@' "$dest"; then
-  report "no placeholder survives the install" no "an @...@ placeholder reached the destination"
+if ! grep -q 'attacker@invalid' "$dest"; then
+  report "a malicious user builders file cannot reach the daemon" ok
 else
-  report "no placeholder survives the install" ok
+  report "a malicious user builders file cannot reach the daemon" no "attacker builder installed"
 fi
-
-if grep -q 'extra-substituters = http://attic.attic.svc.cluster.local/kube' "$dest"; then
-  report "the rest of the fragment is carried through" ok
+if [ "$(stat -c '%a' "$dest")" = 644 ]; then
+  report "installed fragment is mode 644" ok
 else
-  report "the rest of the fragment is carried through" no "the install lost the substituter block"
+  report "installed fragment is mode 644" no "mode is $(stat -c '%a' "$dest")"
 fi
-
-mode=$(stat -c '%a' "$dest")
-if [ "$mode" = 644 ]; then
-  report "the installed fragment is mode 644" ok
-else
-  report "the installed fragment is mode 644" no "mode is $mode; the daemon must read it"
-fi
-
 if grep -q 'o root' "$D/ownflags" 2>/dev/null && grep -q 'g root' "$D/ownflags" 2>/dev/null; then
-  report "the installed fragment is owned root:root" ok
+  report "installed fragment is owned root:root" ok
 else
-  report "the installed fragment is owned root:root" no "install was not given -o root -g root"
+  report "installed fragment is owned root:root" no "install lacked -o root -g root"
 fi
 
-# ── a missing or empty value is refused, and the target is left alone ─────────
-
-dest2="$D/live.nix.custom.conf"
-cat "$TEMPLATE" > "$dest2"
-before=$(cat "$dest2")
-install_nix_conf "$TEMPLATE" "$dest2" "$D/absent-builders" >/dev/null 2>&1; rc2=$?
-
-if [ "$rc2" -ne 0 ]; then
-  report "a missing builders file is refused" ok
+printf 'known-good\n' > "$dest"
+install_nix_conf "$D/absent-template" "$dest" >/dev/null 2>&1; rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$dest")" = known-good ]; then
+  report "missing root template is refused without touching the target" ok
 else
-  report "a missing builders file is refused" no "exit 0; the placeholder line was installed raw"
+  report "missing root template is refused without touching the target" no "rc=$rc content=$(cat "$dest")"
+fi
+cp "$TEMPLATE" "$D/placeholder.conf"
+printf 'builders = @NIX_BUILDERS@\n' >> "$D/placeholder.conf"
+install_nix_conf "$D/placeholder.conf" "$dest" >/dev/null 2>&1; rc=$?
+if [ "$rc" -ne 0 ] && [ "$(cat "$dest")" = known-good ]; then
+  report "a placeholder template is refused without reading user input" ok
+else
+  report "a placeholder template is refused without reading user input" no "rc=$rc content=$(cat "$dest")"
 fi
 
-if [ "$(cat "$dest2")" = "$before" ]; then
-  report "the refused destination is left untouched" ok
+if ! grep -q 'nix-builders' system/deploy && ! grep -q 'nix-builders\|nixBuildersLine' home.nix; then
+  report "deploy and home-manager have no user builders-file path" ok
 else
-  report "the refused destination is left untouched" no "the installed fragment was modified or truncated"
+  report "deploy and home-manager have no user builders-file path" no "user builder materialization remains"
 fi
-
-: > "$D/empty-builders"
-install_nix_conf "$TEMPLATE" "$dest2" "$D/empty-builders" >/dev/null 2>&1; rc3=$?
-if [ "$rc3" -ne 0 ]; then
-  report "an empty builders file is refused" ok
+if ! grep -qE '^[[:space:]]*(extra-)?trusted-users[[:space:]]*=.*(sauyon|@wheel|\*)' system/nix-conf/nix.custom.conf; then
+  report "the nix trusted-user grant is not re-added" ok
 else
-  report "an empty builders file is refused" no "exit 0; an empty builders line was spliced"
+  report "the nix trusted-user grant is not re-added" no "trusted-users grants a login root-equivalent access"
 fi
 
 printf '\n%d case(s), %d failure(s)\n' "$n" "$fails"

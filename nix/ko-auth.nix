@@ -15,7 +15,7 @@ pkgs.buildGoModule {
   # module tree (and not the rest of kube) enters the build input closure.
   src = "${kube}/images/secguard";
 
-  vendorHash = "sha256-W/+5x98CxnFzanDvfBoB6ZCKqV5yUe/ZXTypEycPWEY=";
+  vendorHash = "sha256-GrMrkUay8Zsv8H6n8cp/MlVOPm1nmmBqnUTgGlHlSA0=";
 
   subPackages = [ "cmd/ko-auth" ];
 
@@ -74,7 +74,16 @@ pkgs.buildGoModule {
     done
 
     check_tmp=$(mktemp -d)
-    trap 'rm -rf "$check_tmp"' EXIT
+    # On Linux the CLI refuses a session cache that is not RAM-backed
+    # (tmpfs/ramfs), so point it at a fresh subdirectory of the sandbox's
+    # /dev/shm (never /dev/shm itself: the CLI would chmod it to 0700, or
+    # refuse it as root-owned). macOS has no tmpfs check and no /dev/shm.
+    if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+      cache_dir=$(mktemp -d /dev/shm/ko-auth-installcheck.XXXXXX)
+    else
+      cache_dir="$check_tmp/cache"
+    fi
+    trap 'rm -rf "$check_tmp" "$cache_dir"' EXIT
     printf 'installcheck-dummy-secret\n' > "$check_tmp/secret"
     chmod 0600 "$check_tmp/secret"
 
@@ -84,7 +93,7 @@ pkgs.buildGoModule {
       shift 2
       local cmd_out=""
       local rc=0
-      cmd_out=$(HOME="$check_tmp" XDG_RUNTIME_DIR="$check_tmp" KO_AUTH_CACHE_DIR="$check_tmp/cache" KO_AUTH_SECRET_FILE="$check_tmp/secret" "$out/bin/ko-auth" "$@" 2>&1) || rc=$?
+      cmd_out=$(HOME="$check_tmp" XDG_RUNTIME_DIR="$check_tmp" KO_AUTH_CACHE_DIR="$cache_dir" KO_AUTH_SECRET_FILE="$check_tmp/secret" "$out/bin/ko-auth" "$@" 2>&1) || rc=$?
       if [ "$rc" -eq 0 ]; then
         echo "ko-auth installCheck failed ($desc): expected non-zero exit, got 0" >&2
         echo "$cmd_out" >&2

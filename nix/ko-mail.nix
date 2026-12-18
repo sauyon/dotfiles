@@ -11,11 +11,17 @@ pkgs.buildGoModule {
   pname = "ko-mail";
   version = "0.1.0";
 
-  # Scope the derivation's source strictly to images/mail-gateway so only the
-  # Go module tree (and not the rest of kube) enters the build input closure.
-  src = "${kube}/images/mail-gateway";
+  # Scope the derivation's source to the two Go trees it needs, so the rest
+  # of kube stays out of the build input closure: images/mail-gateway, and
+  # images/secguard/pqjose, which its go.mod replaces in as ../secguard/pqjose.
+  src = pkgs.runCommand "ko-mail-src" { } ''
+    mkdir -p $out/secguard
+    cp -r ${kube}/images/mail-gateway $out/mail-gateway
+    cp -r ${kube}/images/secguard/pqjose $out/secguard/pqjose
+  '';
+  modRoot = "mail-gateway";
 
-  vendorHash = "sha256-9lMQHbaI8xx6FanfHc7NlOEjdshJ58D8d4Xw8f6A8EU=";
+  vendorHash = "sha256-UpqS/xdW802gQL3msh1+/rYe5fTzxCPtIjopd5U9DmE=";
 
   subPackages = [ "cmd/ko-mail" ];
 

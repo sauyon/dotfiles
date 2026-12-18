@@ -1,0 +1,13 @@
+table inet panic_host_lockdown {
+  chain input {
+    type filter hook input priority -400; policy drop;
+    iifname "lo" accept
+  }
+  chain output {
+    type filter hook output priority -400; policy drop;
+    oifname "lo" accept
+  }
+  chain forward {
+    type filter hook forward priority -400; policy drop;
+  }
+}

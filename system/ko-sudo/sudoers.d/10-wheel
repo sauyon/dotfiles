@@ -1,0 +1,3 @@
+## Managed by dotfiles system/ko-sudo/. wheel gets root only after PAM auth.
+## Never NOPASSWD here: narrow unauthenticated rules live in 30-ko-nopasswd.
+%wheel ALL=(ALL:ALL) ALL

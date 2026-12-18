@@ -1,0 +1,15 @@
+## Managed by dotfiles system/ko-sudo/. The ONLY commands that run without
+## phone approval. Rules for adding one (tests/ko-sudo.sh enforces them):
+##   * absolute path to a root-owned binary, followed by FIXED arguments;
+##     a bare path with no arguments allows ANY arguments, so always give them,
+##     or "" to mean "no arguments";
+##   * no wildcards (* ? [ ]) and no `ALL` anywhere in the command;
+##   * never a shell, editor, pager, interpreter, env/tee/cp/dd/install,
+##     find/xargs, systemctl/systemd-run, or anything that execs a command
+##     or writes a caller-chosen file -- those are root shells by another name;
+##   * prefer a fixed root systemd unit + a polkit start-only rule
+##     (like ko-panic-host) over a line here.
+##
+## Inventory (2026-12-18): nothing on fujiwara has to run sudo unattended.
+## system/deploy is owner-run and asks once; hypr-unstuck-lock's symlink is a
+## tmpfiles.d rule now. So this file intentionally grants nothing.

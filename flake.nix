@@ -50,7 +50,7 @@
     # `nix flake update` does not silently drift it out of sync with
     # nix/ko-auth.nix's and nix/ko-mail.nix's vendorHashes; shallow=1 pulls only
     # the pinned commit instead of full repo history.
-    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=89342cb38ab8ca473568249b19b0c9d57768778b&shallow=1";
+    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=3b623ad98757df9a41b198a7b13008ba5a5f82e8&shallow=1";
     kube.flake = false;
     # Zen browser. Not in nixpkgs (checked against this lock), so it comes from
     # the community flake, which ships the `zen-beta` package plus a
@@ -386,6 +386,13 @@
     };
     packages.aarch64-darwin.ko-auth = import ./nix/ko-auth.nix {
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      inherit kube;
+    };
+    # ko-sudo-approve, the PAM step behind phone-approved sudo on fujiwara
+    # (./nix/ko-sudo-approve.nix). Not in home.packages: system/deploy builds
+    # it and copies it root-owned into /usr/local/libexec.
+    packages.x86_64-linux.ko-sudo-approve = import ./nix/ko-sudo-approve.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
       inherit kube;
     };
     # ko-mail JIT-authorized mail CLI from kube (images/mail-gateway/cmd/ko-mail;

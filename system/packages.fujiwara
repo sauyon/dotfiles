@@ -9,3 +9,10 @@
 # The private key stays in /etc/NetworkManager/system-connections/ (0600 root),
 # never in this repo or sops.
 wireguard-tools
+
+# pam_u2f: the break-glass half of phone-approved sudo (system/ko-sudo/pam.d/sudo).
+# When ko-secguard or the network is down, sudo at the machine needs a touch of
+# an enrolled hardware key plus the password. Also provides pamu2fcfg, which
+# enrols the key (docs/phone-approved-sudo.md). system/deploy refuses to switch
+# sudo to phone approval until this module is present and a key is enrolled.
+pam-u2f

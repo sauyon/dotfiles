@@ -1,0 +1,24 @@
+## /etc/sudoers on fujiwara -- managed by dotfiles system/ko-sudo/, installed by
+## system/deploy after `visudo -cf`. Do not edit on the host: the next deploy
+## overwrites it, and system/deploy fails if any file it can see grants
+## NOPASSWD: ALL (see system/sudoers.sh).
+##
+## This replaces Arch's stock file (a pacman backup file of the sudo package),
+## so a sudo upgrade that changes the stock file arrives as /etc/sudoers.pacnew
+## and is ignored -- which is the point. Read the .pacnew diff on upgrades.
+##
+## Policy, in order of the files below:
+##   10-wheel        %wheel may run anything, after authentication.
+##   20-ko-sudo      authentication happens EVERY time (no timestamp), once.
+##   30-ko-nopasswd  the only commands that skip authentication: fixed paths,
+##                   fixed arguments, no shells/editors/interpreters.
+## Authentication itself is /etc/pam.d/sudo: phone approval via ko-secguard
+## (ko-sudo-approve), else hardware key + password at the machine.
+
+Defaults env_reset
+Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/bin"
+Defaults use_pty
+
+root ALL=(ALL:ALL) ALL
+
+@includedir /etc/sudoers.d

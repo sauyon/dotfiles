@@ -1,0 +1,10 @@
+{
+  "secguard_url": "https://secguard.up.railway.app",
+  "issuer": "https://secguard.up.railway.app",
+  "host": "fujiwara",
+  "public_key": "@HOST_SUDO_PUBLIC_KEY@",
+  "request_secret_file": "/etc/ko-sudo/request-secret",
+  "sudo_path": "/usr/bin/sudo",
+  "replay_dir": "/run/ko-sudo",
+  "timeout_seconds": 125
+}

@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+import argparse
+import calendar
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+
+LIMIT_RE = re.compile(r"rate[ _-]?limit|usage[ _-]?limit|too many requests|resource_exhausted|\b429\b", re.I)
+ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})")
+TOKEN_KEYS = ("input", "output", "cache_read", "cache_write")
+
+
+@dataclass
+class Event:
+    timestamp: datetime
+    session: str
+    model: str = ""
+    input: int = 0
+    output: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    cache_write_1h: int = 0
+    limit: bool = False
+
+
+@dataclass
+class Collection:
+    events: list = field(default_factory=list)
+    roots_found: int = 0
+    files_read: int = 0
+    warnings: list = field(default_factory=list)
+
+
+@dataclass
+class Window:
+    key: str
+    label: str
+    start: datetime
+    end: datetime
+    charge_start: date
+    charge_end: date
+
+
+def integer(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def parse_time(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = value / 1000 if value > 100_000_000_000 else value
+        return datetime.fromtimestamp(seconds, timezone.utc)
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+    except ValueError:
+        return None
+
+
+def session_from_path(path):
+    for part in path.parts:
+        if part.startswith("session_"):
+            return part.removeprefix("session_")
+    return path.stem
+
+
+def conversation_from_path(path):
+    for index, part in enumerate(path.parts):
+        if part == ".system_generated" and index:
+            return path.parts[index - 1]
+    return path.stem
+
+
+def json_lines(path):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line_number, line in enumerate(handle, 1):
+                try:
+                    yield line_number, line, json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return
+
+
+def collect_claude(service, roots):
+    result = Collection()
+    usage = {}
+    limits = set()
+    for root in roots:
+        root = Path(root).expanduser()
+        if not root.is_dir():
+            continue
+        result.roots_found += 1
+        for path in root.glob("**/*.jsonl"):
+            result.files_read += 1
+            fallback_session = path.stem
+            for line_number, line, obj in json_lines(path):
+                if not isinstance(obj, dict):
+                    continue
+                timestamp = parse_time(obj.get("timestamp"))
+                session = str(obj.get("sessionId") or fallback_session)
+                identity = obj.get("uuid") or obj.get("requestId")
+                is_limit = (
+                    obj.get("error") == "rate_limit"
+                    or obj.get("apiErrorStatus") == 429
+                    or obj.get("apiErrorType") == "rate_limit"
+                    or (
+                        obj.get("isApiErrorMessage") is True
+                        and LIMIT_RE.search(json.dumps(obj.get("message", "")))
+                    )
+                )
+                if timestamp and is_limit:
+                    key = identity or (session, timestamp.isoformat())
+                    if key not in limits:
+                        limits.add(key)
+                        result.events.append(Event(timestamp, session, limit=True))
+                message = obj.get("message")
+                if not timestamp or not isinstance(message, dict):
+                    continue
+                tokens = message.get("usage")
+                if not isinstance(tokens, dict) or message.get("model") == "<synthetic>":
+                    continue
+                creation = tokens.get("cache_creation")
+                one_hour = integer(creation.get("ephemeral_1h_input_tokens")) if isinstance(creation, dict) else 0
+                event = Event(
+                    timestamp=timestamp,
+                    session=session,
+                    model=str(message.get("model") or "unknown"),
+                    input=integer(tokens.get("input_tokens")),
+                    output=integer(tokens.get("output_tokens")),
+                    cache_read=integer(tokens.get("cache_read_input_tokens")),
+                    cache_write=integer(tokens.get("cache_creation_input_tokens")),
+                    cache_write_1h=min(one_hour, integer(tokens.get("cache_creation_input_tokens"))),
+                )
+                message_id = message.get("id")
+                key = (session, message_id) if message_id else (str(path), line_number)
+                usage[key] = event
+    result.events.extend(usage.values())
+    return result
+
+
+def collect_kimi(service, roots):
+    result = Collection()
+    limits = set()
+    for root in roots:
+        root = Path(root).expanduser()
+        if not root.is_dir():
+            continue
+        result.roots_found += 1
+        paths = list(root.glob("**/agents/*/wire.jsonl")) + list(root.glob("**/logs/kimi-code.log"))
+        for path in paths:
+            result.files_read += 1
+            session = session_from_path(path)
+            if path.name == "wire.jsonl":
+                for _, _, obj in json_lines(path):
+                    if not isinstance(obj, dict) or obj.get("type") != "usage.record":
+                        continue
+                    timestamp = parse_time(obj.get("time"))
+                    tokens = obj.get("usage")
+                    if not timestamp or not isinstance(tokens, dict):
+                        continue
+                    result.events.append(Event(
+                        timestamp=timestamp,
+                        session=session,
+                        model=str(obj.get("model") or "unknown"),
+                        input=integer(tokens.get("inputOther")),
+                        output=integer(tokens.get("output")),
+                        cache_read=integer(tokens.get("inputCacheRead")),
+                        cache_write=integer(tokens.get("inputCacheCreation")),
+                    ))
+            else:
+                try:
+                    with path.open(encoding="utf-8", errors="replace") as handle:
+                        for line in handle:
+                            if not LIMIT_RE.search(line):
+                                continue
+                            match = ISO_RE.search(line)
+                            timestamp = parse_time(match.group(0)) if match else None
+                            if timestamp:
+                                limits.add((session, timestamp.isoformat()))
+                except OSError:
+                    continue
+    for session, timestamp in limits:
+        result.events.append(Event(parse_time(timestamp), session, limit=True))
+    return result
+
+
+def collect_antigravity(service, roots):
+    result = Collection()
+    usage = {}
+    limits = set()
+    for root in roots:
+        root = Path(root).expanduser()
+        if not root.is_dir():
+            continue
+        result.roots_found += 1
+        for path in root.glob("**/.system_generated/logs/transcript_full.jsonl"):
+            result.files_read += 1
+            session = conversation_from_path(path)
+            for line_number, _, obj in json_lines(path):
+                if not isinstance(obj, dict):
+                    continue
+                timestamp = parse_time(obj.get("created_at"))
+                if not timestamp:
+                    continue
+                step = obj.get("step_index", line_number)
+                if obj.get("status") == "ERROR" and LIMIT_RE.search(str(obj.get("error", ""))):
+                    key = (session, step)
+                    if key not in limits:
+                        limits.add(key)
+                        result.events.append(Event(timestamp, session, limit=True))
+                if obj.get("type") != "PLANNER_RESPONSE":
+                    continue
+                if not any(key in obj for key in ("input_tokens", "output_tokens", "cache_read_tokens")):
+                    continue
+                usage[(session, step)] = Event(
+                    timestamp=timestamp,
+                    session=session,
+                    model=str(obj.get("model") or "unknown"),
+                    input=integer(obj.get("input_tokens")),
+                    output=integer(obj.get("output_tokens")),
+                    cache_read=integer(obj.get("cache_read_tokens")),
+                )
+    result.events.extend(usage.values())
+    return result
+
+
+COLLECTORS = {
+    "claude": collect_claude,
+    "kimi": collect_kimi,
+    "antigravity": collect_antigravity,
+}
+
+
+def plan_cost(subscription, start, end):
+    price = float(subscription["price"])
+    period = subscription["period"]
+    ends_on = date.fromisoformat(subscription["ends_on"]) if subscription.get("ends_on") else None
+    total = 0.0
+    current = start
+    while current <= end:
+        if not ends_on or current <= ends_on:
+            if period == "month":
+                total += price / calendar.monthrange(current.year, current.month)[1]
+            elif period == "year":
+                total += price / (366 if calendar.isleap(current.year) else 365)
+            else:
+                raise ValueError(f"unsupported subscription period: {period}")
+        current += timedelta(days=1)
+    return total
+
+
+def price_event(event, rate):
+    if not rate:
+        return 0.0, False
+    rates = rate["per_million_tokens"]
+    long_context = rate.get("long_context")
+    prompt_tokens = event.input + event.cache_read + event.cache_write
+    if long_context and prompt_tokens > long_context["threshold"]:
+        rates = long_context["per_million_tokens"]
+    write_1h = min(event.cache_write_1h, event.cache_write)
+    quantities = {
+        "input": event.input,
+        "output": event.output,
+        "cache_read": event.cache_read,
+        "cache_write_5m": event.cache_write - write_1h,
+        "cache_write_1h": write_1h,
+    }
+    complete = all(not quantity or key in rates for key, quantity in quantities.items())
+    value = sum(quantity * float(rates.get(key, 0.0)) for key, quantity in quantities.items()) / 1_000_000
+    return value, complete
+
+
+def verdict_for(subscription, ratio, responses, limits, pricing_complete, thresholds):
+    if subscription.get("cancelled"):
+        reason = f"Already cancelled; paid access ends {subscription['ends_on']}." if subscription.get("ends_on") else "Already cancelled."
+        return "cancel", reason
+    if not responses:
+        return "cancel", "No local usage recorded in this window."
+    if ratio is None:
+        return "keep", "No plan cost falls in this window."
+    suffix = " (partial API value)" if not pricing_complete else ""
+    if ratio >= float(thresholds["keep"]):
+        verdict, reason = "keep", f"API-equivalent value is {ratio:.1f}× prorated plan cost{suffix}."
+    elif ratio >= float(thresholds["downgrade"]):
+        verdict, reason = "downgrade", f"Value is only {ratio:.1f}× plan cost; a cheaper tier may fit{suffix}."
+    else:
+        verdict, reason = "cancel", f"Value is only {ratio:.1f}× prorated plan cost{suffix}."
+    if limits:
+        reason += f" {limits} local limit hit{'s' if limits != 1 else ''} detected."
+    return verdict, reason
+
+
+def summarize_window(window, subscriptions, collections, rates, aliases, thresholds):
+    services = []
+    for service, subscription in subscriptions.items():
+        collection = collections[service]
+        selected = [event for event in collection.events if window.start <= event.timestamp < window.end]
+        models = {}
+        unpriced = set()
+        for event in selected:
+            if not event.model:
+                continue
+            canonical = aliases.get(event.model, event.model)
+            if canonical not in models:
+                models[canonical] = {
+                    "model": canonical,
+                    "logged_as": set(),
+                    "responses": 0,
+                    "tokens": {key: 0 for key in TOKEN_KEYS},
+                    "api_value": 0.0,
+                }
+            stats = models[canonical]
+            stats["logged_as"].add(event.model)
+            stats["responses"] += 1
+            for key in TOKEN_KEYS:
+                stats["tokens"][key] += getattr(event, key)
+            value, complete = price_event(event, rates.get(canonical))
+            stats["api_value"] += value
+            if not complete:
+                unpriced.add(canonical)
+        sessions = {event.session for event in selected}
+        active_days = {event.timestamp.astimezone(window.start.tzinfo).date().isoformat() for event in selected}
+        active_hours = {event.timestamp.astimezone(window.start.tzinfo).strftime("%Y-%m-%dT%H") for event in selected}
+        responses = sum(stats["responses"] for stats in models.values())
+        limits = sum(event.limit for event in selected)
+        cost = plan_cost(subscription, window.charge_start, window.charge_end)
+        value = sum(stats["api_value"] for stats in models.values())
+        ratio = value / cost if cost else None
+        pricing_complete = not unpriced
+        verdict, reason = verdict_for(subscription, ratio, responses, limits, pricing_complete, thresholds)
+        model_rows = []
+        for stats in sorted(models.values(), key=lambda item: item["api_value"], reverse=True):
+            stats["logged_as"] = sorted(stats["logged_as"])
+            stats["api_value"] = round(stats["api_value"], 6)
+            model_rows.append(stats)
+        services.append({
+            "service": service,
+            "name": subscription["name"],
+            "plan_price": round(cost, 2),
+            "api_equivalent_value": round(value, 2),
+            "value_price_ratio": round(ratio, 4) if ratio is not None else None,
+            "pricing_complete": pricing_complete,
+            "unpriced_models": sorted(unpriced),
+            "value_is_lower_bound": subscription["collector"] == "antigravity",
+            "sessions": len(sessions),
+            "responses": responses,
+            "active_days": len(active_days),
+            "active_hours": len(active_hours),
+            "limit_hits": limits,
+            "verdict": verdict,
+            "reason": reason,
+            "models": model_rows,
+            "collection": {
+                "roots_found": collection.roots_found,
+                "files_read": collection.files_read,
+                "warnings": collection.warnings,
+            },
+        })
+    return {
+        "key": window.key,
+        "label": window.label,
+        "start": window.start.isoformat(),
+        "end": window.end.isoformat(),
+        "proration_start": window.charge_start.isoformat(),
+        "proration_end": window.charge_end.isoformat(),
+        "services": services,
+    }
+
+
+def local_midnight(day, tz):
+    return datetime.combine(day, time.min, tzinfo=tz)
+
+
+def make_windows(args, now):
+    local = now.astimezone()
+    today = local.date()
+    if args.start:
+        end_date = args.end or today
+        if args.start > end_date or end_date > today:
+            raise ValueError("require start <= end <= today")
+        end = now if end_date == today else local_midnight(end_date + timedelta(days=1), local.tzinfo)
+        return [Window("custom", f"{args.start} to {end_date}", local_midnight(args.start, local.tzinfo), end, args.start, end_date)]
+    if args.month_to_date:
+        start = today.replace(day=1)
+        return [Window("month_to_date", "Month to date", local_midnight(start, local.tzinfo), now, start, today)]
+    days = args.days or 7
+    start = today - timedelta(days=days - 1)
+    recent = Window(f"last_{days}_days", f"Last {days} days", local_midnight(start, local.tzinfo), now, start, today)
+    if args.days:
+        return [recent]
+    month_start = today.replace(day=1)
+    return [recent, Window("month_to_date", "Month to date", local_midnight(month_start, local.tzinfo), now, month_start, today)]
+
+
+def money(value):
+    return f"${value:,.2f}"
+
+
+def tokens(value):
+    for threshold, suffix in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if value >= threshold:
+            return f"{value / threshold:.1f}{suffix}"
+    return str(value)
+
+
+def markdown(report):
+    lines = [
+        "# AI usage report",
+        "",
+        f"Rates verified {report['rates_verified_on']}. API value uses token-only Standard API rates, not subscription billing.",
+        "",
+    ]
+    for window in report["windows"]:
+        lines.extend([
+            f"## {window['label']}",
+            "",
+            f"{window['proration_start']} through {window['proration_end']}",
+            "",
+            "| Service | Plan | API value | Value/price | Sessions / days | Limits | Verdict | Reason |",
+            "|---|---:|---:|---:|---:|---:|---|---|",
+        ])
+        for service in window["services"]:
+            ratio = f"{service['value_price_ratio']:.2f}×" if service["value_price_ratio"] is not None else "n/a"
+            value = money(service["api_equivalent_value"]) + ("" if service["pricing_complete"] else "+")
+            lines.append(
+                f"| {service['name']} | {money(service['plan_price'])} | {value} | {ratio} "
+                f"| {service['sessions']} / {service['active_days']} | {service['limit_hits']} "
+                f"| {service['verdict']} | {service['reason']} |"
+            )
+        lines.extend([
+            "",
+            "| Service | Model | Input | Output | Cache read | Cache write | API value |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ])
+        for service in window["services"]:
+            if not service["models"]:
+                lines.append(f"| {service['name']} | — | 0 | 0 | 0 | 0 | $0.00 |")
+            for model in service["models"]:
+                value = money(model["api_value"]) + ("+" if model["model"] in service["unpriced_models"] else "")
+                lines.append(
+                    f"| {service['name']} | {model['model']} | {tokens(model['tokens']['input'])} "
+                    f"| {tokens(model['tokens']['output'])} | {tokens(model['tokens']['cache_read'])} "
+                    f"| {tokens(model['tokens']['cache_write'])} | {value} |"
+                )
+        lines.append("")
+    lines.extend([
+        "Notes:",
+        "- Claude Code: input, output, cache read and cache write are recorded; repeated message IDs use their final snapshot. Cache-write TTLs are priced separately.",
+        "- Antigravity: input, output and cache read are recorded, but cache writes are not; its API value is therefore a lower bound. Checkpoint totals are excluded.",
+        "- Kimi Code: native `usage.record` events provide all four token classes; duplicate `step.end` usage is excluded. Older models without a configured public rate are marked `+`.",
+        "- Limit hits are conservative local error records, not provider-side quota telemetry. Active hours in JSON count hours containing a local usage event.",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def default_config():
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "ai-usage-report" / "config.json"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Compare local AI usage with subscription costs.")
+    parser.add_argument("--config", type=Path, default=default_config(), help="JSON config (default: XDG config path)")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--days", type=int, help="report only the last N calendar days, including today")
+    window.add_argument("--month-to-date", action="store_true", help="report only month-to-date")
+    window.add_argument("--start", type=date.fromisoformat, help="custom inclusive start date (YYYY-MM-DD)")
+    parser.add_argument("--end", type=date.fromisoformat, help="custom inclusive end date (requires --start)")
+    parser.add_argument("--now", type=parse_time, help="override current time for a reproducible report")
+    args = parser.parse_args()
+    if args.days is not None and args.days < 1:
+        parser.error("--days must be at least 1")
+    if args.end and not args.start:
+        parser.error("--end requires --start")
+    try:
+        with args.config.expanduser().open(encoding="utf-8") as handle:
+            config = json.load(handle)
+        now = args.now or datetime.now(timezone.utc)
+        windows = make_windows(args, now)
+        subscriptions = config["subscriptions"]
+        collections = {}
+        for service, subscription in subscriptions.items():
+            collector = COLLECTORS.get(subscription["collector"])
+            if not collector:
+                raise ValueError(f"unknown collector for {service}: {subscription['collector']}")
+            collections[service] = collector(service, subscription["roots"])
+        report = {
+            "generated_at": now.isoformat(),
+            "rates_verified_on": config["rates_verified_on"],
+            "windows": [
+                summarize_window(w, subscriptions, collections, config["rates"], config.get("model_aliases", {}), config["verdict_thresholds"])
+                for w in windows
+            ],
+        }
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+        parser.exit(1, f"ai-usage-report: {error}\n")
+    if args.json:
+        json.dump(report, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        sys.stdout.write(markdown(report))
+
+
+if __name__ == "__main__":
+    main()

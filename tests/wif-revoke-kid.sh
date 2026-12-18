@@ -109,10 +109,17 @@ if grep -q 'CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=' <<<"$cp_cmd" && grep -q 'CL
 else
   bad "gcloud uploads with the gcp:admin credential file and a scratch CLOUDSDK_CONFIG"
 fi
-if printf '%s' "$src" | grep -Ev '^\s*#' | grep -Eq 'gcloud auth|application-default'; then
-  bad "no gcloud login of any kind is used"
+# shellcheck disable=SC2016 # matching the script's literal conditional
+if printf '%s' "$src" | grep -q 'gcloud auth login --no-launch-browser' \
+   && printf '%s' "$src" | grep -q 'if \[ "$owner_login" -eq 1 \]'; then
+  ok "a personal gcloud login exists only behind the explicit --owner-login branch"
 else
-  ok "no gcloud login of any kind is used"
+  bad "owner login is not explicitly gated"
+fi
+if printf '%s' "$src" | grep -q 'ko-auth device-jwks-changed'; then
+  ok "every write mode calls secguard's post-write JWKS alert"
+else
+  bad "every write mode calls secguard's post-write JWKS alert"
 fi
 if printf '%s' "$src" | grep -q 'ko-auth revoke --target gcp --scope gcp:admin'; then
   ok "the gcp:admin session is ended when the script is done with it"
@@ -149,10 +156,13 @@ if [ -n "$out" ]; then printf '%s' "$doc" > "$out"; else printf '%s' "$doc"; fi
 CURL
 chmod +x "$stub/bin/"*
 run_stub() {
+  local rc=$1 mode=${2:-normal}
+  local flags=()
+  [ "$mode" = owner ] && flags=(--owner-login)
   : > "$stub/ssh.log"; : > "$stub/scp.log"
-  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$1" \
+  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$rc" \
     KO_ADMIN_HOST=admin.invalid KO_WIF_AUDIENCE=aud.invalid KO_WIF_SUB=device:stub \
-    bash "$stub/repo/install/wif/revoke-kid.sh" kidA > "$stub/out" 2>&1
+    bash "$stub/repo/install/wif/revoke-kid.sh" "${flags[@]}" kidA > "$stub/out" 2>&1
 }
 
 if run_stub 1; then
@@ -166,11 +176,11 @@ fi
 if ! run_stub 0; then
   bad "an approved run publishes"$'\n'"$(cat "$stub/out")"
 else
-  order=$(grep -oE 'ko-auth request --target gcp --scope gcp:admin|mktemp -d|gcloud storage cp|ko-auth revoke --target gcp --scope gcp:admin' "$stub/ssh.log" | tr '\n' '|')
-  if [ "$order" = 'ko-auth request --target gcp --scope gcp:admin|mktemp -d|gcloud storage cp|ko-auth revoke --target gcp --scope gcp:admin|' ]; then
-    ok "an approved run requests gcp:admin, uploads, then ends the session"
+  order=$(grep -oE 'ko-auth request --target gcp --scope gcp:admin|mktemp -d|gcloud storage cp|ko-auth device-jwks-changed|ko-auth revoke --target gcp --scope gcp:admin' "$stub/ssh.log" | tr '\n' '|')
+  if [ "$order" = 'ko-auth request --target gcp --scope gcp:admin|mktemp -d|gcloud storage cp|ko-auth device-jwks-changed|ko-auth revoke --target gcp --scope gcp:admin|' ]; then
+    ok "an approved run requests gcp:admin, uploads, alerts, then ends the session"
   else
-    bad "an approved run requests gcp:admin, uploads, then ends the session (saw: $order)"
+    bad "an approved run requests gcp:admin, uploads, alerts, then ends the session (saw: $order)"
   fi
   upload=$(awk '/gcloud storage cp/' RS='\n--\n' "$stub/ssh.log")
   # shellcheck disable=SC2016  # matching the literal text sent to the admin host
@@ -185,6 +195,34 @@ else
     ok "the phone prompt's reason names the kid"
   else
     bad "the phone prompt's reason names the kid"
+  fi
+  if grep -q 'gcloud auth login' "$stub/ssh.log"; then
+    bad "the normal path never invokes a personal gcloud login"
+  else
+    ok "the normal path never invokes a personal gcloud login"
+  fi
+fi
+
+if ! run_stub 0 owner; then
+  bad "the explicit owner-login fallback publishes and alerts"$'\n'"$(cat "$stub/out")"
+else
+  if grep -q 'ko-auth request --target gcp --scope gcp:admin' "$stub/ssh.log"; then
+    bad "owner-login fallback requests gcp:admin"
+  else
+    ok "owner-login fallback does not request the panic-held gcp:admin scope"
+  fi
+  owner_order=$(grep -oE 'gcloud auth login --no-launch-browser|gcloud storage cp|ko-auth device-jwks-changed' "$stub/ssh.log" | tr '\n' '|')
+  if [ "$owner_order" = 'gcloud auth login --no-launch-browser|gcloud storage cp|ko-auth device-jwks-changed|' ]; then
+    ok "owner fallback performs a fresh scratch login, uploads, then sends sec-critical"
+  else
+    bad "owner fallback login/upload/alert order is wrong (saw: $owner_order)"
+  fi
+  owner_upload=$(awk '/gcloud storage cp/' RS='\n--\n' "$stub/ssh.log")
+  if grep -q "CLOUDSDK_CONFIG='$stub/remote'/gcloud" <<<"$owner_upload" \
+     && grep -q 'unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE' <<<"$owner_upload"; then
+    ok "owner fallback unsets WIF overrides and keeps the owner login in scratch config"
+  else
+    bad "owner fallback does not isolate its login"$'\n'"$owner_upload"
   fi
 fi
 

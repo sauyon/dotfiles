@@ -3,7 +3,13 @@
 # keeps accepting a JWT signed by the key behind it (report A8, experiment
 # 2a-removal).
 #
-#   ./install/wif/revoke-kid.sh <kid> [key-to-test-with]
+#   ./install/wif/revoke-kid.sh [--owner-login] <kid> [key-to-test-with]
+#
+# --owner-login is the explicit incident-response fallback while gcp:admin is
+# panic-held: it skips ko-auth and performs a fresh `gcloud auth login` as the
+# owner in the same deleted-on-exit scratch CLOUDSDK_CONFIG. Never use it for
+# routine revocation. Both modes call secguard's post-write object check, which
+# fetches the published JWKS and sends sec-critical before the script exits.
 #
 # Run it from the DEVICE holding the key you want to time -- that is where the
 # private half is, and it is the only place that can sign. The bucket write is
@@ -33,8 +39,19 @@
 # for it from memory.
 set -uo pipefail
 
+owner_login=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --owner-login) owner_login=1; shift ;;
+    --) shift; break ;;
+    -*) echo "unknown flag: $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
 kid="${1:-}"
 testkey="${2:-}"
+writer_mode=gcp-admin
+[ "$owner_login" -eq 0 ] || writer_mode=owner
 admin="${KO_ADMIN_HOST:?set KO_ADMIN_HOST -- the ko.ag admin host. Its value is in the private dotfiles-private repo (README), not here: this script runs during bootstrap, before nix can fetch that input.}"
 issuer="${KO_WIF_ISSUER:-https://storage.googleapis.com/ko-keys-sauyon/hosts}"
 # The bucket object is DERIVED from the issuer, not configured beside it. This
@@ -75,7 +92,7 @@ else
 fi
 
 if [ -z "$kid" ]; then
-  echo "usage: $0 <kid> [key-to-test-with]" >&2
+  echo "usage: $0 [--owner-login] <kid> [key-to-test-with]" >&2
   echo "  removes <kid> from $bucket" >&2
   echo "  with a key, also times how long STS keeps accepting that key" >&2
   exit 1
@@ -166,18 +183,25 @@ fi
 # The admin session, before the JWKS is read, so the copy reduced below is the
 # one that is current when it is written. A denial or a timeout here changes
 # nothing. The phone shows this reason, so it names the kid.
-echo "requesting a gcp:admin session on $admin (approve on the phone) ..."
-if ! "${SSH[@]}" "$admin" "$admin_env
-  command -v ko-auth >/dev/null || { echo 'ko-auth is not on PATH on the admin host' >&2; exit 1; }
-  test -r $admin_cred || { echo 'no gcp:admin credential file: write it with mise run tf:output -- -raw ko_auth_gcp_external_account_config_admin (kube docs/gcp-admin.md)' >&2; exit 1; }
-  ko-auth request --target gcp --scope gcp:admin --reason ${reason@Q} >/dev/null"; then
-  echo "no gcp:admin session (denied, timed out, held after a panic, or not set up); the JWKS is unchanged" >&2
-  exit 1
+if [ "$owner_login" -eq 0 ]; then
+  echo "requesting a gcp:admin session on $admin (approve on the phone) ..."
+  if ! "${SSH[@]}" "$admin" "$admin_env
+    command -v ko-auth >/dev/null || { echo 'ko-auth is not on PATH on the admin host' >&2; exit 1; }
+    test -r $admin_cred || { echo 'no gcp:admin credential file: write it with mise run tf:output -- -raw ko_auth_gcp_external_account_config_admin (kube docs/gcp-admin.md)' >&2; exit 1; }
+    ko-auth request --target gcp --scope gcp:admin --reason ${reason@Q} >/dev/null"; then
+    echo "no gcp:admin session (denied, timed out, held after a panic, or not set up); use --owner-login for owner incident response; the JWKS is unchanged" >&2
+    exit 1
+  fi
+  admin_session=1
+else
+  echo "OWNER LOGIN requested: skipping gcp:admin; a fresh personal gcloud login will be required on $admin" >&2
 fi
-admin_session=1
 
 curl -fsS --max-time 20 "$issuer/.well-known/jwks.json" -o "$work/before.json" \
   || { echo "could not fetch the current JWKS from $issuer" >&2; exit 1; }
+before_sha256=$(sha256sum "$work/before.json" | awk '{print $1}')
+before_kids=$(python3 -c 'import json,sys; print(",".join(str(k["kid"]) for k in json.load(open(sys.argv[1]))["keys"]))' "$work/before.json") \
+  || { echo "could not read kids from the current JWKS" >&2; exit 1; }
 
 # Keep the pre-change JWKS where a rollback can find it. out/ is gitignored.
 mkdir -p "$here/out"
@@ -201,6 +225,11 @@ except Exception as e: print(f"(unreadable: {e})")' 2>/dev/null \
     || echo "(could not fetch)"
 }
 
+audit_jwks() {
+  "${SSH[@]}" "$admin" "$admin_env
+    ko-auth device-jwks-changed --before-sha256 ${before_sha256@Q} --before-kids ${before_kids@Q} --mode $writer_mode --reason ${reason@Q}"
+}
+
 echo "publishing the reduced JWKS via $admin ..."
 rd=$("${SSH[@]}" "$admin" 'mktemp -d ~/.jwks-publish.XXXXXX') \
   || { echo "could not reach the admin host $admin" >&2; exit 1; }
@@ -219,21 +248,46 @@ cleanup() {
 trap cleanup EXIT
 scp -q -o BatchMode=yes -o ConnectTimeout=10 "$work/after.json" "$admin:$rd/jwks.json" \
   || { echo "scp to $admin failed; the JWKS is unchanged" >&2; exit 1; }
-# CLOUDSDK_CONFIG points at the scratch dir: gcloud sees no stored login at all,
-# so the override is the only credential it can use.
-if ! "${SSH[@]}" "$admin" "$admin_env
-  export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 CLOUDSDK_CONFIG=${rd@Q}/gcloud CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$admin_cred
-  nix shell nixpkgs#google-cloud-sdk -c gcloud storage cp --content-type=application/json \
-    --cache-control='public, max-age=60' '$rd/jwks.json' '$bucket'"; then
-  # Do not claim "unchanged" -- gcloud can fail after the object has landed, and
-  # that is the worst thing to be wrong about, because the operator stops here.
-  echo "the upload reported failure. What the bucket serves NOW:" >&2
+# CLOUDSDK_CONFIG always points at the scratch dir. Normal writes have no stored
+# login and use only the gcp:admin override. --owner-login instead creates a
+# fresh owner login in that same scratch dir, never the host's default config.
+if [ "$owner_login" -eq 1 ]; then
+  "${SSH[@]}" "$admin" "$admin_env
+    export CLOUDSDK_CONFIG=${rd@Q}/gcloud
+    unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_APPLICATION_CREDENTIALS GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES
+    nix shell nixpkgs#google-cloud-sdk -c gcloud auth login --no-launch-browser" \
+    || { echo "owner gcloud login failed; the JWKS is unchanged" >&2; exit 1; }
+fi
+upload_rc=0
+if [ "$owner_login" -eq 1 ]; then
+  "${SSH[@]}" "$admin" "$admin_env
+    export CLOUDSDK_CONFIG=${rd@Q}/gcloud
+    unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_APPLICATION_CREDENTIALS GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES
+    nix shell nixpkgs#google-cloud-sdk -c gcloud storage cp --content-type=application/json \
+      --cache-control='public, max-age=60' '$rd/jwks.json' '$bucket'" || upload_rc=$?
+else
+  "${SSH[@]}" "$admin" "$admin_env
+    export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 CLOUDSDK_CONFIG=${rd@Q}/gcloud CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$admin_cred
+    nix shell nixpkgs#google-cloud-sdk -c gcloud storage cp --content-type=application/json \
+      --cache-control='public, max-age=60' '$rd/jwks.json' '$bucket'" || upload_rc=$?
+fi
+# Run the independent fetch/alert even if gcloud reports failure after landing
+# the object. An unchanged object makes this command fail with 409, which is
+# preferable to silently treating an uncertain upload as an unalerted write.
+audit_rc=0
+audit_jwks || audit_rc=$?
+if [ "$upload_rc" -ne 0 ]; then
+  echo "the upload reported failure; post-write check/alert status=$audit_rc. What the bucket serves NOW:" >&2
   echo "  $(published)" >&2
   exit 1
 fi
+if [ "$audit_rc" -ne 0 ]; then
+  echo "the upload ran but secguard's post-write check/sec-critical alert failed; inspect the object now" >&2
+  exit 1
+fi
 start=$(date +%s)
-# The write is done; the admin session has nothing left to do. End it now
-# rather than after a timing loop that can run for half an hour.
+# The write and its sec-critical alert are done; the admin session has nothing
+# left to do. End it before a timing loop that can run for half an hour.
 end_admin_session; admin_session=""
 [ -n "${baseline_at:-}" ] && echo "(baseline was $(( start - baseline_at ))s before this removal)"
 echo "removed $kid at $(date -u '+%H:%M:%SZ'); the bucket now serves:"

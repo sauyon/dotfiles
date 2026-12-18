@@ -20,14 +20,16 @@
       "period": "month",
       "collector": "antigravity",
       "roots": [
-        "~/.gemini/antigravity-cli/brain",
-        "~/.config/orca/agy-sessions"
+        "~/.gemini/antigravity-cli",
+        "~/.config/orca/agy-sessions",
+        "~/.config/orca/antigravity-chat/antigravity-acp"
       ]
     },
     "kimi": {
       "name": "Kimi Ultra",
       "price": 159.0,
-      "period": "year",
+      "period": "month",
+      "billed": "yearly",
       "collector": "kimi",
       "roots": ["~/.kimi-code/sessions"]
     }

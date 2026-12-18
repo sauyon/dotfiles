@@ -195,6 +195,8 @@ def collect_antigravity(service, roots):
     result = Collection()
     usage = {}
     limits = set()
+    log_inodes = set()
+    local_tz = datetime.now().astimezone().tzinfo
     for root in roots:
         root = Path(root).expanduser()
         if not root.is_dir():
@@ -227,6 +229,33 @@ def collect_antigravity(service, roots):
                     output=integer(obj.get("output_tokens")),
                     cache_read=integer(obj.get("cache_read_tokens")),
                 )
+        for path in root.glob("**/log/*.log"):
+            try:
+                stat = path.stat()
+                inode = (stat.st_dev, stat.st_ino)
+                if inode in log_inodes:
+                    continue
+                log_inodes.add(inode)
+                result.files_read += 1
+                session = path.parent.parent.name if root.name == "agy-sessions" else path.stem
+                with path.open(encoding="utf-8", errors="replace") as handle:
+                    for line in handle:
+                        if "agent executor error:" not in line or not LIMIT_RE.search(line):
+                            continue
+                        match = re.match(r"E(\d{2})(\d{2}) (\d{2}:\d{2}:\d{2}\.\d+)", line)
+                        year = re.search(r"(20\d{2})\d{4}", path.name)
+                        if not match or not year:
+                            continue
+                        timestamp = datetime.strptime(
+                            f"{year.group(1)}-{match.group(1)}-{match.group(2)}T{match.group(3)}",
+                            "%Y-%m-%dT%H:%M:%S.%f",
+                        ).replace(tzinfo=local_tz)
+                        key = (session, timestamp.isoformat())
+                        if key not in limits:
+                            limits.add(key)
+                            result.events.append(Event(timestamp, session, limit=True))
+            except OSError:
+                continue
     result.events.extend(usage.values())
     return result
 
@@ -453,7 +482,7 @@ def markdown(report):
     lines.extend([
         "Notes:",
         "- Claude Code: input, output, cache read and cache write are recorded; repeated message IDs use their final snapshot. Cache-write TTLs are priced separately.",
-        "- Antigravity: input, output and cache read are recorded, but cache writes are not; its API value is therefore a lower bound. Checkpoint totals are excluded.",
+        "- Antigravity: input, output and cache read are recorded, but cache writes are not; its API value is therefore a lower bound. Checkpoint totals are excluded; primary executor log lines count quota failures.",
         "- Kimi Code: native `usage.record` events provide all four token classes; duplicate `step.end` usage is excluded. Older models without a configured public rate are marked `+`.",
         "- Limit hits are conservative local error records, not provider-side quota telemetry. Active hours in JSON count hours containing a local usage event.",
     ])

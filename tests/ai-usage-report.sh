@@ -53,7 +53,7 @@ fi
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/claude/project" \
   "$T/kimi/session_k1/agents/main" "$T/kimi/session_k1/logs" \
-  "$T/agy/brain/a1/.system_generated/logs"
+  "$T/agy/brain/a1/.system_generated/logs" "$T/agy/log"
 
 cat > "$T/claude/project/c1.jsonl" <<'EOF'
 {"timestamp":"2026-12-17T18:00:00Z","sessionId":"c1","type":"assistant","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":500000,"cache_read_input_tokens":1000000,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":200000}}}}
@@ -64,7 +64,7 @@ EOF
 
 kimi_time=$(date -u -d '2026-12-17 19:00:00' +%s)000
 cat > "$T/kimi/session_k1/agents/main/wire.jsonl" <<EOF
-{"type":"usage.record","time":$kimi_time,"model":"kimi-code/k3.1-pro","usage":{"inputOther":1000000,"output":1000000,"inputCacheRead":1000000,"inputCacheCreation":0}}
+{"type":"usage.record","time":$kimi_time,"model":"kimi-code/k3.1-pro","usage":{"inputOther":1000000,"output":5000000,"inputCacheRead":1000000,"inputCacheCreation":0}}
 {"type":"step.end","time":$kimi_time,"model":"kimi-code/k3.1-pro","usage":{"inputOther":999999,"output":999999,"inputCacheRead":999999,"inputCacheCreation":0}}
 EOF
 cat > "$T/kimi/session_k1/logs/kimi-code.log" <<'EOF'
@@ -76,6 +76,11 @@ cat > "$T/agy/brain/a1/.system_generated/logs/transcript_full.jsonl" <<'EOF'
 {"step_index":2,"type":"CHECKPOINT","status":"DONE","created_at":"2026-12-17T19:31:00Z","input_tokens":999999,"output_tokens":999999,"cache_read_tokens":999999}
 {"step_index":3,"type":"PLANNER_RESPONSE","status":"ERROR","created_at":"2026-12-17T19:32:00Z","error":"RESOURCE_EXHAUSTED: rate limit"}
 EOF
+cat > "$T/agy/log/cli-20261217_193230.log" <<'EOF'
+E1217 11:32:30.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 46h1m35s.
+E1217 11:32:30.000001 1 errorreport.go:282] generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 46h1m35s.
+E1217 11:32:30.000002 1 session.go:289] Print mode: run ended with error and no response: Individual quota reached. Resets in 46h1m35s.
+EOF
 
 cat > "$T/config.json" <<EOF
 {
@@ -84,7 +89,7 @@ cat > "$T/config.json" <<EOF
   "subscriptions": {
     "claude": {"name":"Claude Max","price":200,"period":"month","cancelled":true,"ends_on":"2026-12-21","collector":"claude","roots":["$T/claude"]},
     "google": {"name":"Google AI Ultra","price":200,"period":"month","collector":"antigravity","roots":["$T/agy"]},
-    "kimi": {"name":"Kimi Ultra","price":159,"period":"year","collector":"kimi","roots":["$T/kimi"]}
+    "kimi": {"name":"Kimi Ultra","price":159,"period":"month","billed":"yearly","collector":"kimi","roots":["$T/kimi"]}
   },
   "model_aliases": {
     "gemini-4-neon-high":"gemini-4-neon",
@@ -119,18 +124,20 @@ if jq -e '
   .windows[0].services[1].models[0].model == "gemini-4-neon" and
   .windows[0].services[1].models[0].responses == 1 and
   .windows[0].services[1].models[0].api_value == 18.15 and
-  .windows[0].services[1].limit_hits == 1 and
+  .windows[0].services[1].limit_hits == 2 and
   .windows[0].services[1].verdict == "downgrade" and
-  .windows[0].services[2].plan_price == 3.05 and
+  .windows[0].services[2].plan_price == 35.9 and
   .windows[0].services[2].models[0].tokens.input == 1000000 and
-  .windows[0].services[2].models[0].api_value == 12.2 and
+  .windows[0].services[2].models[0].api_value == 52.2 and
   .windows[0].services[2].limit_hits == 1 and
   .windows[0].services[2].verdict == "keep" and
-  .windows[1].services[0].plan_price == 109.68
+  .windows[1].services[0].plan_price == 109.68 and
+  .windows[1].services[2].plan_price == 87.19
 ' "$T/report.json" >/dev/null; then
   pass "windows, proration, aliases, rates, verdicts, and deduplication"
 else
   fail "report values" "JSON assertions failed"
+  jq '.windows | map({key, services: [.services[] | {name, plan_price, responses, models, limit_hits, verdict}]})' "$T/report.json"
 fi
 
 if "$bin" --config "$T/config.json" --now 2026-12-17T12:00:00-08:00 --days 7 > "$T/report.md" &&

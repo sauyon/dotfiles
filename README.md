@@ -124,7 +124,7 @@ where it gates the build instead of being checked after the fact.
 ./tests/orca-cli-skills.sh       # orca-ide/orca are the CLI, the GUI is orca-ide-app, skills match this Orca's manifest; GUI argv flags (ozone, password-store)
 ./tests/hyprland-zen-popup.sh    # drives 9 cases against the live generated hyprland.lua
 ./tests/polkit-agent.sh          # evaluates 5 hosts + a synthetic one, 17 cases
-./tests/ko-panic-host.sh          # fixed root panic units + real polkit-rule logic; bwrap sandbox only
+./tests/ko-panic-host.sh          # fixed units + polkit logic + generated scripts; bwrap + KUBE_PANIC_NFT only
 ./tests/insecure-packages.sh     # 2 cases per host, plus mari's darwin system
 ./tests/gnome-keyring-seal.sh    # builds the script, drives 14 cases with stub tpm2
 ./tests/elephant-reindex.sh      # renders each walker host's unit, plus sd-switch's job type

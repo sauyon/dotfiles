@@ -317,6 +317,9 @@ fujiwara)
       pkgs = flake.homeConfigurations.${host}.pkgs;
     in (import ./../nix/ko-panic-host.nix { inherit pkgs; }).package
   ")
+  # Root owns this permanent GC root, so nix-clean cannot collect the fixed
+  # scripts, rules, or their closure before an emergency start.
+  sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host
   sudo install -Dvm644 "$panic_host_out/ko-panic-host.service" \
     /etc/systemd/system/ko-panic-host.service
   sudo install -Dvm644 "$panic_host_out/ko-panic-host-nopoweroff.service" \

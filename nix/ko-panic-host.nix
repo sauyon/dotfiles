@@ -4,16 +4,24 @@ let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
 
   common = ''
-    set -euo pipefail
-    ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions
-    ${pkgs.nftables}/bin/nft -f ${rules}
+    set -uo pipefail
+    rc=0
+    ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
+    ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
   '';
 
-  poweroffScript = pkgs.writeShellScript "ko-panic-host" ''
+  poweroffScriptText = ''
     ${common}
-    ${pkgs.systemd}/bin/systemctl --no-ask-password poweroff
+    ${pkgs.systemd}/bin/systemctl --no-ask-password poweroff || rc=1
+    exit "$rc"
   '';
-  noPoweroffScript = pkgs.writeShellScript "ko-panic-host-nopoweroff" common;
+  noPoweroffScriptText = ''
+    ${common}
+    exit "$rc"
+  '';
+
+  poweroffScript = pkgs.writeShellScript "ko-panic-host" poweroffScriptText;
+  noPoweroffScript = pkgs.writeShellScript "ko-panic-host-nopoweroff" noPoweroffScriptText;
 
   unit = description: script: pkgs.writeText description ''
     [Unit]
@@ -30,8 +38,12 @@ let
     PrivateDevices=true
     ProtectSystem=strict
     ProtectKernelTunables=true
+    ProtectKernelModules=true
     ProtectControlGroups=true
+    CapabilityBoundingSet=CAP_NET_ADMIN
     RestrictAddressFamilies=AF_UNIX AF_NETLINK
+    SystemCallFilter=@system-service
+    SystemCallErrorNumber=EPERM
   '';
 
   poweroffUnit = unit "ko-panic-host" poweroffScript;
@@ -56,5 +68,5 @@ let
     { name = "panic_host_lockdown.nft"; path = rules; }
   ];
 in {
-  inherit package polkitRule poweroffUnit noPoweroffUnit;
+  inherit package polkitRule poweroffUnit noPoweroffUnit poweroffScriptText noPoweroffScriptText;
 }

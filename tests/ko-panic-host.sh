@@ -46,6 +46,11 @@ assert_contains 'units use private temporary storage' "$module_text" 'PrivateTmp
 assert_contains 'units restrict sockets to D-Bus and netlink' "$module_text" 'RestrictAddressFamilies=AF_UNIX AF_NETLINK'
 assert_not_contains 'nft must not run in a private network namespace' "$module_text" 'PrivateNetwork=true'
 assert_contains 'units protect the system' "$module_text" 'ProtectSystem=strict'
+assert_contains 'units bound capabilities to nft administration' "$module_text" 'CapabilityBoundingSet=CAP_NET_ADMIN'
+assert_contains 'units protect kernel modules' "$module_text" 'ProtectKernelModules=true'
+assert_contains 'units restrict system calls' "$module_text" 'SystemCallFilter=@system-service'
+assert_not_contains 'root scripts never use failure-short-circuiting set -e' "$module_text" 'set -euo pipefail'
+assert_contains 'root scripts return a captured final status' "$module_text" 'exit "$rc"'
 assert_contains 'nft input uses the audited early priority' "$rules_text" 'type filter hook input priority -400; policy drop;'
 assert_contains 'nft output uses the audited early priority' "$rules_text" 'type filter hook output priority -400; policy drop;'
 assert_contains 'nft forwarding drops by default' "$rules_text" 'type filter hook forward priority -400; policy drop;'
@@ -57,7 +62,17 @@ fujiwara)'
 assert_contains 'deploy installs the poweroff unit' "$deploy_text" '/etc/systemd/system/ko-panic-host.service'
 assert_contains 'deploy installs the no-poweroff unit' "$deploy_text" '/etc/systemd/system/ko-panic-host-nopoweroff.service'
 assert_contains 'deploy installs the polkit rule' "$deploy_text" '/etc/polkit-1/rules.d/50-ko-panic-host.rules'
+assert_contains 'deploy pins the package as a root-owned GC root' "$deploy_text" 'sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host'
 assert_not_contains 'deploy never starts the panic unit' "$deploy_text" 'systemctl start ko-panic-host'
+if [ -z "${KUBE_PANIC_NFT:-}" ] || [ ! -r "${KUBE_PANIC_NFT:-}" ]; then
+  printf 'FAIL: KUBE_PANIC_NFT must point at kube ops/panic/panic_host_lockdown.nft\n' >&2
+  exit 1
+fi
+if cmp -s "$ROOT/nix/panic_host_lockdown.nft" "$KUBE_PANIC_NFT"; then
+  ok 'kube and dotfiles nft copies are byte-identical'
+else
+  fail 'kube and dotfiles nft copies drifted'
+fi
 
 awk '
   /polkitRule = pkgs.writeText/ { capture=1; next }
@@ -103,5 +118,79 @@ JS
 PASS=$((PASS + 8))
 PASS=$((PASS + 1))
 
-printf '\n=== ko-panic-host unit/polkit tests: %d passed, %d failed ===\n' "$PASS" "$FAIL"
+printf '=== generated root scripts with absolute fail-closed stubs ===\n'
+mkdir -p "$TMP/systemd/bin" "$TMP/nftables/bin"
+cp "$ROOT/nix/panic_host_lockdown.nft" "$TMP/nftables/panic_host_lockdown.nft"
+cat > "$TMP/generated-stub" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+name="${0##*/}"
+printf '%s %s\n' "$name" "$*" >> "$STUB_GENERATED_LOG"
+[ "${STUB_GENERATED_ALLOW:-0}" = "1" ] || exit 1
+[ "${STUB_GENERATED_FAIL_NAME:-}" != "$name" ] || exit 1
+case "$name" in
+  loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
+  nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
+  systemctl) [ "$*" = '--no-ask-password poweroff' ] || exit 1 ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$TMP/generated-stub"
+for cmd in loginctl systemctl; do ln -s "$TMP/generated-stub" "$TMP/systemd/bin/$cmd"; done
+ln -s "$TMP/generated-stub" "$TMP/nftables/bin/nft"
+export STUB_GENERATED_LOG="$TMP/generated-events.log"
+: > "$STUB_GENERATED_LOG"
+for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl"; do
+  printf '  generated-script guard: %s\n' "$cmd"
+  if "$cmd" >/dev/null 2>&1; then
+    printf 'FAIL: generated-script stub %s succeeded by default\n' "$cmd" >&2
+    exit 1
+  fi
+done
+
+eval_script() {
+  local attr="$1"
+  nix eval --raw --impure --expr "
+    let
+      pkgs = {
+        systemd = \"$TMP/systemd\";
+        nftables = \"$TMP/nftables\";
+        writeText = name: text: if name == \"ko-panic-host.nft\" then \"$TMP/nftables/panic_host_lockdown.nft\" else text;
+        writeShellScript = name: text: text;
+        linkFarm = name: entries: null;
+      };
+      panic = import $MODULE { inherit pkgs; };
+    in panic.$attr
+  "
+}
+for attr in poweroffScriptText noPoweroffScriptText; do
+  printf '#!/usr/bin/env bash\n%s' "$(eval_script "$attr")" > "$TMP/$attr"
+  chmod +x "$TMP/$attr"
+done
+
+STUB_GENERATED_ALLOW=1 "$TMP/poweroffScriptText"
+events="$(cat "$STUB_GENERATED_LOG")"
+assert_contains 'generated poweroff script calls loginctl' "$events" 'loginctl --no-ask-password lock-sessions'
+assert_contains 'generated poweroff script calls nft' "$events" 'nft -f'
+assert_contains 'generated poweroff script calls systemctl poweroff' "$events" 'systemctl --no-ask-password poweroff'
+
+: > "$STUB_GENERATED_LOG"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_GENERATED_FAIL_NAME=loginctl "$TMP/poweroffScriptText" || rc=$?
+if [ "$rc" -eq 1 ]; then ok 'loginctl failure returns non-zero'; else fail 'loginctl failure returned wrong status'; fi
+events="$(cat "$STUB_GENERATED_LOG")"
+assert_contains 'loginctl failure still calls nft' "$events" 'nft -f'
+assert_contains 'loginctl failure still calls poweroff' "$events" 'systemctl --no-ask-password poweroff'
+
+: > "$STUB_GENERATED_LOG"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_GENERATED_FAIL_NAME=nft "$TMP/poweroffScriptText" || rc=$?
+if [ "$rc" -eq 1 ]; then ok 'nft failure returns non-zero'; else fail 'nft failure returned wrong status'; fi
+assert_contains 'nft failure still calls poweroff' "$(cat "$STUB_GENERATED_LOG")" 'systemctl --no-ask-password poweroff'
+
+: > "$STUB_GENERATED_LOG"
+STUB_GENERATED_ALLOW=1 "$TMP/noPoweroffScriptText"
+assert_not_contains 'generated no-poweroff script never calls systemctl poweroff' "$(cat "$STUB_GENERATED_LOG")" 'systemctl'
+
+printf '\n=== ko-panic-host unit/polkit/script tests: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

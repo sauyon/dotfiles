@@ -18,14 +18,12 @@ cache, not a particular hostname. Build/server side lives in the `kube` repo
   *non-trusted* user's `~/.config/nix/nix.conf`. So the cache config must reach
   the **daemon**, i.e. live under `/etc`, not in home-manager. That is why this
   is wired through `system/deploy` (sudo → `/etc`) rather than `home.nix`.
-- **`trusted-users` is `root sauyon`**, as of the `extra-trusted-users` line in
-  `system/nix-conf/nix.custom.conf`. That does *not* move any of the above into
-  home-manager, for two reasons: the grant itself is a restricted setting, so it
-  can only be made from `/etc` (a non-trusted user cannot vote itself trusted),
-  and the daemon is what fetches from the cache, so the token has to be readable
-  by root at a path that exists before any login session does. What the grant
-  buys is a one-off `--option substituters …` from a shell being honoured rather
-  than dropped with a warning.
+- **`trusted-users` is `root` only.** The login account is deliberately *not*
+  a nix trusted-user: trust lets it name any substituter and signing key and
+  turn the sandbox off, which is root over the store. A one-off
+  `--option substituters …` from a shell is therefore dropped with a warning;
+  run it under `sudo` if it is really wanted. `system/deploy` does not add the
+  login back (it used to, via `extra-trusted-users` in `nix.custom.conf`).
 
 ## How it is wired (Linux: utsuho, fujiwara, shiori, chiyari)
 

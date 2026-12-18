@@ -37,6 +37,20 @@ cd "$(dirname "$0")"
 # breaks. ../tests/system-secrets.sh checks the position.
 host=$(uname -n); host=${host%%.*}
 
+# ── raw block devices: refuse if the login can write them ───────────────────
+# Membership in `disk` (or any group a udev rule hands a disk node to with
+# group-write) is root without sudo: write the root filesystem's blocks
+# directly. Checked first, before any sudo, so a deploy never converges a box
+# that is quietly root-equivalent for the login. Fatal, not a warning -- a
+# warning in a 400-line deploy log is a warning nobody reads. ./raw-disk.sh has
+# the why, and the homectl fix for the homed account these hosts use;
+# ../tests/raw-disk-guard.sh drives it with stubs.
+if [[ "$(uname -s)" == Linux ]]; then
+  # shellcheck source=raw-disk.sh
+  . ./raw-disk.sh
+  assert_no_raw_disk_access "$USER" /dev || exit 1
+fi
+
 # ── host packages: converge pacman onto ./packages[.<host>] ──────────────────
 # install-base.sh pacstraps the same list, but that only ever runs on the live
 # ISO, so a package added after a host was built never reaches it.
@@ -325,10 +339,12 @@ sudo systemctl restart systemd-oomd
 # PRIVATE, so the nix daemon needs a read token. Both the config and the token
 # must reach the daemon at the system level: the daemon runs as root, it is the
 # process that fetches from the substituter, and it must have both before any
-# login session exists. The `sauyon` trusted-user grant in nix.custom.conf does
-# not change that -- it only means a restricted setting passed from a shell is
-# honoured rather than ignored, and the grant itself has to be made from /etc
-# because a non-trusted user cannot vote itself trusted.
+# login session exists.
+#
+# Deliberately NOT a nix trusted-user grant for the login account: a trusted
+# user can name any substituter and signing key and turn the sandbox off, i.e.
+# it is root over the store. The daemon trusts root alone; nothing in this
+# script (or nix.custom.conf) adds the login back.
 #
 #   • Determinate Nix auto-`!include`s nix.custom.conf from /etc/nix/nix.conf and
 #     merges /etc/determinate/netrc.custom (via config.json) into its netrc.

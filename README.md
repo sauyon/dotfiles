@@ -114,6 +114,7 @@ where it gates the build instead of being checked after the fact.
 ./tests/ligature-nerd-font.sh    # JetBrainsMono Nerd Font installed, with powerline glyphs and ligatures (calt)
 ./tests/brotli-cve-2026-111497.sh # every node in the profile loads a libbrotlidec with the fix
 ./tests/system-secrets.sh        # sources system/secrets.sh, drives 20 cases
+./tests/raw-disk-guard.sh        # sources system/raw-disk.sh with stub id/stat, drives 18 cases
 ./tests/thermald-setup.sh        # drives 8 cases against system/thermald-setup
 ./tests/ghostty-p10k-prompt.sh   # drives 13 cases against the live zsh config
 ./tests/zsh-compinit-once.sh     # drives 4 cases against the live zsh config

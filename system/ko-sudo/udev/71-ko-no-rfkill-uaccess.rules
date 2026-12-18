@@ -1,0 +1,7 @@
+# Managed by dotfiles system/ko-sudo/ (fujiwara). Runbook:
+# docs/phone-approved-sudo.md.
+#
+# systemd's 70-uaccess.rules gives the seat user rw on /dev/rfkill, i.e. any
+# process running as sauyon can switch the Wi-Fi radio off and force secguard
+# "unreachable". Drop the tag before 73-seat-late.rules applies it.
+SUBSYSTEM=="misc", KERNEL=="rfkill", TAG-="uaccess"

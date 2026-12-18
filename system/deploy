@@ -3,24 +3,61 @@ set -euo pipefail
 
 # Run as your normal user (e.g. `mise run system:deploy`), NOT under sudo.
 #
-# Two phases, ONE sudo. With phone-approved sudo (system/ko-sudo/, fujiwara)
-# every sudo invocation is its own phone push with no timestamp cache, and the
-# ~35 `sudo` calls below would be ~35 pushes -- well past ko-secguard's rate
-# limit of 6 per requester per 10 minutes. So the user phase only records the
-# bits of the caller's environment the root phase needs, then re-execs this
-# same script under a single `sudo` (one approval, showing this script's path).
+# Two phases, ONE sudo, and root never runs this checkout.
 #
-# The root phase still runs everything that needs the user's credentials AS the
-# user: sops decrypts with the user's GCP/WIF credential and nix builds with the
-# user's flake access, via as_user (runuser, a clean env). Root's own commands
-# keep sudo's secure_path. The `sudo` calls below are kept as written: as root
-# they authenticate nothing and just run the command, and they keep this file
-# readable as "these lines are the privileged ones".
+# With phone-approved sudo (system/ko-sudo/, fujiwara) every sudo invocation is
+# its own phone push with no timestamp cache, so the user phase asks once. What
+# it asks to run is NOT this file: this checkout is writable by every agent
+# (and bash reads scripts as it goes), so approving "run system/deploy" would be
+# approving whatever an agent writes into it meanwhile. Instead the one sudo
+# runs KO_DEPLOY_BOOT below -- a short fixed script whose full text, plus the
+# 40-hex commit it deploys, is what the phone shows -- and that script, as
+# root:
+#   1. fetches exactly that commit from the public forge into a fresh
+#      root-owned directory (git verifies every object against the sha);
+#   2. runs the snapshot's system/deploy --root-phase.
+# So the owner approves a commit they can compare with the forge, and nothing
+# an agent changes locally afterwards is read by root. The commit must be
+# pushed first (like hms).
 #
-# Approving this sudo is approving the repo's deploy code as it is on disk
-# right now -- the same trust as before, just asked for once and explicitly.
+# The root phase still runs what needs the user's credentials AS the user
+# (sops decrypts, nix builds) via as_user (runuser, clean env). Anything root
+# then executes from those outputs is checked against the snapshot: the PAM
+# helper must match the sha256 pinned in system/ko-sudo/.
+#
+# Root's own commands keep sudo's secure_path. The `sudo` calls below are kept
+# as written: as root they authenticate nothing and just run the command.
+KO_DEPLOY_BOOT='set -euo pipefail
+sha=$1 envfile=$2
+[[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit" >&2; exit 2; }
+umask 022
+d=$(mktemp -d /var/tmp/ko-deploy.XXXXXXXX)
+trap '"'"'rm -rf -- "$d"'"'"' EXIT
+cd "$d"
+export HOME=/root GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+/usr/bin/git init -q
+/usr/bin/git fetch -q --depth 1 https://forge.ko.ag/sauyon/dotfiles.git "$sha"
+[ "$(/usr/bin/git rev-parse FETCH_HEAD)" = "$sha" ]
+/usr/bin/git -c advice.detachedHead=false checkout -q FETCH_HEAD
+rm -rf .git
+chmod 755 "$d"
+/usr/bin/bash "$d/system/deploy" --root-phase "$envfile" "$sha"'
+
 if [ "$(id -u)" -ne 0 ]; then
   self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  repo="$(cd "$(dirname "$self")/.." && pwd)"
+  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
+    echo "system/deploy: working tree dirty. Root deploys a pushed commit, never this checkout: commit and push first." >&2
+    exit 1
+  fi
+  sha=$(git -C "$repo" rev-parse HEAD)
+  # The raw-disk guard (./raw-disk.sh, below) also runs here, before the one
+  # sudo, so a box that is root-equivalent for the login never even asks.
+  if [[ "$(uname -s)" == Linux ]]; then
+    # shellcheck source=raw-disk.sh
+    . "$(dirname "$self")/raw-disk.sh"
+    assert_no_raw_disk_access "${USER:-$(id -un)}" /dev || exit 1
+  fi
   # Not on argv (the approval prompt shows argv): PATH is long, and the
   # credential override is a path the owner did not ask to see on the phone.
   envfile=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/ko-deploy-env.XXXXXX")
@@ -32,22 +69,28 @@ if [ "$(id -u)" -ne 0 ]; then
       || printf 'GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=%s\n' "$GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
     [ -z "${SKIP_HOST_PACKAGES-}" ] || printf 'SKIP_HOST_PACKAGES=%s\n' "$SKIP_HOST_PACKAGES"
   } > "$envfile"
-  # The raw-disk guard (./raw-disk.sh, below) also runs here, before the one
-  # sudo, so a box that is root-equivalent for the login never even asks.
-  if [[ "$(uname -s)" == Linux ]]; then
-    # shellcheck source=raw-disk.sh
-    . "$(dirname "$self")/raw-disk.sh"
-    assert_no_raw_disk_access "${USER:-$(id -un)}" /dev || { rm -f -- "$envfile"; exit 1; }
-  fi
-  echo "system/deploy: asking for root once for the privileged phase."
-  exec sudo -- "$self" --root-phase "$envfile"
+  echo "system/deploy: asking for root once, to deploy pushed commit $sha"
+  echo "  (compare it with https://forge.ko.ag/sauyon/dotfiles/commit/$sha before approving)."
+  exec sudo -- /usr/bin/bash -c "$KO_DEPLOY_BOOT" ko-deploy "$sha" "$envfile"
 fi
 
 # ── root phase ──────────────────────────────────────────────────────────────
-# Only reachable as `sudo deploy --root-phase <envfile>` from the user phase:
-# a bare root shell running deploy would decrypt with root's (absent) creds.
-if [ "${1-}" != --root-phase ] || [ -z "${2-}" ] || [ -z "${SUDO_USER-}" ] || [ "${SUDO_USER}" = root ]; then
+# Only reachable from KO_DEPLOY_BOOT: `deploy --root-phase <envfile> <sha>`,
+# from a root-owned snapshot. A bare root shell running deploy would decrypt
+# with root's (absent) creds; running the live checkout as root is the thing
+# this design exists to prevent, so both are refused.
+if [ "${1-}" != --root-phase ] || [ -z "${2-}" ] || [ -z "${3-}" ] \
+   || [ -z "${SUDO_USER-}" ] || [ "${SUDO_USER}" = root ]; then
   echo "system/deploy: run as your user (try 'mise run system:deploy'), not root." >&2
+  exit 1
+fi
+deploy_sha=$3
+echo "system/deploy: root phase, snapshot of commit $deploy_sha"
+snap="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$(stat -c %u -- "$snap")" != 0 ] || [ "$(stat -c %u -- "$snap/system")" != 0 ] \
+   || [ "$(stat -c %u -- "$snap/system/deploy")" != 0 ] \
+   || [ $(( 0$(stat -c %a -- "$snap") & 022 )) -ne 0 ] || [ -e "$snap/.git" ]; then
+  echo "system/deploy: root phase must run from the root-owned snapshot KO_DEPLOY_BOOT makes, not a checkout." >&2
   exit 1
 fi
 deploy_user=$SUDO_USER
@@ -523,8 +566,8 @@ sudo systemctl restart nix-daemon
 # ── phone-approved sudo (fujiwara) ───────────────────────────────────────────
 # Replaces `%wheel ALL=(ALL:ALL) NOPASSWD: ALL` with: every sudo rings the
 # owner's phone through ko-secguard (host:sudo) and is verified locally against
-# a pinned ML-DSA-65 key; when that path is down, a hardware-key touch plus the
-# password at the machine. ./ko-sudo.sh carries the order that keeps this from
+# a pinned ML-DSA-65 key; only when secguard is unreachable, and only at a text
+# console, a hardware-key touch plus the password. ./ko-sudo.sh carries the order that keeps this from
 # locking anyone out; ../docs/phone-approved-sudo.md is the runbook.
 #
 # The audit at the end runs whether or not the switch happened, and its failure
@@ -534,13 +577,17 @@ ko_sudo_failed=""
 case "$host" in
 fujiwara)
   sudo install -d -m 0755 -o root -g root /etc/ko-sudo
-  install_secret ../secrets.yaml hostSudoRequestSecret /etc/ko-sudo/request-secret \
-    || echo "system/deploy: hostSudoRequestSecret not installed (see runbook step 3)." >&2
+  # The request secret is generated here, as root, and never leaves the host
+  # except to Railway over the owner's SSH (runbook). It is deliberately NOT
+  # in sops: every agent here can decrypt sops.
+  ko_sudo_ensure_request_secret
   ko_sudo_bin=""
-  if ko_sudo_out=$(as_user nix build --no-link --print-out-paths "$(cd .. && pwd)#ko-sudo-approve"); then
-    ko_sudo_bin="$ko_sudo_out/bin/ko-sudo-approve"
+  if ko_sudo_out=$(as_user nix build --no-link --print-out-paths "$snap#ko-sudo-approve"); then
+    # The store path came from the user side; root trusts it only if its
+    # binary matches the sha256 pinned in this (root-fetched) snapshot.
+    ko_sudo_bin=$(ko_sudo_pinned_copy ko-sudo "$ko_sudo_out/bin/ko-sudo-approve") || ko_sudo_bin=""
   fi
-  if ko_sudo_preflight ko-sudo "$ko_sudo_bin" "$deploy_user"; then
+  if ko_sudo_preflight ko-sudo "$ko_sudo_bin" "$deploy_user" && ko_sudo_selftest ko-sudo; then
     ko_sudo_install_helper ko-sudo "$ko_sudo_bin"
     if ! /usr/local/libexec/ko-sudo-approve check; then
       echo "system/deploy: ko-sudo-approve check failed; PAM and sudoers left as they were." >&2
@@ -548,10 +595,14 @@ fujiwara)
     else
       ko_sudo_install_pam ko-sudo
       ko_sudo_install_sudoers ko-sudo || ko_sudo_failed=1
+      ko_sudo_install_lockdown ko-sudo || ko_sudo_failed=1
+      sudo udevadm control --reload-rules
+      sudo udevadm trigger --subsystem-match=misc --sysname-match=rfkill
     fi
   else
     echo "system/deploy: phone-approved sudo NOT switched on (unmet requirements above); sudo left as it was." >&2
   fi
+  rm -f -- "$ko_sudo_bin"
   ko_sudo_audit_host "$deploy_user" || ko_sudo_failed=1
   ;;
 esac

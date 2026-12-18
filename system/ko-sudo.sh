@@ -7,20 +7,25 @@
 # install and the helper binary are ${VISUDO-visudo}, ${INSTALL-install} and an
 # argument. ./deploy runs these in its root phase, so there is no sudo in here.
 #
-# Order is the lockout argument, so it is spelled out:
-#   1. ko_sudo_preflight   refuses to change anything unless the break-glass
-#                          (pam_u2f module + an enrolled key in a root-owned
-#                          authfile) and the phone path (request secret,
-#                          pinned public key) are both in place.
-#   2. ko_sudo_install_helper + `ko-sudo-approve check`.
-#   3. ko_sudo_install_pam  -- while the old NOPASSWD line still exists, so a
-#                          broken PAM file cannot lock anyone out yet.
-#   4. ko_sudo_install_sudoers -- each file `visudo -cf`'d before it moves,
+# Order is the lockout argument, so it is spelled out (./deploy, fujiwara):
+#   0. ko_sudo_ensure_request_secret  generated as root on the host; never in
+#                          sops (agents can decrypt sops).
+#   1. ko_sudo_pinned_copy the user-built helper is used only if its sha256
+#                          matches the pin in the root-fetched snapshot.
+#   2. ko_sudo_preflight + ko_sudo_selftest  refuse to change anything unless
+#                          the console fallback (pam_u2f + an enrolled key) and
+#                          the phone path (secret accepted by secguard, pinned
+#                          public key) are both in place.
+#   3. ko_sudo_install_helper + `ko-sudo-approve check`.
+#   4. ko_sudo_install_pam  -- while the old NOPASSWD line still exists.
+#   5. ko_sudo_install_sudoers -- each file `visudo -cf`'d before it moves,
 #                          the whole tree `visudo -c`'d after, rolled back on
 #                          failure.
-#   5. ko_sudo_audit_host  fails deploy if any NOPASSWD: ALL (or equivalent)
-#                          is still readable by sudo, or the nix trusted-user
-#                          grant is back.
+#   6. ko_sudo_install_lockdown  polkit (root-only admin, no NetworkManager
+#                          for sauyon) and the rfkill udev rule.
+#   7. ko_sudo_audit_host  fails deploy on any NOPASSWD/SETENV/exempt/timestamp
+#                          regression, a nix trusted-user, a missing polkit
+#                          rule, or a usable root password.
 
 KO_SUDO_MANAGED_D="10-wheel 20-ko-sudo 30-ko-nopasswd"
 
@@ -40,7 +45,7 @@ ko_sudo_preflight() {
     ok=1
   fi
   if [ ! -s "$R/etc/ko-sudo/request-secret" ]; then
-    echo "ko-sudo: $R/etc/ko-sudo/request-secret missing -- add hostSudoRequestSecret to secrets.yaml (runbook step 3)." >&2
+    echo "ko-sudo: $R/etc/ko-sudo/request-secret missing (deploy generates it; see runbook step 2)." >&2
     ok=1
   fi
   local u2f
@@ -183,8 +188,8 @@ ko_sudo_audit_host() {
   files=("$R/etc/sudoers")
   local f
   for f in "$R/etc/sudoers.d"/*; do [ -f "$f" ] && files+=("$f"); done
-  if ! sudoers_no_blanket "${files[@]}"; then
-    echo "ko-sudo: AUDIT FAILED: a sudoers file grants root without authentication (above)." >&2
+  if ! SUDOERS_INCLUDEDIR="$R/etc/sudoers.d" sudoers_host_policy_ok "${files[@]}"; then
+    echo "ko-sudo: AUDIT FAILED: sudoers grants root (or env injection) without a per-command authentication (above)." >&2
     bad=1
   fi
   if grep -Eq '^[[:space:]]*(extra-)?trusted-users[[:space:]]*=.*([[:space:]]|=)('"$user"'|@wheel|\*)([[:space:]]|$)' \
@@ -192,5 +197,95 @@ ko_sudo_audit_host() {
     echo "ko-sudo: AUDIT FAILED: $user is a nix trusted-user (root-equivalent via the daemon)." >&2
     bad=1
   fi
+  # polkit: root is the only admin, and root's password is unusable, so
+  # pkexec/run0/systemd-run/systemctl cannot be answered with sauyon's
+  # password or fingerprint. Also covers `su`.
+  local rule
+  for rule in 10-ko-admin-root-only.rules 11-ko-no-network-control.rules; do
+    if [ ! -f "$R/etc/polkit-1/rules.d/$rule" ]; then
+      echo "ko-sudo: AUDIT FAILED: /etc/polkit-1/rules.d/$rule missing (polkit admin / network control still open to $user)." >&2
+      bad=1
+    fi
+  done
+  local rootpw
+  rootpw=$(awk -F: '$1 == "root" { print $2 }' "$R/etc/shadow" 2>/dev/null)
+  case $rootpw in
+    '!'* | '*'*) ;;
+    *) echo "ko-sudo: AUDIT FAILED: root has a usable (or empty) password; lock it: passwd -l root" >&2; bad=1 ;;
+  esac
   return "$bad"
+}
+
+# ko_sudo_ensure_request_secret: generate /etc/ko-sudo/request-secret as root
+# if absent. Never printed; the runbook copies it to Railway over SSH.
+ko_sudo_ensure_request_secret() {
+  local R f
+  R=$(_ko_root)
+  f="$R/etc/ko-sudo/request-secret"
+  [ -s "$f" ] && return 0
+  ( umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$f.ko-new" ) || return 1
+  chmod 0600 "$f.ko-new"
+  mv -f "$f.ko-new" "$f"
+  echo "ko-sudo: generated $f; copy it to Railway (runbook step 2) before phone sudo can work." >&2
+}
+
+# ko_sudo_pinned_copy <srcdir> <binary>: copy the user-built helper into a
+# root-owned temp file and print its path, only if its sha256 equals
+# <srcdir>/ko-sudo-approve.sha256 (from the root-fetched snapshot).
+ko_sudo_pinned_copy() {
+  local src=$1 bin=$2 want got tmp
+  want=$(tr -d ' \n' < "$src/ko-sudo-approve.sha256" 2>/dev/null)
+  case $want in
+    [0-9a-f]*) [ ${#want} = 64 ] || { echo "ko-sudo: bad pin in $src/ko-sudo-approve.sha256" >&2; return 1; } ;;
+    *) echo "ko-sudo: no pin in $src/ko-sudo-approve.sha256" >&2; return 1 ;;
+  esac
+  tmp=$(mktemp "${TMPDIR:-/tmp}/ko-sudo-approve.XXXXXX") || return 1
+  cp -- "$bin" "$tmp" || { rm -f -- "$tmp"; return 1; }
+  got=$(sha256sum < "$tmp" | cut -d' ' -f1)
+  if [ "$got" != "$want" ]; then
+    echo "ko-sudo: helper binary sha256 $got does not match the pin $want; refusing it." >&2
+    rm -f -- "$tmp"
+    return 1
+  fi
+  chmod 0755 "$tmp"
+  printf '%s\n' "$tmp"
+}
+
+# ko_sudo_selftest <srcdir>: one authenticated call to secguard with the
+# request secret before anything is switched. 404 for an unknown session id
+# means the secret is accepted; 401 means Railway has a different (or no)
+# secret, which would make every sudo fail outright. ${CURL-curl} seam; the
+# secret goes in a header file, never on argv.
+ko_sudo_selftest() {
+  local src=$1 R url code hdr
+  R=$(_ko_root)
+  url=$(sed -n 's/^ *"secguard_url": *"\([^"]*\)".*/\1/p' "$src/config.json")
+  hdr=$(mktemp) || return 1
+  ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$R/etc/ko-sudo/request-secret")" > "$hdr" )
+  code=$(${CURL-curl} -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$hdr" \
+    "$url/v1/auth/status/auth_000000000000000000000000" 2>/dev/null) || code=000
+  rm -f -- "$hdr"
+  case $code in
+    404) return 0 ;;
+    401) echo "ko-sudo: secguard rejects /etc/ko-sudo/request-secret (401): copy it to Railway first (runbook step 2)." >&2 ;;
+    *) echo "ko-sudo: secguard self-test failed (HTTP $code); not switching sudo while it cannot be reached." >&2 ;;
+  esac
+  return 1
+}
+
+# ko_sudo_install_lockdown <srcdir>: polkit rules (root-only admin, no
+# NetworkManager control for agents) and the rfkill udev rule.
+ko_sudo_install_lockdown() {
+  local src=$1 R f
+  R=$(_ko_root)
+  # Create only if missing: Arch ships rules.d as root:polkitd 0750, and
+  # polkitd must keep reading it.
+  [ -d "$R/etc/polkit-1/rules.d" ] || ${INSTALL-install} -d -m 0750 -o root -g root "$R/etc/polkit-1/rules.d"
+  [ -d "$R/etc/udev/rules.d" ] || ${INSTALL-install} -d -m 0755 -o root -g root "$R/etc/udev/rules.d"
+  for f in "$src"/polkit/*.rules; do
+    ${INSTALL-install} -m 0644 -o root -g root "$f" "$R/etc/polkit-1/rules.d/${f##*/}"
+  done
+  for f in "$src"/udev/*.rules; do
+    ${INSTALL-install} -m 0644 -o root -g root "$f" "$R/etc/udev/rules.d/${f##*/}"
+  done
 }

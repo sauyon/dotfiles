@@ -13,9 +13,17 @@
 ##   30-ko-nopasswd  the only commands that skip authentication: fixed paths,
 ##                   fixed arguments, no shells/editors/interpreters.
 ## Authentication itself is /etc/pam.d/sudo: phone approval via ko-secguard
-## (ko-sudo-approve), else hardware key + password at the machine.
+## (ko-sudo-approve); hardware key + password only at a text console and
+## only when secguard is unreachable.
 
 Defaults env_reset
+## Exactly what the phone prompt says the command gets (config.json mirrors
+## env_keep and secure_path): everything else from the caller is dropped,
+## and with NOSETENV on the wheel rule the caller cannot add any (no
+## LD_PRELOAD=, no -E). The `=` form replaces sudo's built-in keep list
+## (which includes PS1/PS2 and friends).
+Defaults env_keep = "TERM"
+Defaults !env_check
 Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/bin"
 Defaults use_pty
 

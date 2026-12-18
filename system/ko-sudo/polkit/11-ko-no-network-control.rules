@@ -1,0 +1,15 @@
+// Managed by dotfiles system/ko-sudo/ (fujiwara). Runbook:
+// docs/phone-approved-sudo.md.
+//
+// Agents run as sauyon. NetworkManager lets an active local session (and
+// group `network`) disable networking, Wi-Fi or a connection with no prompt,
+// which is a way to force secguard "unreachable" on demand. sauyon gets no
+// NetworkManager control at all; the owner uses `sudo nmcli ...` (one phone
+// approval). Sorted before org.freedesktop.NetworkManager.rules, and a NO
+// here ends evaluation.
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0 &&
+        subject.user === "sauyon") {
+        return polkit.Result.NO;
+    }
+});

@@ -11,13 +11,15 @@ auth      [success=done default=ignore]  pam_exec.so quiet stdout seteuid /usr/l
 #
 # 2. Fallback gate. pam_exec reports every non-zero exit the same way, so the
 #    helper leaves a root-only marker for this sudo process ONLY when the phone
-#    path could not complete (secguard unreachable / 5xx / host misconfigured).
+#    path could not complete (secguard unreachable / 5xx / host misconfigured)
+#    AND sudo's terminal is a text console (/dev/tty1..63). The gate then
+#    prints the full command on that console before the touch is asked for.
 #    A deny, an unanswered prompt, a 4xx (refused, rate limited) or a token that
 #    fails verification leaves none, and this requisite line ends the stack:
 #    no key prompt, no password prompt, no faillock count.
 auth      requisite                      pam_exec.so quiet stdout seteuid /usr/local/libexec/ko-sudo-approve fallback-gate
 #
-# 3. Console break-glass: hardware key touch FIRST (requisite, so no touch
+# 3. Console fallback: hardware key touch FIRST (requisite, so no touch
 #    means no password prompt), then the password. authfile is root-owned, so
 #    nobody enrols a key by editing their home. origin/appid fixed to match
 #    enrolment (pamu2fcfg -o pam://fujiwara -i pam://fujiwara).

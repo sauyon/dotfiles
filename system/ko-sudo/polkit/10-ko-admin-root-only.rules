@@ -1,0 +1,17 @@
+// Managed by dotfiles system/ko-sudo/ (fujiwara). Runbook:
+// docs/phone-approved-sudo.md.
+//
+// polkit's stock admin identity is unix-group:wheel, so every auth_admin
+// action (pkexec, run0, systemd-run, systemctl start/stop, machinectl shell
+// root@, udisks, ...) used to be root for anyone holding sauyon's password,
+// or a finger on the reader (/etc/pam.d/polkit-1 has pam_fprintd sufficient).
+// That bypassed the phone entirely. Root is now the only admin, and root's
+// password is locked (system/ko-sudo.sh audits both), so auth_admin cannot be
+// satisfied at all: privileged work goes through phone-approved sudo.
+//
+// addRule() decisions still come first, so explicit grants such as
+// 50-ko-panic-host.rules (start two fixed units) keep working, and auth_self
+// actions (Bitwarden's unlock) are untouched.
+polkit.addAdminRule(function(action, subject) {
+    return ["unix-user:0"];
+});

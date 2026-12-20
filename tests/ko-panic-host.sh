@@ -39,6 +39,8 @@ deploy_text="$(cat "$DEPLOY")"
 assert_contains 'both fixed unit names are present' "$module_text" 'ko-panic-host-nopoweroff.service'
 assert_contains 'units are oneshot' "$module_text" 'Type=oneshot'
 assert_contains 'units run as root' "$module_text" 'User=root'
+assert_contains 'deadline units have a fixed timeout' "$module_text" 'TimeoutStartSec=${toString (deadlineSeconds + 15)}'
+assert_contains 'poweroff bypasses logind inhibitors' "$module_text" '--job-mode=replace-irreversibly start poweroff.target'
 assert_contains 'unit ExecStart uses the generated script' "$module_text" 'ExecStart=${script}'
 assert_contains 'units prevent new privileges' "$module_text" 'NoNewPrivileges=true'
 assert_contains 'units hide home contents' "$module_text" 'ProtectHome=tmpfs'
@@ -59,8 +61,10 @@ assert_contains 'loopback output survives' "$rules_text" 'oifname "lo" accept'
 assert_not_contains 'units are not enabled at boot' "$module_text" 'WantedBy='
 assert_contains 'deploy gates installation to fujiwara' "$deploy_text" 'case "$host" in
 fujiwara)'
-assert_contains 'deploy installs the poweroff unit' "$deploy_text" '/etc/systemd/system/ko-panic-host.service'
-assert_contains 'deploy installs the no-poweroff unit' "$deploy_text" '/etc/systemd/system/ko-panic-host-nopoweroff.service'
+assert_contains 'deploy installs each fixed unit by name' "$deploy_text" '"/etc/systemd/system/$unit"'
+assert_contains 'deploy includes the no-poweroff unit in the install loop' "$deploy_text" 'ko-panic-host-nopoweroff.service'
+assert_contains 'deploy installs both deadline units' "$deploy_text" 'ko-panic-host-deadline-nopoweroff.service'
+assert_contains 'deploy pins an out-link atomically with the build' "$deploy_text" 'nix build --out-link "$panic_host_stage/result"'
 assert_contains 'deploy installs the polkit rule' "$deploy_text" '/etc/polkit-1/rules.d/50-ko-panic-host.rules'
 assert_contains 'deploy pins the package as a root-owned GC root' "$deploy_text" 'sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host'
 assert_not_contains 'deploy never starts the panic unit' "$deploy_text" 'systemctl start ko-panic-host'
@@ -95,7 +99,7 @@ const sandbox = {
 vm.runInNewContext(source, sandbox);
 if (typeof registered !== 'function') throw new Error('polkit.addRule did not register a function');
 
-const units = ['ko-panic-host.service', 'ko-panic-host-nopoweroff.service'];
+const units = ['ko-panic-host.service', 'ko-panic-host-nopoweroff.service', 'ko-panic-host-deadline.service', 'ko-panic-host-deadline-nopoweroff.service'];
 let checks = 0;
 function decision({actionId = 'org.freedesktop.systemd1.manage-units', user = 'sauyon', verb = 'start', unit = units[0]} = {}) {
   const action = { id: actionId, lookup(key) { return {verb, unit}[key]; } };
@@ -115,7 +119,7 @@ expect('falls through for another unit', decision({unit: 'orca-serve.service'}),
 expect('falls through for a prefixed unit', decision({unit: 'ko-panic-host.service.d'}), undefined);
 console.log(`  ok   polkit logic executed ${checks} allow/fall-through cases`);
 JS
-PASS=$((PASS + 8))
+PASS=$((PASS + 10))
 PASS=$((PASS + 1))
 
 printf '=== generated root scripts with absolute fail-closed stubs ===\n'
@@ -131,7 +135,7 @@ printf '%s %s\n' "$name" "$*" >> "$STUB_GENERATED_LOG"
 case "$name" in
   loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
   nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
-  systemctl) [ "$*" = '--no-ask-password poweroff' ] || exit 1 ;;
+  systemctl) [ "$*" = '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target' ] || exit 1 ;;
   *) exit 1 ;;
 esac
 SH
@@ -159,11 +163,11 @@ eval_script() {
         writeShellScript = name: text: text;
         linkFarm = name: entries: null;
       };
-      panic = import $MODULE { inherit pkgs; };
+      panic = import $MODULE { inherit pkgs; deadlineSeconds = 1; finishedFile = \"$TMP/ko-panic-host-finished\"; };
     in panic.$attr
   "
 }
-for attr in poweroffScriptText noPoweroffScriptText; do
+for attr in poweroffScriptText noPoweroffScriptText deadlineScriptText noPoweroffDeadlineScriptText; do
   printf '#!/usr/bin/env bash\n%s' "$(eval_script "$attr")" > "$TMP/$attr"
   chmod +x "$TMP/$attr"
 done
@@ -172,7 +176,7 @@ STUB_GENERATED_ALLOW=1 "$TMP/poweroffScriptText"
 events="$(cat "$STUB_GENERATED_LOG")"
 assert_contains 'generated poweroff script calls loginctl' "$events" 'loginctl --no-ask-password lock-sessions'
 assert_contains 'generated poweroff script calls nft' "$events" 'nft -f'
-assert_contains 'generated poweroff script calls systemctl poweroff' "$events" 'systemctl --no-ask-password poweroff'
+assert_contains 'generated poweroff script calls systemctl poweroff' "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target'
 
 : > "$STUB_GENERATED_LOG"
 rc=0
@@ -180,17 +184,35 @@ STUB_GENERATED_ALLOW=1 STUB_GENERATED_FAIL_NAME=loginctl "$TMP/poweroffScriptTex
 if [ "$rc" -eq 1 ]; then ok 'loginctl failure returns non-zero'; else fail 'loginctl failure returned wrong status'; fi
 events="$(cat "$STUB_GENERATED_LOG")"
 assert_contains 'loginctl failure still calls nft' "$events" 'nft -f'
-assert_contains 'loginctl failure still calls poweroff' "$events" 'systemctl --no-ask-password poweroff'
+assert_contains 'loginctl failure still calls poweroff' "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target'
 
 : > "$STUB_GENERATED_LOG"
 rc=0
 STUB_GENERATED_ALLOW=1 STUB_GENERATED_FAIL_NAME=nft "$TMP/poweroffScriptText" || rc=$?
 if [ "$rc" -eq 1 ]; then ok 'nft failure returns non-zero'; else fail 'nft failure returned wrong status'; fi
-assert_contains 'nft failure still calls poweroff' "$(cat "$STUB_GENERATED_LOG")" 'systemctl --no-ask-password poweroff'
+assert_contains 'nft failure still calls poweroff' "$(cat "$STUB_GENERATED_LOG")" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target'
 
 : > "$STUB_GENERATED_LOG"
 STUB_GENERATED_ALLOW=1 "$TMP/noPoweroffScriptText"
 assert_not_contains 'generated no-poweroff script never calls systemctl poweroff' "$(cat "$STUB_GENERATED_LOG")" 'systemctl'
+
+: > "$STUB_GENERATED_LOG"
+start=$SECONDS
+STUB_GENERATED_ALLOW=1 "$TMP/deadlineScriptText"
+assert_contains 'stalled/missing user service still reaches poweroff.target at the deadline' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
+elapsed=$((SECONDS - start))
+if [ "$elapsed" -ge 1 ]; then ok 'missing completion marker cannot stall the fixed deadline'; else fail 'deadline fired before its fixed delay'; fi
+
+: > "$STUB_GENERATED_LOG"
+printf 'finished\n' > "$TMP/ko-panic-host-finished"
+STUB_GENERATED_ALLOW=1 "$TMP/deadlineScriptText"
+assert_contains 'completed user side powers off before the deadline' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
+assert_contains 'early completion still attempts loginctl before poweroff' "$(cat "$STUB_GENERATED_LOG")" 'loginctl --no-ask-password lock-sessions'
+assert_contains 'early completion still attempts nft before poweroff' "$(cat "$STUB_GENERATED_LOG")" 'nft -f'
+
+: > "$STUB_GENERATED_LOG"
+STUB_GENERATED_ALLOW=1 "$TMP/noPoweroffDeadlineScriptText"
+assert_not_contains 'deadline no-poweroff variant never starts poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'poweroff.target'
 
 printf '\n=== ko-panic-host unit/polkit/script tests: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

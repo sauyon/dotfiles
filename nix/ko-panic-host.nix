@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", ... }:
 
 let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
@@ -6,22 +6,38 @@ let
   common = ''
     set -uo pipefail
     rc=0
-    ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
     ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
+    ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
+  '';
+  poweroffAction = ''
+    ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target || rc=1
   '';
 
   poweroffScriptText = ''
     ${common}
-    ${pkgs.systemd}/bin/systemctl --no-ask-password poweroff || rc=1
+    ${poweroffAction}
     exit "$rc"
   '';
   noPoweroffScriptText = ''
     ${common}
     exit "$rc"
   '';
+  deadlineScriptText = ''
+    ${common}
+    deadline=$((SECONDS + ${toString deadlineSeconds}))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      [ -f ${finishedFile} ] && break
+      sleep 1
+    done
+    ${poweroffAction}
+    exit "$rc"
+  '';
+  noPoweroffDeadlineScriptText = noPoweroffScriptText;
 
   poweroffScript = pkgs.writeShellScript "ko-panic-host" poweroffScriptText;
   noPoweroffScript = pkgs.writeShellScript "ko-panic-host-nopoweroff" noPoweroffScriptText;
+  deadlineScript = pkgs.writeShellScript "ko-panic-host-deadline" deadlineScriptText;
+  noPoweroffDeadlineScript = pkgs.writeShellScript "ko-panic-host-deadline-nopoweroff" noPoweroffDeadlineScriptText;
 
   unit = description: script: pkgs.writeText description ''
     [Unit]
@@ -32,6 +48,7 @@ let
     Type=oneshot
     User=root
     ExecStart=${script}
+    TimeoutStartSec=${toString (deadlineSeconds + 15)}
     NoNewPrivileges=true
     ProtectHome=tmpfs
     PrivateTmp=true
@@ -44,10 +61,14 @@ let
     RestrictAddressFamilies=AF_UNIX AF_NETLINK
     SystemCallFilter=@system-service
     SystemCallErrorNumber=EPERM
+    StandardOutput=journal
+    StandardError=journal
   '';
 
   poweroffUnit = unit "ko-panic-host" poweroffScript;
   noPoweroffUnit = unit "ko-panic-host-nopoweroff" noPoweroffScript;
+  deadlineUnit = unit "ko-panic-host-deadline" deadlineScript;
+  noPoweroffDeadlineUnit = unit "ko-panic-host-deadline-nopoweroff" noPoweroffDeadlineScript;
 
   polkitRule = pkgs.writeText "50-ko-panic-host.rules" ''
     polkit.addRule(function(action, subject) {
@@ -55,7 +76,9 @@ let
           subject.user == "sauyon" &&
           action.lookup("verb") == "start" &&
           (action.lookup("unit") == "ko-panic-host.service" ||
-           action.lookup("unit") == "ko-panic-host-nopoweroff.service")) {
+           action.lookup("unit") == "ko-panic-host-nopoweroff.service" ||
+           action.lookup("unit") == "ko-panic-host-deadline.service" ||
+           action.lookup("unit") == "ko-panic-host-deadline-nopoweroff.service")) {
         return polkit.Result.YES;
       }
     });
@@ -64,9 +87,12 @@ let
   package = pkgs.linkFarm "ko-panic-host" [
     { name = "ko-panic-host.service"; path = poweroffUnit; }
     { name = "ko-panic-host-nopoweroff.service"; path = noPoweroffUnit; }
+    { name = "ko-panic-host-deadline.service"; path = deadlineUnit; }
+    { name = "ko-panic-host-deadline-nopoweroff.service"; path = noPoweroffDeadlineUnit; }
     { name = "50-ko-panic-host.rules"; path = polkitRule; }
     { name = "panic_host_lockdown.nft"; path = rules; }
   ];
 in {
-  inherit package polkitRule poweroffUnit noPoweroffUnit poweroffScriptText noPoweroffScriptText;
+  inherit package polkitRule poweroffUnit noPoweroffUnit deadlineUnit noPoweroffDeadlineUnit;
+  inherit poweroffScriptText noPoweroffScriptText deadlineScriptText noPoweroffDeadlineScriptText;
 }

@@ -139,6 +139,7 @@ cmd="${*: -1}"
 printf '%s\n--\n' "$cmd" >> "$STUB/ssh.log"
 case "$cmd" in
   *'ko-auth request --target gcp --scope gcp:admin'*) exit "${STUB_REQUEST_RC:-0}" ;;
+  *'gcloud auth revoke --all'*) exit "${STUB_OWNER_REVOKE_RC:-0}" ;;
   *'mktemp -d'*) mkdir -p "$STUB/remote"; echo "$STUB/remote" ;;
 esac
 exit 0
@@ -160,7 +161,7 @@ run_stub() {
   local flags=()
   [ "$mode" = owner ] && flags=(--owner-login)
   : > "$stub/ssh.log"; : > "$stub/scp.log"
-  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$rc" \
+  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$rc" STUB_OWNER_REVOKE_RC="${STUB_OWNER_REVOKE_RC:-0}" \
     KO_ADMIN_HOST=admin.invalid KO_WIF_AUDIENCE=aud.invalid KO_WIF_SUB=device:stub \
     bash "$stub/repo/install/wif/revoke-kid.sh" "${flags[@]}" kidA > "$stub/out" 2>&1
 }
@@ -211,11 +212,11 @@ else
   else
     ok "owner-login fallback does not request the panic-held gcp:admin scope"
   fi
-  owner_order=$(grep -oE 'gcloud auth login --no-launch-browser|gcloud storage cp|ko-auth device-jwks-changed' "$stub/ssh.log" | tr '\n' '|')
-  if [ "$owner_order" = 'gcloud auth login --no-launch-browser|gcloud storage cp|ko-auth device-jwks-changed|' ]; then
-    ok "owner fallback performs a fresh scratch login, uploads, then sends sec-critical"
+  owner_order=$(grep -oE 'gcloud auth login --no-launch-browser|gcloud storage cp|ko-auth device-jwks-changed|gcloud auth revoke --all' "$stub/ssh.log" | tr '\n' '|')
+  if [ "$owner_order" = 'gcloud auth login --no-launch-browser|gcloud storage cp|ko-auth device-jwks-changed|gcloud auth revoke --all|' ]; then
+    ok "owner fallback logs in, uploads, alerts, then revokes owner OAuth before any timing loop"
   else
-    bad "owner fallback login/upload/alert order is wrong (saw: $owner_order)"
+    bad "owner fallback login/upload/alert/revoke order is wrong (saw: $owner_order)"
   fi
   owner_upload=$(awk '/gcloud storage cp/' RS='\n--\n' "$stub/ssh.log")
   if grep -q "CLOUDSDK_CONFIG='$stub/remote'/gcloud" <<<"$owner_upload" \
@@ -225,6 +226,20 @@ else
     bad "owner fallback does not isolate its login"$'\n'"$owner_upload"
   fi
 fi
+
+STUB_OWNER_REVOKE_RC=1
+export STUB_OWNER_REVOKE_RC
+if run_stub 0 owner; then
+  bad "a failed owner OAuth revoke fails the script"
+else
+  if grep -q 'gcloud auth revoke --all' "$stub/ssh.log" \
+     && grep -q 'could not revoke/delete' "$stub/out"; then
+    ok "owner revoke failure is loud and retried on the EXIT path"
+  else
+    bad "owner revoke failure was not attempted and reported on every exit"$'\n'"$(cat "$stub/out")"
+  fi
+fi
+unset STUB_OWNER_REVOKE_RC
 
 echo
 if [ "$fails" = 0 ]; then echo "$n checks, all good"; else echo "$n checks, $fails failed"; fi

@@ -24,6 +24,9 @@
 # with a scratch CLOUDSDK_CONFIG, so it has nothing to fall back to, and the
 # credential file (KO_ADMIN_GCP_CRED, default ~/.config/ko-auth/gcp-admin.json
 # on the admin host) holds no secret, only the `ko-auth gcp-exec` command.
+# The normal path uses no personal login. The explicit --owner-login fallback
+# revokes its owner OAuth credentials immediately after the write attempt and
+# again on every exit path, before any timing loop or scratch cleanup finishes.
 #
 # This is the step that makes a key migration a migration. Publishing a new key
 # ADDS an identity; nothing is taken away until its predecessor's kid leaves the
@@ -238,12 +241,34 @@ rd=$("${SSH[@]}" "$admin" 'mktemp -d ~/.jwks-publish.XXXXXX') \
 # form had to %q the remote path into a double-quoted word inside a double-quoted
 # trap -- and bash would then eat the escapes before ssh saw them, so a $ or a
 # backtick in the admin's $HOME became remote shell injection.
+owner_login_active=0
+owner_revoked=0
+revoke_owner_login() {
+  [ "$owner_login_active" -eq 1 ] && [ "$owner_revoked" -eq 0 ] || return 0
+  local rc=0
+  "${SSH[@]}" "$admin" "$admin_env
+    export CLOUDSDK_CONFIG=${rd@Q}/gcloud
+    unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_APPLICATION_CREDENTIALS GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES
+    nix shell nixpkgs#google-cloud-sdk -c gcloud auth revoke --all" >/dev/null 2>&1 || rc=1
+  "${SSH[@]}" "$admin" "rm -rf ${rd@Q}/gcloud" >/dev/null 2>&1 || rc=1
+  if [ "$rc" -ne 0 ]; then
+    echo "could not revoke/delete the owner's scratch gcloud credentials on $admin" >&2
+    return 1
+  fi
+  owner_revoked=1
+  return 0
+}
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
+  local status=$?
   end_admin_session
+  revoke_owner_login || status=1
   rm -rf "$work"
-  [ -n "${rd:-}" ] && "${SSH[@]}" "$admin" "rm -rf ${rd@Q}" >/dev/null 2>&1
-  return 0
+  if [ -n "${rd:-}" ] && ! "${SSH[@]}" "$admin" "rm -rf ${rd@Q}" >/dev/null 2>&1; then
+    echo "could not delete the remote publish scratch directory on $admin" >&2
+    status=1
+  fi
+  return "$status"
 }
 trap cleanup EXIT
 scp -q -o BatchMode=yes -o ConnectTimeout=10 "$work/after.json" "$admin:$rd/jwks.json" \
@@ -252,6 +277,7 @@ scp -q -o BatchMode=yes -o ConnectTimeout=10 "$work/after.json" "$admin:$rd/jwks
 # login and use only the gcp:admin override. --owner-login instead creates a
 # fresh owner login in that same scratch dir, never the host's default config.
 if [ "$owner_login" -eq 1 ]; then
+  owner_login_active=1
   "${SSH[@]}" "$admin" "$admin_env
     export CLOUDSDK_CONFIG=${rd@Q}/gcloud
     unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_APPLICATION_CREDENTIALS GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES
@@ -276,6 +302,9 @@ fi
 # preferable to silently treating an uncertain upload as an unalerted write.
 audit_rc=0
 audit_jwks || audit_rc=$?
+# Owner OAuth must not remain usable during the timing loop or on any failure
+# path. Revoke it now; the EXIT trap repeats this if the upload/audit failed.
+revoke_owner_login || exit 1
 if [ "$upload_rc" -ne 0 ]; then
   echo "the upload reported failure; post-write check/alert status=$audit_rc. What the bucket serves NOW:" >&2
   echo "  $(published)" >&2

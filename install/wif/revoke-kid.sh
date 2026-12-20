@@ -26,7 +26,9 @@
 # on the admin host) holds no secret, only the `ko-auth gcp-exec` command.
 # The normal path uses no personal login. The explicit --owner-login fallback
 # revokes its owner OAuth credentials immediately after the write attempt and
-# again on every exit path, before any timing loop or scratch cleanup finishes.
+# retries on every exit path, before any timing loop. Only a successful server
+# revocation permits secure scratch deletion; failure retains the mode-protected
+# credential for a real retry and leaves the incident explicitly unresolved.
 #
 # This is the step that makes a key migration a migration. Publishing a new key
 # ADDS an identity; nothing is taken away until its predecessor's kid leaves the
@@ -243,31 +245,47 @@ rd=$("${SSH[@]}" "$admin" 'mktemp -d ~/.jwks-publish.XXXXXX') \
 # backtick in the admin's $HOME became remote shell injection.
 owner_login_active=0
 owner_revoked=0
+owner_files_deleted=0
+delete_remote_scratch() {
+  [ -n "${rd:-}" ] && [ "$owner_files_deleted" -eq 0 ] || return 0
+  if [ "$owner_login_active" -eq 1 ] && [ "$owner_revoked" -eq 0 ]; then
+    echo "OWNER REVOCATION UNRESOLVED: retaining the mode-protected credential and scratch directory $rd on $admin for retry" >&2
+    return 1
+  fi
+  if ! "${SSH[@]}" "$admin" "set -e
+    if [ -d ${rd@Q} ]; then
+      find ${rd@Q} -type f -exec shred -u -- {} +
+      find ${rd@Q} -depth -type d -exec rmdir -- {} +
+    fi" >/dev/null 2>&1; then
+    echo "could not shred/delete the remote publish scratch directory on $admin" >&2
+    return 1
+  fi
+  owner_files_deleted=1
+  return 0
+}
 revoke_owner_login() {
   [ "$owner_login_active" -eq 1 ] && [ "$owner_revoked" -eq 0 ] || return 0
-  local rc=0
-  "${SSH[@]}" "$admin" "$admin_env
+  if ! "${SSH[@]}" "$admin" "$admin_env
     export CLOUDSDK_CONFIG=${rd@Q}/gcloud
     unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_APPLICATION_CREDENTIALS GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES
-    nix shell nixpkgs#google-cloud-sdk -c gcloud auth revoke --all" >/dev/null 2>&1 || rc=1
-  "${SSH[@]}" "$admin" "rm -rf ${rd@Q}/gcloud" >/dev/null 2>&1 || rc=1
-  if [ "$rc" -ne 0 ]; then
-    echo "could not revoke/delete the owner's scratch gcloud credentials on $admin" >&2
+    nix shell nixpkgs#google-cloud-sdk -c gcloud auth revoke --all" >/dev/null 2>&1; then
+    echo "could not revoke/delete the owner's scratch gcloud credentials on $admin; OWNER REVOCATION UNRESOLVED, credential retained for retry" >&2
     return 1
   fi
   owner_revoked=1
-  return 0
+  delete_remote_scratch
 }
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
   local status=$?
   end_admin_session
   revoke_owner_login || status=1
-  rm -rf "$work"
-  if [ -n "${rd:-}" ] && ! "${SSH[@]}" "$admin" "rm -rf ${rd@Q}" >/dev/null 2>&1; then
-    echo "could not delete the remote publish scratch directory on $admin" >&2
+  if [ "$owner_login_active" -eq 0 ] || [ "$owner_revoked" -eq 1 ]; then
+    delete_remote_scratch || status=1
+  else
     status=1
   fi
+  rm -rf "$work"
   return "$status"
 }
 trap cleanup EXIT

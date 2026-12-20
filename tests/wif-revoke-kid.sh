@@ -137,10 +137,42 @@ cat > "$stub/bin/ssh" <<'SSH'
 #!/usr/bin/env bash
 cmd="${*: -1}"
 printf '%s\n--\n' "$cmd" >> "$STUB/ssh.log"
+maybe_block() {
+  local phase=$1
+  if [ "${STUB_BLOCK_PHASE:-}" = "$phase" ] && [ ! -e "$STUB/$phase.blocked" ]; then
+    : > "$STUB/$phase.blocked"
+    : > "$STUB/$phase.entered"
+    sleep 300
+  fi
+}
 case "$cmd" in
   *'ko-auth request --target gcp --scope gcp:admin'*) exit "${STUB_REQUEST_RC:-0}" ;;
-  *'gcloud auth revoke --all'*) exit "${STUB_OWNER_REVOKE_RC:-0}" ;;
-  *'mktemp -d'*) mkdir -p "$STUB/remote"; echo "$STUB/remote" ;;
+  *'gcloud auth login --no-launch-browser'*)
+    mkdir -p "$STUB/remote/gcloud"
+    chmod 700 "$STUB/remote" "$STUB/remote/gcloud"
+    printf 'owner-refresh-token\n' > "$STUB/remote/gcloud/credentials.db"
+    chmod 600 "$STUB/remote/gcloud/credentials.db"
+    maybe_block login
+    ;;
+  *'gcloud storage cp'*) maybe_block upload ;;
+  *'gcloud auth revoke --all'*)
+    maybe_block revoke
+    [ -f "$STUB/remote/gcloud/credentials.db" ] || exit 1
+    attempt=0
+    [ ! -f "$STUB/revoke-attempt" ] || attempt=$(cat "$STUB/revoke-attempt")
+    attempt=$((attempt + 1))
+    printf '%s\n' "$attempt" > "$STUB/revoke-attempt"
+    if [ "${STUB_OWNER_REVOKE_RC:-0}" != 0 ]; then exit "$STUB_OWNER_REVOKE_RC"; fi
+    if [ "${STUB_OWNER_REVOKE_FAIL_FIRST:-0}" = 1 ] && [ "$attempt" = 1 ]; then exit 1; fi
+    printf 'revoked\n' > "$STUB/server-owner-grant"
+    ;;
+  *'-type f -exec shred -u -- {} +'*)
+    find "$STUB/remote" -type f -exec shred -u -- {} + || exit 1
+    find "$STUB/remote" -depth -type d -exec rmdir -- {} + || exit 1
+    ;;
+  *'rm -rf '*'/gcloud'*) rm -rf "$STUB/remote/gcloud" ;;
+  *'rm -rf '*) rm -rf "$STUB/remote" ;;
+  *'mktemp -d'*) mkdir -p "$STUB/remote"; chmod 700 "$STUB/remote"; echo "$STUB/remote" ;;
 esac
 exit 0
 SSH
@@ -161,7 +193,11 @@ run_stub() {
   local flags=()
   [ "$mode" = owner ] && flags=(--owner-login)
   : > "$stub/ssh.log"; : > "$stub/scp.log"
-  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$rc" STUB_OWNER_REVOKE_RC="${STUB_OWNER_REVOKE_RC:-0}" \
+  rm -f "$stub/revoke-attempt" "$stub/server-owner-grant" "$stub"/*.blocked "$stub"/*.entered
+  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$rc" \
+    STUB_OWNER_REVOKE_RC="${STUB_OWNER_REVOKE_RC:-0}" \
+    STUB_OWNER_REVOKE_FAIL_FIRST="${STUB_OWNER_REVOKE_FAIL_FIRST:-0}" \
+    STUB_BLOCK_PHASE="${STUB_BLOCK_PHASE:-}" \
     KO_ADMIN_HOST=admin.invalid KO_WIF_AUDIENCE=aud.invalid KO_WIF_SUB=device:stub \
     bash "$stub/repo/install/wif/revoke-kid.sh" "${flags[@]}" kidA > "$stub/out" 2>&1
 }
@@ -239,7 +275,78 @@ else
     bad "owner revoke failure was not attempted and reported on every exit"$'\n'"$(cat "$stub/out")"
   fi
 fi
+if [ "$(cat "$stub/revoke-attempt" 2>/dev/null)" = 2 ] \
+   && [ -f "$stub/remote/gcloud/credentials.db" ] \
+   && [ "$(stat -c '%a' "$stub/remote/gcloud")" = 700 ] \
+   && [ "$(stat -c '%a' "$stub/remote/gcloud/credentials.db")" = 600 ] \
+   && [ "$(cat "$stub/remote/gcloud/credentials.db")" = owner-refresh-token ] \
+   && [ ! -e "$stub/server-owner-grant" ] \
+   && ! grep -q 'shred -u' "$stub/ssh.log" \
+   && grep -q 'OWNER REVOCATION UNRESOLVED' "$stub/out"; then
+  ok "permanent revoke failure retains the original 0600 credential, makes no shred attempt, and stays unresolved"
+else
+  bad "permanent revoke failure retains the original 0600 credential, makes no shred attempt, and stays unresolved"$'\n'"$(cat "$stub/out")"
+fi
 unset STUB_OWNER_REVOKE_RC
+
+STUB_OWNER_REVOKE_FAIL_FIRST=1
+export STUB_OWNER_REVOKE_FAIL_FIRST
+if run_stub 0 owner; then
+  bad "a transient first revoke failure still returns the original failing status"
+elif [ "$(cat "$stub/revoke-attempt" 2>/dev/null)" = 2 ] \
+     && [ "$(cat "$stub/server-owner-grant" 2>/dev/null)" = revoked ] \
+     && [ ! -e "$stub/remote/gcloud/credentials.db" ] \
+     && [ ! -d "$stub/remote" ] \
+     && grep -q 'shred -u' "$stub/ssh.log"; then
+  ok "transient revoke failure retries with the intact credential, revokes, then shreds and removes scratch"
+else
+  bad "transient revoke failure retries with the intact credential, revokes, then shreds and removes scratch"$'\n'"$(cat "$stub/out")"
+fi
+unset STUB_OWNER_REVOKE_FAIL_FIRST
+
+revoke_line=$(grep -n 'gcloud auth revoke --all' "$stub/ssh.log" | tail -1 | cut -d: -f1)
+shred_line=$(grep -n 'shred -u' "$stub/ssh.log" | head -1 | cut -d: -f1)
+if [ -n "$revoke_line" ] && [ -n "$shred_line" ] && [ "$revoke_line" -lt "$shred_line" ] \
+   && ! grep -q 'rm -rf.*gcloud\|rm -rf.*/remote' "$stub/ssh.log"; then
+  ok "secret hygiene: remote regular files are shredded only after revocation and directories are never recursively rm'd"
+else
+  bad "secret hygiene: remote regular files are shredded only after revocation and directories are never recursively rm'd"
+fi
+
+run_signal_case() {
+  local phase=$1
+  : > "$stub/ssh.log"; : > "$stub/scp.log"
+  rm -f "$stub/revoke-attempt" "$stub/server-owner-grant" "$stub"/*.blocked "$stub"/*.entered
+  env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC=0 STUB_OWNER_REVOKE_RC=0 \
+    STUB_OWNER_REVOKE_FAIL_FIRST=0 STUB_BLOCK_PHASE="$phase" \
+    KO_ADMIN_HOST=admin.invalid KO_WIF_AUDIENCE=aud.invalid KO_WIF_SUB=device:stub \
+    setsid bash "$stub/repo/install/wif/revoke-kid.sh" --owner-login kidA > "$stub/out" 2>&1 &
+  local pid=$! waited=0
+  while [ ! -e "$stub/$phase.entered" ] && [ "$waited" -lt 200 ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+  if [ ! -e "$stub/$phase.entered" ]; then
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    return 125
+  fi
+  kill -TERM -- "-$pid"
+  wait "$pid"
+}
+
+for signal_phase in login upload revoke; do
+  signal_rc=0
+  run_signal_case "$signal_phase" || signal_rc=$?
+  if [ "$signal_rc" = 143 ] \
+     && [ "$(cat "$stub/server-owner-grant" 2>/dev/null)" = revoked ] \
+     && [ ! -e "$stub/remote/gcloud/credentials.db" ] \
+     && grep -q 'shred -u' "$stub/ssh.log"; then
+    ok "SIGTERM during $signal_phase retries owner revocation and securely cleans scratch"
+  else
+    bad "SIGTERM during $signal_phase retries owner revocation and securely cleans scratch (status=$signal_rc)"$'\n'"$(cat "$stub/out")"
+  fi
+done
 
 echo
 if [ "$fails" = 0 ]; then echo "$n checks, all good"; else echo "$n checks, $fails failed"; fi

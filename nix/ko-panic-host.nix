@@ -26,7 +26,7 @@ let
     ${common}
     deadline=$((SECONDS + ${toString deadlineSeconds}))
     while [ "$SECONDS" -lt "$deadline" ]; do
-      [ -f ${finishedFile} ] && break
+      [ -d ${finishedFile} ] && [ ! -L ${finishedFile} ] && break
       sleep 1
     done
     ${poweroffAction}

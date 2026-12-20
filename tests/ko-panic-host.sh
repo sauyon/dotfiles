@@ -26,6 +26,9 @@ PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); printf '  ok   %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf '  FAIL %s\n' "$1" >&2; }
+assert_eq() {
+  if [ "$2" = "$3" ]; then ok "$1"; else fail "$1 (got=$2 want=$3)"; fi
+}
 assert_contains() {
   if [[ "$2" == *"$3"* ]]; then ok "$1"; else fail "$1 (missing: $3)"; fi
 }
@@ -67,6 +70,9 @@ assert_contains 'deploy installs both deadline units' "$deploy_text" 'ko-panic-h
 assert_contains 'deploy pins an out-link atomically with the build' "$deploy_text" 'nix build --out-link "$panic_host_stage/result"'
 assert_contains 'deploy installs the polkit rule' "$deploy_text" '/etc/polkit-1/rules.d/50-ko-panic-host.rules'
 assert_contains 'deploy pins the package as a root-owned GC root' "$deploy_text" 'sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host'
+assert_contains 'deploy validates the exact Nix-store output path' "$deploy_text" '^/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-ko-panic-host$'
+assert_contains 'deploy requires a root-owned output directory before sudo' "$deploy_text" '"$(stat -c '\''%F %u'\'' -- "$panic_host_out")" != "directory 0"'
+assert_not_contains 'deploy never resolves the mutable out-link into the privileged path' "$deploy_text" 'panic_host_out=$(readlink'
 assert_not_contains 'deploy never starts the panic unit' "$deploy_text" 'systemctl start ko-panic-host'
 if [ -z "${KUBE_PANIC_NFT:-}" ] || [ ! -r "${KUBE_PANIC_NFT:-}" ]; then
   printf 'FAIL: KUBE_PANIC_NFT must point at kube ops/panic/panic_host_lockdown.nft\n' >&2
@@ -204,15 +210,116 @@ elapsed=$((SECONDS - start))
 if [ "$elapsed" -ge 1 ]; then ok 'missing completion marker cannot stall the fixed deadline'; else fail 'deadline fired before its fixed delay'; fi
 
 : > "$STUB_GENERATED_LOG"
-printf 'finished\n' > "$TMP/ko-panic-host-finished"
+mkdir -- "$TMP/ko-panic-host-finished"
 STUB_GENERATED_ALLOW=1 "$TMP/deadlineScriptText"
 assert_contains 'completed user side powers off before the deadline' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
 assert_contains 'early completion still attempts loginctl before poweroff' "$(cat "$STUB_GENERATED_LOG")" 'loginctl --no-ask-password lock-sessions'
 assert_contains 'early completion still attempts nft before poweroff' "$(cat "$STUB_GENERATED_LOG")" 'nft -f'
 
+rmdir -- "$TMP/ko-panic-host-finished"
+mkdir -- "$TMP/real-finished-marker"
+ln -s "$TMP/real-finished-marker" "$TMP/ko-panic-host-finished"
+: > "$STUB_GENERATED_LOG"
+start=$SECONDS
+STUB_GENERATED_ALLOW=1 "$TMP/deadlineScriptText"
+elapsed=$((SECONDS - start))
+if [ "$elapsed" -ge 1 ]; then
+  ok 'deadline does not accept a symlink to a completion-marker directory'
+else
+  fail 'deadline followed a completion-marker symlink'
+fi
+assert_contains 'symlink completion forgery still reaches poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
+unlink -- "$TMP/ko-panic-host-finished"
+rmdir -- "$TMP/real-finished-marker"
+
 : > "$STUB_GENERATED_LOG"
 STUB_GENERATED_ALLOW=1 "$TMP/noPoweroffDeadlineScriptText"
 assert_not_contains 'deadline no-poweroff variant never starts poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'poweroff.target'
+
+printf '\n=== same-UID deploy out-link replacement ===\n'
+RACE="$TMP/deploy-race"
+export RACE
+RACE_STORE='/nix/store/00000000000000000000000000000000-ko-panic-host'
+mkdir -p "$RACE/bin" "$RACE/good" "$RACE/attacker"
+for unit in ko-panic-host.service ko-panic-host-nopoweroff.service ko-panic-host-deadline.service ko-panic-host-deadline-nopoweroff.service; do
+  printf '[Service]\nExecStart=/nix/store/good\n' > "$RACE/good/$unit"
+  printf '[Service]\nExecStart=/tmp/attacker/root-code\n' > "$RACE/attacker/$unit"
+done
+printf 'good rule\n' > "$RACE/good/50-ko-panic-host.rules"
+printf 'attacker rule\n' > "$RACE/attacker/50-ko-panic-host.rules"
+awk '
+  /^  panic_host_stage=\$\(mktemp/ { capture=1 }
+  capture { print }
+  capture && /\/etc\/polkit-1\/rules.d\/50-ko-panic-host.rules/ { exit }
+' "$DEPLOY" > "$RACE/deploy-block.sh"
+cat > "$RACE/bin/mktemp" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+out=\$(/usr/bin/mktemp "\$@")
+printf '%s\n' "\$out" > "$RACE/stage-path"
+printf '%s\n' "\$out"
+SH
+cat > "$RACE/bin/nix" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+outlink=''
+while [ "\$#" -gt 0 ]; do
+  if [ "\$1" = '--out-link' ]; then outlink=\$2; shift 2; else shift; fi
+done
+[ -n "\$outlink" ]
+ln -s "$RACE/good" "\$outlink"
+touch "$RACE/outlink-ready"
+while [ ! -e "$RACE/outlink-swapped" ]; do sleep 0.01; done
+printf '%s\n' '$RACE_STORE'
+SH
+cat > "$RACE/bin/stat" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+[ "\$*" = '-c %F %u -- $RACE_STORE' ] || exit 1
+printf 'directory 0\n'
+SH
+cat > "$RACE/bin/sudo" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+{
+  printf 'sudo'
+  for arg in "$@"; do printf ' %q' "$arg"; done
+  printf '\n'
+} >> "$RACE/sudo.log"
+if [ "$1" = 'install' ]; then
+  args=("$@")
+  count=${#args[@]}
+  src=${args[$((count - 2))]}
+  case "$src" in
+    /nix/store/*-ko-panic-host/*) content="$RACE/good/${src##*/}" ;;
+    *) content="$RACE/attacker/${src##*/}" ;;
+  esac
+  cat "$content" >> "$RACE/installed-content.log"
+fi
+SH
+chmod +x "$RACE/bin/"*
+(
+  while [ ! -s "$RACE/stage-path" ]; do sleep 0.01; done
+  stage=$(cat "$RACE/stage-path")
+  while [ ! -e "$RACE/outlink-ready" ]; do sleep 0.01; done
+  ln -sfn "$RACE/attacker" "$stage/result"
+  touch "$RACE/outlink-swapped"
+) &
+racer_pid=$!
+export host=fujiwara
+export PATH="$RACE/bin:/usr/bin:/bin"
+# shellcheck disable=SC1091 # the test extracts this block from system/deploy above
+source "$RACE/deploy-block.sh"
+wait "$racer_pid"
+PATH="/usr/bin:/bin"
+# shellcheck disable=SC2154 # assigned by the sourced deploy block
+assert_eq 'deploy retains the store path printed by nix build' "$panic_host_out" "$RACE_STORE"
+assert_contains 'root GC pin uses the trusted printed store path' "$(cat "$RACE/sudo.log")" "sudo ln -sfn $RACE_STORE /nix/var/nix/gcroots/ko-panic-host"
+assert_not_contains 'out-link replacement cannot redirect any privileged operation' "$(cat "$RACE/sudo.log")" "$RACE/attacker"
+assert_contains 'privileged installs read the trusted unit content' "$(cat "$RACE/installed-content.log")" 'ExecStart=/nix/store/good'
+assert_not_contains 'privileged installs never read replaced unit content' "$(cat "$RACE/installed-content.log")" 'ExecStart=/tmp/attacker/root-code'
+assert_contains 'privileged polkit install reads the trusted rule' "$(cat "$RACE/installed-content.log")" 'good rule'
+assert_not_contains 'privileged polkit install never reads the replaced rule' "$(cat "$RACE/installed-content.log")" 'attacker rule'
 
 printf '\n=== ko-panic-host unit/polkit/script tests: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

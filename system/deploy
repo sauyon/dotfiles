@@ -320,7 +320,14 @@ fujiwara)
       pkgs = flake.homeConfigurations.${host}.pkgs;
     in (import ./../nix/ko-panic-host.nix { inherit pkgs; }).package
   ")
-  panic_host_out=$(readlink -f "$panic_host_stage/result")
+  if [[ ! "$panic_host_out" =~ ^/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-ko-panic-host$ ]]; then
+    echo "system/deploy: nix build returned an invalid panic-host store path." >&2
+    exit 1
+  fi
+  if [ "$(stat -c '%F %u' -- "$panic_host_out")" != "directory 0" ]; then
+    echo "system/deploy: panic-host closure is not a root-owned Nix-store directory." >&2
+    exit 1
+  fi
   # Root owns this permanent GC root, so nix-clean cannot collect the fixed
   # scripts, rules, or their closure before an emergency start.
   sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host

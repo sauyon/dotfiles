@@ -8,9 +8,11 @@
 #     `narHash`.
 #   * Building `ko-auth` for this host produces a working, statically linked
 #     `bin/ko-auth` whose `--help` exposes all subcommands (`request`,
-#     `gcp-exec`, `kube-exec`, `mail-exec`, `token`, `status`, `revoke`), each
-#     subcommand prints its flag usage (including mail scopes,
-#     `-mail-send-file`, `kube:secrets`, `kube:breakglass`, and `-namespace`),
+#     `gcp-exec`, `gcp-config`, `device-jwks-changed`, `kube-exec`, `mail-exec`,
+#     `token`, `status`, `revoke`), each subcommand prints its flag usage
+#     (including GCP admin/KMS decrypt scopes, mail scopes, `-mail-send-file`,
+#     `kube:secrets`, `kube:breakglass`, and `-namespace`), `gcp-config` emits
+#     keyless external-account JSON without network access,
 #     `kube:secrets` / `--namespace` / `kube:breakglass` validation holds,
 #     `gcp-exec` / `kube-exec` fail closed without a cached session with an
 #     actionable `ko-auth request ... --reason` error, explicit non-empty
@@ -104,7 +106,7 @@ else
   fail "$host" "ko-auth --help exited $help_rc"
 fi
 
-for sub in request gcp-exec kube-exec mail-exec token status revoke; do
+for sub in request gcp-exec gcp-config device-jwks-changed kube-exec mail-exec token status revoke; do
   if grep -Fq "$sub" <<<"$help_out"; then
     pass "$host: --help documents subcommand $sub"
   else
@@ -119,6 +121,47 @@ for sub in request gcp-exec kube-exec mail-exec token status revoke; do
   fi
 done
 
+gcp_exec_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" gcp-exec --help 2>&1 || true)
+for tok in -scope gcp:admin kms:decrypt; do
+  if grep -Fq -- "$tok" <<<"$gcp_exec_help"; then
+    pass "$host: ko-auth gcp-exec --help documents $tok"
+  else
+    fail "$host" "ko-auth gcp-exec --help missing '$tok'"
+  fi
+done
+
+gcp_config_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" gcp-config --help 2>&1 || true)
+for tok in -scope -audience gcp:admin kms:decrypt; do
+  if grep -Fq -- "$tok" <<<"$gcp_config_help"; then
+    pass "$host: ko-auth gcp-config --help documents $tok"
+  else
+    fail "$host" "ko-auth gcp-config --help missing '$tok'"
+  fi
+done
+
+device_jwks_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" device-jwks-changed --help 2>&1 || true)
+for tok in -before-sha256 -before-kids -mode -reason; do
+  if grep -Fq -- "$tok" <<<"$device_jwks_help"; then
+    pass "$host: ko-auth device-jwks-changed --help documents $tok"
+  else
+    fail "$host" "ko-auth device-jwks-changed --help missing '$tok'"
+  fi
+done
+
+for scope in gcp:admin kms:decrypt; do
+  config_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" gcp-config --scope "$scope" \
+    --audience //iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/ko-auth/providers/secguard 2>&1)
+  config_rc=$?
+  if [ "$config_rc" -eq 0 ] \
+    && grep -Fq 'external_account' <<<"$config_out" \
+    && grep -Fq "ko-auth gcp-exec --scope $scope" <<<"$config_out" \
+    && grep -Fq '/v1/gcp/token' <<<"$config_out"; then
+    pass "$host: ko-auth gcp-config emits keyless $scope config offline"
+  else
+    fail "$host" "ko-auth gcp-config $scope failed (rc=$config_rc output=$config_out)"
+  fi
+done
+
 for sub in request mail-exec token; do
   sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
   for tok in -mail-send-file mail:read mail:send; do
@@ -130,7 +173,7 @@ for sub in request mail-exec token; do
   done
 done
 
-for tok in kube:secrets kube:breakglass --namespace; do
+for tok in kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace; do
   if grep -Fq -- "$tok" <<<"$help_out"; then
     pass "$host: --help documents $tok"
   else
@@ -228,6 +271,19 @@ fi
 check_fail_contains "gcp-exec --no-prompt=false still fails closed without cached session" 1 \
   "ko-auth request --target gcp --scope tf:apply --reason" \
   gcp-exec --scope tf:apply --no-prompt=false
+check_fail_contains "gcp-exec gcp:admin fails closed without cached session" 1 \
+  "ko-auth request --target gcp --scope gcp:admin --reason" \
+  gcp-exec --scope gcp:admin
+check_fail_contains "gcp-exec kms:decrypt fails closed without cached session" 1 \
+  "ko-auth request --target gcp --scope kms:decrypt --reason" \
+  gcp-exec --scope kms:decrypt
+check_fail_contains "device-jwks-changed requires a reason before network access" 1 \
+  "--reason is required" \
+  device-jwks-changed --before-sha256 deadbeef --mode gcp-admin
+check_fail_contains "device-jwks-changed rejects invalid mode before network access" 1 \
+  "invalid --mode" \
+  device-jwks-changed --before-sha256 deadbeef --mode invalid --reason "test JWKS alert"
+
 check_fail_contains "kube-exec kube:view fails closed without cached session" 1 \
   "ko-auth request --target kube --scope kube:view --reason" \
   kube-exec --scope kube:view

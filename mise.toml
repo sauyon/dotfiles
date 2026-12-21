@@ -10,7 +10,7 @@ experimental = true
 lockfile_platforms = ["linux-x64", "macos-arm64"]
 
 [tasks.gcp-setup]
-description = "Setup GCP KMS and Service Account for sops-nix"
+description = "Setup GCP KMS and Service Account for keyless sops-nix"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
@@ -21,7 +21,6 @@ KEYRING="nix-keyring"
 KEY="nix-key"
 SA_NAME="nix-secret-manager"
 SA_EMAIL="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
-KEY_PATH="$HOME/.config/sops/gcp-key.json"
 
 gcloud services enable secretmanager.googleapis.com cloudkms.googleapis.com --project="$PROJECT"
 gcloud kms keyrings create "$KEYRING" --location="$LOCATION" --project="$PROJECT" 2>/dev/null || true
@@ -37,9 +36,10 @@ gcloud projects add-iam-policy-binding "$PROJECT" \
     --member="serviceAccount:$SA_EMAIL" \
     --role="roles/secretmanager.secretAccessor"
 
-mkdir -p "$(dirname "$KEY_PATH")"
-gcloud iam service-accounts keys create "$KEY_PATH" \
-    --iam-account="$SA_EMAIL" --project="$PROJECT"
+printf '%s\n' \
+    'No static service-account key was created.' \
+    'For keyless decryption, request the ko-auth kms:decrypt scope and use the generated external-account config.' \
+    'Credential setup and migration: kube docs/gcp-admin.md.'
 '''
 
 [tasks.sops]

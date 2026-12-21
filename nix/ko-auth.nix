@@ -15,7 +15,7 @@ pkgs.buildGoModule {
   # module tree (and not the rest of kube) enters the build input closure.
   src = "${kube}/images/secguard";
 
-  vendorHash = "sha256-GrMrkUay8Zsv8H6n8cp/MlVOPm1nmmBqnUTgGlHlSA0=";
+  vendorHash = "sha256-LEzsvQR2CcGb3VlVExR9yxI/tFtSqtE3Ybj5tjxzSjw=";
 
   subPackages = [ "cmd/ko-auth" ];
 
@@ -48,7 +48,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for tok in request gcp-exec kube-exec mail-exec token status revoke kube:secrets kube:breakglass --namespace; do
+    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace; do
       case "$help_out" in
         *"$tok"*) ;;
         *)
@@ -67,6 +67,73 @@ pkgs.buildGoModule {
           *)
             echo "ko-auth $sub --help missing expected token '$tok'" >&2
             echo "$sub_out" >&2
+            exit 1
+            ;;
+        esac
+      done
+    done
+
+    for sub in gcp-config gcp-exec device-jwks-changed; do
+      sub_out=$("$out/bin/ko-auth" "$sub" --help 2>&1 || true)
+      case "$sub_out" in
+        *"Usage of $sub:"*) ;;
+        *)
+          echo "ko-auth $sub --help missing usage" >&2
+          echo "$sub_out" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    gcp_exec_help=$("$out/bin/ko-auth" gcp-exec --help 2>&1 || true)
+    for tok in -scope gcp:admin kms:decrypt; do
+      case "$gcp_exec_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth gcp-exec --help missing expected token '$tok'" >&2
+          echo "$gcp_exec_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    gcp_config_help=$("$out/bin/ko-auth" gcp-config --help 2>&1 || true)
+    for tok in -scope -audience gcp:admin kms:decrypt; do
+      case "$gcp_config_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth gcp-config --help missing expected token '$tok'" >&2
+          echo "$gcp_config_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    device_jwks_help=$("$out/bin/ko-auth" device-jwks-changed --help 2>&1 || true)
+    for tok in -before-sha256 -before-kids -mode -reason; do
+      case "$device_jwks_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth device-jwks-changed --help missing expected token '$tok'" >&2
+          echo "$device_jwks_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    for scope in gcp:admin kms:decrypt; do
+      config_out=$("$out/bin/ko-auth" gcp-config --scope "$scope" \
+        --audience //iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/ko-auth/providers/secguard 2>&1) || {
+        echo "ko-auth gcp-config --scope $scope failed offline" >&2
+        echo "$config_out" >&2
+        exit 1
+      }
+      for tok in external_account "ko-auth gcp-exec --scope $scope" /v1/gcp/token; do
+        case "$config_out" in
+          *"$tok"*) ;;
+          *)
+            echo "ko-auth gcp-config --scope $scope output missing '$tok'" >&2
+            echo "$config_out" >&2
             exit 1
             ;;
         esac
@@ -144,6 +211,19 @@ pkgs.buildGoModule {
     assert_fail_contains "gcp-exec fails closed without cached session" \
       "ko-auth request --target gcp --scope tf:plan --reason" \
       gcp-exec --scope tf:plan
+    assert_fail_contains "gcp-exec gcp:admin fails closed without cached session" \
+      "ko-auth request --target gcp --scope gcp:admin --reason" \
+      gcp-exec --scope gcp:admin
+    assert_fail_contains "gcp-exec kms:decrypt fails closed without cached session" \
+      "ko-auth request --target gcp --scope kms:decrypt --reason" \
+      gcp-exec --scope kms:decrypt
+    assert_fail_contains "device-jwks-changed requires reason before network access" \
+      "--reason is required" \
+      device-jwks-changed --before-sha256 deadbeef --mode gcp-admin
+    assert_fail_contains "device-jwks-changed rejects invalid mode before network access" \
+      "invalid --mode" \
+      device-jwks-changed --before-sha256 deadbeef --mode invalid --reason installCheck
+
     assert_fail_contains "kube-exec kube:view fails closed without cached session" \
       "ko-auth request --target kube --scope kube:view --reason" \
       kube-exec --scope kube:view

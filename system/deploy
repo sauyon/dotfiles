@@ -340,7 +340,7 @@ fujiwara)
   done
   sudo install -Dvm644 "$panic_host_out/50-ko-panic-host.rules" \
     /etc/polkit-1/rules.d/50-ko-panic-host.rules
-  rm -f -- "$panic_host_stage/result"
+  rm -f -- "$panic_host_stage/result" || true
   rmdir -- "$panic_host_stage" 2>/dev/null || true
   ;;
 esac

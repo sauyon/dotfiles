@@ -336,5 +336,32 @@ else
   fail 'staging cleanup did not tolerate extra content or left the out-link behind'
 fi
 
+printf '\n=== same-UID deploy out-link replaced by a directory ===\n'
+rm -f -- "$RACE/stage-path" "$RACE/outlink-ready" "$RACE/outlink-swapped" "$RACE/post-block"
+: > "$RACE/sudo.log"
+: > "$RACE/installed-content.log"
+(
+  while [ ! -s "$RACE/stage-path" ]; do sleep 0.01; done
+  stage=$(cat "$RACE/stage-path")
+  while [ ! -e "$RACE/outlink-ready" ]; do sleep 0.01; done
+  unlink -- "$stage/result"
+  mkdir -- "$stage/result"
+  touch "$RACE/outlink-swapped"
+) &
+racer_pid=$!
+cat > "$RACE/deploy-directory.sh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+# shellcheck disable=SC1091 # the test extracts this block from system/deploy above
+source "$RACE/deploy-block.sh"
+printf 'post-block\n' > "$RACE/post-block"
+SH
+chmod +x "$RACE/deploy-directory.sh"
+rc=0
+host=fujiwara PATH="$RACE/bin:/usr/bin:/bin" "$RACE/deploy-directory.sh" || rc=$?
+wait "$racer_pid"
+assert_eq 'directory out-link replacement cannot abort deploy cleanup' "$rc" '0'
+assert_eq 'deploy reaches the post-block step after directory out-link replacement' "$(cat "$RACE/post-block")" 'post-block'
+
 printf '\n=== ko-panic-host unit/polkit/script tests: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

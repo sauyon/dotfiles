@@ -30,6 +30,12 @@ Secrets in argv (e.g. `curl -H "Authorization: Bearer $TOKEN"`) or inline env ar
 
 NEVER kill by name, user, or pattern (`pkill`, `killall`, `kill` of a `pgrep` set). Only kill exact PIDs you launched; if you can't prove a PID is yours, ask. Never `kill -9`.
 
+## Verbose Command Output (`rtk`)
+
+When running verbose test, build, lint, or git commands where raw full logs are not needed, prefer prefixing with `rtk` (Rust Token Killer) to keep output compact — e.g., `rtk go test ./...`, `rtk cargo test`, `rtk pytest`, `rtk git diff`, `rtk git log`.
+
+Do **not** wrap commands that must emit structured data or exact raw output (JSON/YAML/TSV piped to `jq` or parsed programmatically, `--porcelain`, patch generation, checksums, or debugging where full unfiltered logs are required).
+
 ## i-have-adhd (output formatting)
 
 Format responses per the `i-have-adhd` skill (https://github.com/ayghri/i-have-adhd).

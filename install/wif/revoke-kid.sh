@@ -7,7 +7,7 @@
 #
 # --owner-login is the explicit incident-response fallback while gcp:admin is
 # panic-held: it skips ko-auth and performs a fresh `gcloud auth login` as the
-# owner in the same deleted-on-exit scratch CLOUDSDK_CONFIG. Never use it for
+# owner in the same scratch CLOUDSDK_CONFIG, retained after failed revocation. Never use it for
 # routine revocation. Both modes call secguard's post-write object check, which
 # fetches the published JWKS and sends sec-critical before the script exits.
 #
@@ -286,7 +286,7 @@ cleanup() {
     status=1
   fi
   rm -rf "$work"
-  return "$status"
+  exit "$status"
 }
 trap cleanup EXIT
 scp -q -o BatchMode=yes -o ConnectTimeout=10 "$work/after.json" "$admin:$rd/jwks.json" \
@@ -308,12 +308,12 @@ if [ "$owner_login" -eq 1 ]; then
     export CLOUDSDK_CONFIG=${rd@Q}/gcloud
     unset CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE GOOGLE_APPLICATION_CREDENTIALS GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES
     nix shell nixpkgs#google-cloud-sdk -c gcloud storage cp --content-type=application/json \
-      --cache-control='public, max-age=60' '$rd/jwks.json' '$bucket'" || upload_rc=$?
+      --cache-control='public, max-age=60' ${rd@Q}/jwks.json ${bucket@Q}" || upload_rc=$?
 else
   "${SSH[@]}" "$admin" "$admin_env
     export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1 CLOUDSDK_CONFIG=${rd@Q}/gcloud CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$admin_cred
     nix shell nixpkgs#google-cloud-sdk -c gcloud storage cp --content-type=application/json \
-      --cache-control='public, max-age=60' '$rd/jwks.json' '$bucket'" || upload_rc=$?
+      --cache-control='public, max-age=60' ${rd@Q}/jwks.json ${bucket@Q}" || upload_rc=$?
 fi
 # Run the independent fetch/alert even if gcloud reports failure after landing
 # the object. An unchanged object makes this command fail with 409, which is

@@ -126,6 +126,13 @@ if printf '%s' "$src" | grep -q 'ko-auth revoke --target gcp --scope gcp:admin';
 else
   bad "the gcp:admin session is ended when the script is done with it"
 fi
+# shellcheck disable=SC2016 # matching the script's literal Bash quoting operator
+if [ "$(printf '%s' "$src" | grep -Fc '${rd@Q}/jwks.json ${bucket@Q}')" = 2 ] \
+   && ! printf '%s' "$src" | grep -Fq "'\$rd/jwks.json' '\$bucket'"; then
+  ok "both upload modes shell-quote remote paths containing single quotes"
+else
+  bad "both upload modes shell-quote remote paths containing single quotes"
+fi
 
 # --- stubbed run: ssh, scp and curl are fakes; jwks-remove-kid.py is real ----
 # Publish-only mode (no test key), so nothing signs and nothing reaches STS.
@@ -167,6 +174,7 @@ case "$cmd" in
     printf 'revoked\n' > "$STUB/server-owner-grant"
     ;;
   *'-type f -exec shred -u -- {} +'*)
+    [ "${STUB_SHRED_RC:-0}" = 0 ] || exit "$STUB_SHRED_RC"
     find "$STUB/remote" -type f -exec shred -u -- {} + || exit 1
     find "$STUB/remote" -depth -type d -exec rmdir -- {} + || exit 1
     ;;
@@ -197,6 +205,7 @@ run_stub() {
   env PATH="$stub/bin:$PATH" STUB="$stub" STUB_REQUEST_RC="$rc" \
     STUB_OWNER_REVOKE_RC="${STUB_OWNER_REVOKE_RC:-0}" \
     STUB_OWNER_REVOKE_FAIL_FIRST="${STUB_OWNER_REVOKE_FAIL_FIRST:-0}" \
+    STUB_SHRED_RC="${STUB_SHRED_RC:-0}" \
     STUB_BLOCK_PHASE="${STUB_BLOCK_PHASE:-}" \
     KO_ADMIN_HOST=admin.invalid KO_WIF_AUDIENCE=aud.invalid KO_WIF_SUB=device:stub \
     bash "$stub/repo/install/wif/revoke-kid.sh" "${flags[@]}" kidA > "$stub/out" 2>&1
@@ -239,6 +248,17 @@ else
     ok "the normal path never invokes a personal gcloud login"
   fi
 fi
+
+STUB_SHRED_RC=1
+export STUB_SHRED_RC
+if run_stub 0; then
+  bad "a normal-mode EXIT-trap shred failure overrides the prior exit 0"
+elif grep -q 'could not shred/delete the remote publish scratch directory' "$stub/out"; then
+  ok "a normal-mode EXIT-trap shred failure overrides the prior exit 0"
+else
+  bad "a normal-mode EXIT-trap shred failure overrides the prior exit 0"$'\n'"$(cat "$stub/out")"
+fi
+unset STUB_SHRED_RC
 
 if ! run_stub 0 owner; then
   bad "the explicit owner-login fallback publishes and alerts"$'\n'"$(cat "$stub/out")"

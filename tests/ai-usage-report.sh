@@ -53,7 +53,11 @@ fi
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/claude/project" \
   "$T/kimi/session_k1/agents/main" "$T/kimi/session_k1/logs" \
-  "$T/agy/brain/a1/.system_generated/logs" "$T/agy/log"
+  "$T/agy/brain/a1/.system_generated/logs" "$T/agy/log" \
+  "$T/codex/sessions/2026/12/17" \
+  "$T/orca-codex/home/sessions/2026/12/17" \
+  "$T/orca-codex/home/archived_sessions" \
+  "$T/codex-unpriced/sessions/2026/12/17"
 
 cat > "$T/claude/project/c1.jsonl" <<'EOF'
 {"timestamp":"2026-12-17T18:00:00Z","sessionId":"c1","type":"assistant","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1000000,"output_tokens":500000,"cache_read_input_tokens":1000000,"cache_creation_input_tokens":1000000,"cache_creation":{"ephemeral_1h_input_tokens":200000}}}}
@@ -82,14 +86,44 @@ E1217 11:32:30.000001 1 errorreport.go:282] generating and executing: transport 
 E1217 11:32:30.000002 1 session.go:289] Print mode: run ended with error and no response: Individual quota reached. Resets in 46h1m35s.
 EOF
 
+cat > "$T/codex/sessions/2026/12/17/rollout-2026-12-17T19-00-00-x1.jsonl" <<'EOF'
+{"timestamp":"2026-12-17T19:00:00Z","type":"session_meta","payload":{"id":"x1","originator":"orca_desktop","cli_version":"0.174.0"}}
+{"timestamp":"2026-12-17T19:00:01Z","type":"turn_context","payload":{"turn_id":"t1","model":"gpt-5.5"}}
+{"timestamp":"2026-12-17T19:00:02Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":0.0}}}}
+{"timestamp":"2026-12-17T19:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200000,"cached_input_tokens":160000,"output_tokens":100000,"reasoning_output_tokens":25000,"total_tokens":300000},"last_token_usage":{"input_tokens":200000,"cached_input_tokens":160000,"output_tokens":100000,"reasoning_output_tokens":25000,"total_tokens":300000}}}}
+{"timestamp":"2026-12-17T19:00:11Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200000,"cached_input_tokens":160000,"output_tokens":100000,"reasoning_output_tokens":25000,"total_tokens":300000},"last_token_usage":{"input_tokens":200000,"cached_input_tokens":160000,"output_tokens":100000,"reasoning_output_tokens":25000,"total_tokens":300000}}}}
+{"timestamp":"2026-12-17T19:00:15Z","type":"event_msg","payload":{"type":"error","message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}
+{"timestamp":"2026-12-17T19:00:16Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}
+{"timestamp":"2026-12-17T19:05:00Z","type":"turn_context","payload":{"turn_id":"t2","model":"gpt-6.3-astra"}}
+{"timestamp":"2026-12-17T19:05:10Z","type":"token_usage_record","payload":{"session_id":"x1","turn_id":"t2","model":"gpt-6.3-astra","usage":{"input_tokens":300000,"cached_input_tokens":200000,"cache_write_input_tokens":50000,"output_tokens":100000,"reasoning_output_tokens":40000,"total_tokens":400000},"thread_token_usage":{"input_tokens":500000,"cached_input_tokens":360000,"cache_write_input_tokens":50000,"output_tokens":200000,"reasoning_output_tokens":65000,"total_tokens":700000}}}
+{"timestamp":"2026-12-17T19:05:11Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500000,"cached_input_tokens":360000,"cache_write_input_tokens":50000,"output_tokens":200000,"reasoning_output_tokens":65000,"total_tokens":700000},"last_token_usage":{"input_tokens":300000,"cached_input_tokens":200000,"cache_write_input_tokens":50000,"output_tokens":100000,"reasoning_output_tokens":40000,"total_tokens":400000}}}}
+{"timestamp":"2026-12-17T19:05:20Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t2","error":{"message":"429 Too Many Requests","codex_error_info":"rate_limit_exceeded"}}}
+{"timestamp":"2026-12-17T19:06:00Z","type":"turn_context","payload":{"turn_id":"t3","model":"gpt-6.3-astra"}}
+{"timestamp":"2026-12-17T19:06:01Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t3","error":{"message":"Your access token could not be refreshed.","codex_error_info":"unauthorized"}}}
+EOF
+ln "$T/codex/sessions/2026/12/17/rollout-2026-12-17T19-00-00-x1.jsonl" \
+  "$T/orca-codex/home/sessions/2026/12/17/rollout-2026-12-17T19-00-00-x1.jsonl"
+cp "$T/codex/sessions/2026/12/17/rollout-2026-12-17T19-00-00-x1.jsonl" \
+  "$T/orca-codex/home/archived_sessions/rollout-2026-12-17T19-00-00-x1-copy.jsonl"
+cat > "$T/orca-codex/home/history.jsonl" <<'EOF'
+{"timestamp":"2026-12-17T19:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":999999,"cached_input_tokens":0,"output_tokens":999999}}}}
+EOF
+
+cat > "$T/codex-unpriced/sessions/2026/12/17/rollout-2026-12-17T19-10-00-g1.jsonl" <<'EOF'
+{"timestamp":"2026-12-17T19:10:00Z","type":"session_meta","payload":{"id":"g1","originator":"codex-tui","cli_version":"0.174.0"}}
+{"timestamp":"2026-12-17T19:10:01Z","type":"turn_context","payload":{"turn_id":"gt1","model":"codex-auto-review"}}
+{"timestamp":"2026-12-17T19:10:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10000,"cached_input_tokens":6000,"output_tokens":500,"reasoning_output_tokens":200,"total_tokens":10500},"last_token_usage":{"input_tokens":10000,"cached_input_tokens":6000,"output_tokens":500,"reasoning_output_tokens":200,"total_tokens":10500}}}}
+EOF
+
 cat > "$T/config.json" <<EOF
 {
-  "rates_verified_on": "2026-12-17",
+  "rates_verified_on": "2026-12-21",
   "verdict_thresholds": {"keep": 1.0, "downgrade": 0.25},
   "subscriptions": {
     "claude": {"name":"Claude Max","price":200,"period":"month","cancelled":true,"ends_on":"2026-12-21","collector":"claude","roots":["$T/claude"]},
     "google": {"name":"Google AI Ultra","price":200,"period":"month","collector":"antigravity","roots":["$T/agy"]},
-    "kimi": {"name":"Kimi Ultra","price":159,"period":"month","billed":"yearly","collector":"kimi","roots":["$T/kimi"]}
+    "kimi": {"name":"Kimi Ultra","price":159,"period":"month","billed":"yearly","collector":"kimi","roots":["$T/kimi"]},
+    "openai": {"name":"ChatGPT/Codex Plus","billed_price":3000,"billed_currency":"JPY","fx_rate_per_usd":161.57,"fx_verified_on":"2026-12-21","period":"month","collector":"codex","roots":["$T/codex/sessions","$T/orca-codex"]}
   },
   "model_aliases": {
     "gemini-4-neon-high":"gemini-4-neon",
@@ -98,7 +132,9 @@ cat > "$T/config.json" <<EOF
   "rates": {
     "claude-opus-5-5": {"verified_on":"2026-12-17","source":"https://platform.claude.com/docs/en/about-claude/pricing","per_million_tokens":{"input":4,"output":20,"cache_read":0.2,"cache_write_5m":5,"cache_write_1h":8}},
     "gemini-4-neon": {"verified_on":"2026-12-17","source":"https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon","per_million_tokens":{"input":3,"output":15,"cache_read":0.15}},
-    "kimi-k3.1-pro": {"verified_on":"2026-12-17","source":"https://platform.moonshot.ai/docs/pricing/chat","per_million_tokens":{"input":2,"output":10,"cache_read":0.2,"cache_write_5m":2,"cache_write_1h":4}}
+    "kimi-k3.1-pro": {"verified_on":"2026-12-17","source":"https://platform.moonshot.ai/docs/pricing/chat","per_million_tokens":{"input":2,"output":10,"cache_read":0.2,"cache_write_5m":2,"cache_write_1h":4}},
+    "gpt-5.5": {"verified_on":"2026-12-21","source":"https://developers.openai.com/api/docs/pricing","per_million_tokens":{"input":5,"output":30,"cache_read":0.5},"long_context":{"threshold":272000,"per_million_tokens":{"input":10,"output":45,"cache_read":1}}},
+    "gpt-6.3-astra": {"verified_on":"2026-12-21","source":"https://developers.openai.com/api/docs/pricing","per_million_tokens":{"input":8,"output":40,"cache_read":0.4,"cache_write_5m":10},"long_context":{"threshold":272000,"per_million_tokens":{"input":16,"output":60,"cache_read":0.8,"cache_write_5m":20}}}
   }
 }
 EOF
@@ -113,7 +149,7 @@ if jq -e '
   (.windows | length) == 2 and
   .windows[0].key == "last_7_days" and
   .windows[1].key == "month_to_date" and
-  (.windows[0].services | length) == 3 and
+  (.windows[0].services | length) == 4 and
   .windows[0].services[0].plan_price == 45.16 and
   .windows[0].services[0].responses == 1 and
   .windows[0].services[0].pricing_complete == true and
@@ -131,13 +167,64 @@ if jq -e '
   .windows[0].services[2].models[0].api_value == 52.2 and
   .windows[0].services[2].limit_hits == 1 and
   .windows[0].services[2].verdict == "keep" and
+  .windows[0].services[3].service == "openai" and
+  .windows[0].services[3].plan_price == 4.19 and
+  .windows[0].services[3].sessions == 1 and
+  .windows[0].services[3].responses == 2 and
+  .windows[0].services[3].pricing_complete == true and
+  .windows[0].services[3].api_equivalent_value == 11.24 and
+  .windows[0].services[3].limit_hits == 2 and
+  .windows[0].services[3].verdict == "keep" and
+  .windows[0].services[3].models[0].model == "gpt-6.3-astra" and
+  .windows[0].services[3].models[0].tokens.input == 50000 and
+  .windows[0].services[3].models[0].tokens.cache_read == 200000 and
+  .windows[0].services[3].models[0].tokens.cache_write == 50000 and
+  .windows[0].services[3].models[0].tokens.output == 100000 and
+  .windows[0].services[3].models[0].api_value == 7.96 and
+  .windows[0].services[3].models[1].model == "gpt-5.5" and
+  .windows[0].services[3].models[1].tokens.input == 40000 and
+  .windows[0].services[3].models[1].tokens.cache_read == 160000 and
+  .windows[0].services[3].models[1].tokens.output == 100000 and
+  .windows[0].services[3].models[1].api_value == 3.28 and
   .windows[1].services[0].plan_price == 109.68 and
-  .windows[1].services[2].plan_price == 87.19
+  .windows[1].services[2].plan_price == 87.19 and
+  .windows[1].services[3].plan_price == 10.18
 ' "$T/report.json" >/dev/null; then
   pass "windows, proration, aliases, rates, verdicts, and deduplication"
 else
   fail "report values" "JSON assertions failed"
   jq '.windows | map({key, services: [.services[] | {name, plan_price, responses, models, limit_hits, verdict}]})' "$T/report.json"
+fi
+
+cat > "$T/config-unpriced.json" <<EOF
+{
+  "rates_verified_on": "2026-12-21",
+  "verdict_thresholds": {"keep": 1.0, "downgrade": 0.25},
+  "subscriptions": {
+    "openai": {"name":"ChatGPT/Codex Plus","billed_price":3000,"billed_currency":"JPY","fx_rate_per_usd":161.57,"period":"month","collector":"codex","roots":["$T/codex-unpriced"]}
+  },
+  "rates": {}
+}
+EOF
+if "$bin" --config "$T/config-unpriced.json" --now 2026-12-17T12:00:00-08:00 --days 7 --json |
+   jq -e '
+     .windows[0].services[0].pricing_complete == false and
+     .windows[0].services[0].unpriced_models == ["codex-auto-review"] and
+     .windows[0].services[0].models[0].tokens.input == 4000 and
+     .windows[0].services[0].models[0].tokens.cache_read == 6000 and
+     .windows[0].services[0].models[0].tokens.output == 500
+   ' >/dev/null; then
+  pass "Codex unpriced internal models retain split tokens and mark partial pricing"
+else
+  fail "Codex unpriced model" "unexpected JSON output"
+fi
+
+if HOME="$T/empty-home" "$bin" --config "$FLAKE/home/ai-usage-report.json" --now 2026-12-21T12:00:00-08:00 \
+     --start 2026-12-01 --end 2026-12-01 --json |
+   jq -e '.windows[0].services | map(select(.service == "openai")) | length == 1 and .[0].plan_price == 0.6' >/dev/null; then
+  pass "repo config parses cleanly with openai service"
+else
+  fail "repo config" "failed to run with home/ai-usage-report.json"
 fi
 
 if "$bin" --config "$T/config.json" --now 2026-12-17T12:00:00-08:00 --days 7 > "$T/report.md" &&

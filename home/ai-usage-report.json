@@ -1,5 +1,5 @@
 {
-  "rates_verified_on": "2026-12-17",
+  "rates_verified_on": "2026-12-21",
   "verdict_thresholds": {
     "keep": 1.0,
     "downgrade": 0.25
@@ -32,6 +32,22 @@
       "billed": "yearly",
       "collector": "kimi",
       "roots": ["~/.kimi-code/sessions"]
+    },
+    "openai": {
+      "name": "ChatGPT/Codex Plus",
+      "billed_price": 3000.0,
+      "billed_currency": "JPY",
+      "fx_rate_per_usd": 161.57,
+      "fx_verified_on": "2026-12-21",
+      "period": "month",
+      "collector": "codex",
+      "roots": [
+        "~/.codex/sessions",
+        "~/.codex/archived_sessions",
+        "~/.config/orca/codex-runtime-home",
+        "~/.config/orca/codex-accounts",
+        "~/.local/share/orca/codex-accounts"
+      ]
     }
   },
   "model_aliases": {
@@ -160,6 +176,258 @@
         "cache_read": 0.20,
         "cache_write_5m": 2.0,
         "cache_write_1h": 4.0
+      }
+    },
+    "gpt-6.3-astra": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.40,
+        "cache_write_5m": 10.0
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 16.0,
+          "output": 60.0,
+          "cache_read": 0.80,
+          "cache_write_5m": 20.0
+        }
+      }
+    },
+    "gpt-6.2-astra": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 8.0,
+        "output": 40.0,
+        "cache_read": 0.40,
+        "cache_write_5m": 10.0
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 16.0,
+          "output": 60.0,
+          "cache_read": 0.80,
+          "cache_write_5m": 20.0
+        }
+      }
+    },
+    "gpt-6.2-sol": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.10,
+        "cache_write_5m": 2.50
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 4.0,
+          "output": 15.0,
+          "cache_read": 0.20,
+          "cache_write_5m": 5.0
+        }
+      }
+    },
+    "gpt-6.1-sol": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.10,
+        "cache_write_5m": 2.50
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 4.0,
+          "output": 15.0,
+          "cache_read": 0.20,
+          "cache_write_5m": 5.0
+        }
+      }
+    },
+    "gpt-6.1-terra": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 1.0,
+        "output": 5.0,
+        "cache_read": 0.05,
+        "cache_write_5m": 1.25
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 2.0,
+          "output": 7.5,
+          "cache_read": 0.10,
+          "cache_write_5m": 2.50
+        }
+      }
+    },
+    "gpt-6-astra": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 10.0,
+        "output": 50.0,
+        "cache_read": 1.0,
+        "cache_write_5m": 12.50
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 20.0,
+          "output": 75.0,
+          "cache_read": 2.0,
+          "cache_write_5m": 25.0
+        }
+      }
+    },
+    "gpt-6-sol": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.10,
+        "cache_write_5m": 2.50
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 4.0,
+          "output": 15.0,
+          "cache_read": 0.20,
+          "cache_write_5m": 5.0
+        }
+      }
+    },
+    "gpt-6-luna": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 0.10,
+        "output": 0.50,
+        "cache_read": 0.01,
+        "cache_write_5m": 0.125
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 0.20,
+          "output": 0.75,
+          "cache_read": 0.02,
+          "cache_write_5m": 0.25
+        }
+      }
+    },
+    "gpt-5.6-sol": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.50,
+        "cache_write_5m": 6.25
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 10.0,
+          "output": 45.0,
+          "cache_read": 1.0,
+          "cache_write_5m": 12.50
+        }
+      }
+    },
+    "gpt-5.6-terra": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 2.0,
+        "output": 12.0,
+        "cache_read": 0.20,
+        "cache_write_5m": 2.50
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 4.0,
+          "output": 18.0,
+          "cache_read": 0.40,
+          "cache_write_5m": 5.0
+        }
+      }
+    },
+    "gpt-5.6-luna": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 0.20,
+        "output": 1.20,
+        "cache_read": 0.02,
+        "cache_write_5m": 0.25
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 0.40,
+          "output": 1.80,
+          "cache_read": 0.04,
+          "cache_write_5m": 0.50
+        }
+      }
+    },
+    "gpt-5.5": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.50
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 10.0,
+          "output": 45.0,
+          "cache_read": 1.0
+        }
+      }
+    },
+    "gpt-5.4": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 2.50,
+        "output": 15.0,
+        "cache_read": 0.25
+      },
+      "long_context": {
+        "threshold": 272000,
+        "per_million_tokens": {
+          "input": 5.0,
+          "output": 22.5,
+          "cache_read": 0.50
+        }
+      }
+    },
+    "gpt-5.4-mini": {
+      "verified_on": "2026-12-21",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "per_million_tokens": {
+        "input": 0.75,
+        "output": 4.50,
+        "cache_read": 0.075
       }
     }
   }

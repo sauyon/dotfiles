@@ -260,15 +260,198 @@ def collect_antigravity(service, roots):
     return result
 
 
+def codex_model(payload):
+    if not isinstance(payload, dict):
+        return None
+    for key in ("model", "model_name"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for nested_key in ("info", "metadata"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            found = codex_model(nested)
+            if found:
+                return found
+    return None
+
+
+def codex_usage_tuple(usage):
+    if not isinstance(usage, dict):
+        return None
+    raw_input = integer(usage.get("input_tokens"))
+    cached_raw = usage.get("cached_input_tokens")
+    if cached_raw is None:
+        cached_raw = usage.get("cache_read_input_tokens")
+    cached = integer(cached_raw)
+    cache_write = integer(usage.get("cache_write_input_tokens"))
+    output = integer(usage.get("output_tokens"))
+    reasoning = integer(usage.get("reasoning_output_tokens"))
+    return (raw_input, cached, cache_write, output, reasoning)
+
+
+def collect_codex(service, roots):
+    result = Collection()
+    usage = {}
+    limits = set()
+    seen_inodes = set()
+    for root in roots:
+        root = Path(root).expanduser()
+        if not root.is_dir():
+            continue
+        result.roots_found += 1
+        for path in sorted(root.glob("**/*.jsonl")):
+            if not (
+                path.name.startswith("rollout-")
+                or "sessions" in path.parts
+                or "archived_sessions" in path.parts
+            ):
+                continue
+            try:
+                stat = path.stat()
+                inode = (stat.st_dev, stat.st_ino)
+            except OSError:
+                continue
+            if inode in seen_inodes:
+                continue
+            seen_inodes.add(inode)
+            result.files_read += 1
+            session = path.stem
+            current_model = None
+            current_turn = None
+            prev_total = None
+            for _, _, obj in json_lines(path):
+                if not isinstance(obj, dict):
+                    continue
+                record_type = obj.get("type")
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
+                if record_type == "session_meta":
+                    session_id = payload.get("id") or payload.get("session_id")
+                    if isinstance(session_id, str) and session_id.strip():
+                        session = session_id.strip()
+                    current_model = codex_model(payload) or current_model
+                    continue
+                if record_type == "turn_context":
+                    turn_id = payload.get("turn_id")
+                    if isinstance(turn_id, str) and turn_id.strip():
+                        current_turn = turn_id.strip()
+                    current_model = codex_model(payload) or current_model
+                    continue
+                timestamp = parse_time(obj.get("timestamp"))
+                if not timestamp:
+                    continue
+                total = None
+                last = None
+                turn_for_event = current_turn
+                if record_type == "token_usage_record":
+                    session_id = payload.get("session_id")
+                    if isinstance(session_id, str) and session_id.strip():
+                        session = session_id.strip()
+                    turn_id = payload.get("turn_id") or payload.get("root_turn_id")
+                    if isinstance(turn_id, str) and turn_id.strip():
+                        turn_for_event = turn_id.strip()
+                    total = codex_usage_tuple(payload.get("thread_token_usage"))
+                    last = codex_usage_tuple(payload.get("usage"))
+                elif record_type == "event_msg":
+                    event_type = payload.get("type")
+                    if event_type in ("error", "stream_error", "warning"):
+                        error_text = f"{payload.get('codex_error_info', '')} {payload.get('message', '')}"
+                        if LIMIT_RE.search(error_text):
+                            key = (session, current_turn or timestamp.isoformat())
+                            if key not in limits:
+                                limits.add(key)
+                                result.events.append(Event(timestamp, session, limit=True))
+                        continue
+                    if event_type == "task_complete":
+                        error = payload.get("error")
+                        if isinstance(error, dict):
+                            error_text = f"{error.get('codex_error_info', '')} {error.get('message', '')}"
+                            if LIMIT_RE.search(error_text):
+                                turn_id = payload.get("turn_id") or current_turn
+                                key = (session, turn_id or timestamp.isoformat())
+                                if key not in limits:
+                                    limits.add(key)
+                                    result.events.append(Event(timestamp, session, limit=True))
+                        continue
+                    if event_type != "token_count":
+                        continue
+                    info = payload.get("info")
+                    if not isinstance(info, dict):
+                        continue
+                    total = codex_usage_tuple(info.get("total_token_usage"))
+                    last = codex_usage_tuple(info.get("last_token_usage"))
+                else:
+                    continue
+                if total is not None and prev_total is not None:
+                    if total == prev_total:
+                        continue
+                    if last is not None:
+                        if all(curr >= prev for curr, prev in zip(total, prev_total)):
+                            delta = last
+                        elif sum(total) < sum(prev_total) and sum(total) + sum(last) * 2 >= sum(prev_total):
+                            continue
+                        else:
+                            delta = last
+                    elif all(curr >= prev for curr, prev in zip(total, prev_total)):
+                        delta = tuple(curr - prev for curr, prev in zip(total, prev_total))
+                    else:
+                        prev_total = total
+                        continue
+                    prev_total = total
+                elif total is not None:
+                    delta = last if last is not None else total
+                    prev_total = total
+                elif last is not None:
+                    delta = last
+                else:
+                    continue
+                raw_input, raw_cached, raw_cache_write, output, _ = delta
+                if not (raw_input or raw_cached or raw_cache_write or output):
+                    continue
+                cache_read = min(raw_cached, raw_input)
+                cache_write = min(raw_cache_write, max(0, raw_input - cache_read))
+                uncached_input = max(0, raw_input - cache_read - cache_write)
+                model = codex_model(payload) or current_model or "unknown"
+                if total is not None:
+                    event_key = (session, turn_for_event or timestamp.isoformat(), total, last)
+                else:
+                    event_key = (session, timestamp.isoformat(), last)
+                usage[event_key] = Event(
+                    timestamp=timestamp,
+                    session=session,
+                    model=model,
+                    input=uncached_input,
+                    output=output,
+                    cache_read=cache_read,
+                    cache_write=cache_write,
+                )
+    result.events.extend(usage.values())
+    return result
+
+
 COLLECTORS = {
     "claude": collect_claude,
     "kimi": collect_kimi,
     "antigravity": collect_antigravity,
+    "codex": collect_codex,
 }
 
 
+def subscription_usd_price(subscription):
+    if "price" in subscription:
+        return float(subscription["price"])
+    if "billed_price" in subscription and "fx_rate_per_usd" in subscription:
+        fx_rate = float(subscription["fx_rate_per_usd"])
+        if fx_rate <= 0:
+            raise ValueError(f"invalid fx_rate_per_usd: {fx_rate}")
+        return float(subscription["billed_price"]) / fx_rate
+    raise KeyError("price")
+
+
 def plan_cost(subscription, start, end):
-    price = float(subscription["price"])
+    price = subscription_usd_price(subscription)
     period = subscription["period"]
     ends_on = date.fromisoformat(subscription["ends_on"]) if subscription.get("ends_on") else None
     total = 0.0
@@ -484,6 +667,7 @@ def markdown(report):
         "- Claude Code: input, output, cache read and cache write are recorded; repeated message IDs use their final snapshot. Cache-write TTLs are priced separately.",
         "- Antigravity: input, output and cache read are recorded, but cache writes are not; its API value is therefore a lower bound. Checkpoint totals are excluded; primary executor log lines count quota failures.",
         "- Kimi Code: native `usage.record` events provide all four token classes; duplicate `step.end` usage is excluded. Older models without a configured public rate are marked `+`.",
+        "- Codex: rollout `token_count` and `token_usage_record` snapshots are deduplicated by cumulative totals and across copied/linked roots; cached input and cache writes are split from total input, and reasoning tokens are included in output. Internal models without a public rate (such as `codex-auto-review`) are marked `+`.",
         "- Limit hits are conservative local error records, not provider-side quota telemetry. Active hours in JSON count hours containing a local usage event.",
     ])
     return "\n".join(lines) + "\n"

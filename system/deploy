@@ -331,8 +331,6 @@ fujiwara)
   # Root owns this permanent GC root, so nix-clean cannot collect the fixed
   # scripts, rules, or their closure before an emergency start.
   sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host
-  rm -f -- "$panic_host_stage/result"
-  rmdir -- "$panic_host_stage"
   for unit in \
     ko-panic-host.service \
     ko-panic-host-nopoweroff.service \
@@ -342,6 +340,8 @@ fujiwara)
   done
   sudo install -Dvm644 "$panic_host_out/50-ko-panic-host.rules" \
     /etc/polkit-1/rules.d/50-ko-panic-host.rules
+  rm -f -- "$panic_host_stage/result"
+  rmdir -- "$panic_host_stage" 2>/dev/null || true
   ;;
 esac
 

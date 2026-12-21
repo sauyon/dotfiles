@@ -27,7 +27,7 @@ let
     deadline=$((SECONDS + ${toString deadlineSeconds}))
     while [ "$SECONDS" -lt "$deadline" ]; do
       [ -d ${finishedFile} ] && [ ! -L ${finishedFile} ] && break
-      sleep 1
+      ${pkgs.coreutils}/bin/sleep 1
     done
     ${poweroffAction}
     exit "$rc"

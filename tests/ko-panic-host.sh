@@ -129,10 +129,10 @@ PASS=$((PASS + 10))
 PASS=$((PASS + 1))
 
 printf '=== generated root scripts with absolute fail-closed stubs ===\n'
-mkdir -p "$TMP/systemd/bin" "$TMP/nftables/bin"
+mkdir -p "$TMP/systemd/bin" "$TMP/nftables/bin" "$TMP/coreutils/bin"
 cp "$ROOT/nix/panic_host_lockdown.nft" "$TMP/nftables/panic_host_lockdown.nft"
 cat > "$TMP/generated-stub" <<'SH'
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 name="${0##*/}"
 printf '%s %s\n' "$name" "$*" >> "$STUB_GENERATED_LOG"
@@ -142,15 +142,17 @@ case "$name" in
   loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
   nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
   systemctl) [ "$*" = '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target' ] || exit 1 ;;
+  sleep) [ "$*" = '1' ] || exit 1; /usr/bin/sleep "$@" ;;
   *) exit 1 ;;
 esac
 SH
 chmod +x "$TMP/generated-stub"
 for cmd in loginctl systemctl; do ln -s "$TMP/generated-stub" "$TMP/systemd/bin/$cmd"; done
 ln -s "$TMP/generated-stub" "$TMP/nftables/bin/nft"
+ln -s "$TMP/generated-stub" "$TMP/coreutils/bin/sleep"
 export STUB_GENERATED_LOG="$TMP/generated-events.log"
 : > "$STUB_GENERATED_LOG"
-for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl"; do
+for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep"; do
   printf '  generated-script guard: %s\n' "$cmd"
   if "$cmd" >/dev/null 2>&1; then
     printf 'FAIL: generated-script stub %s succeeded by default\n' "$cmd" >&2
@@ -165,6 +167,7 @@ eval_script() {
       pkgs = {
         systemd = \"$TMP/systemd\";
         nftables = \"$TMP/nftables\";
+        coreutils = \"$TMP/coreutils\";
         writeText = name: text: if name == \"ko-panic-host.nft\" then \"$TMP/nftables/panic_host_lockdown.nft\" else text;
         writeShellScript = name: text: text;
         linkFarm = name: entries: null;
@@ -210,6 +213,11 @@ elapsed=$((SECONDS - start))
 if [ "$elapsed" -ge 1 ]; then ok 'missing completion marker cannot stall the fixed deadline'; else fail 'deadline fired before its fixed delay'; fi
 
 : > "$STUB_GENERATED_LOG"
+PATH="" STUB_GENERATED_ALLOW=1 /bin/bash "$TMP/deadlineScriptText" > "$TMP/empty-path.out" 2>&1
+assert_eq 'deadline script runs without PATH lookup errors' "$(cat "$TMP/empty-path.out")" ''
+assert_contains 'empty PATH still uses the hermetic sleep' "$(cat "$STUB_GENERATED_LOG")" 'sleep 1'
+
+: > "$STUB_GENERATED_LOG"
 mkdir -- "$TMP/ko-panic-host-finished"
 STUB_GENERATED_ALLOW=1 "$TMP/deadlineScriptText"
 assert_contains 'completed user side powers off before the deadline' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
@@ -249,8 +257,8 @@ printf 'good rule\n' > "$RACE/good/50-ko-panic-host.rules"
 printf 'attacker rule\n' > "$RACE/attacker/50-ko-panic-host.rules"
 awk '
   /^  panic_host_stage=\$\(mktemp/ { capture=1 }
+  capture && /^  ;;$/ { exit }
   capture { print }
-  capture && /\/etc\/polkit-1\/rules.d\/50-ko-panic-host.rules/ { exit }
 ' "$DEPLOY" > "$RACE/deploy-block.sh"
 cat > "$RACE/bin/mktemp" <<SH
 #!/usr/bin/env bash
@@ -303,6 +311,7 @@ chmod +x "$RACE/bin/"*
   stage=$(cat "$RACE/stage-path")
   while [ ! -e "$RACE/outlink-ready" ]; do sleep 0.01; done
   ln -sfn "$RACE/attacker" "$stage/result"
+  touch "$stage/extra"
   touch "$RACE/outlink-swapped"
 ) &
 racer_pid=$!
@@ -320,6 +329,12 @@ assert_contains 'privileged installs read the trusted unit content' "$(cat "$RAC
 assert_not_contains 'privileged installs never read replaced unit content' "$(cat "$RACE/installed-content.log")" 'ExecStart=/tmp/attacker/root-code'
 assert_contains 'privileged polkit install reads the trusted rule' "$(cat "$RACE/installed-content.log")" 'good rule'
 assert_not_contains 'privileged polkit install never reads the replaced rule' "$(cat "$RACE/installed-content.log")" 'attacker rule'
+# shellcheck disable=SC2154 # assigned by the sourced deploy block
+if [ ! -e "$panic_host_stage/result" ] && [ ! -L "$panic_host_stage/result" ] && [ -f "$panic_host_stage/extra" ]; then
+  ok 'extra staging content cannot abort installs and the out-link is removed afterward'
+else
+  fail 'staging cleanup did not tolerate extra content or left the out-link behind'
+fi
 
 printf '\n=== ko-panic-host unit/polkit/script tests: %d passed, %d failed ===\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

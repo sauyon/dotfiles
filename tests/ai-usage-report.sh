@@ -54,6 +54,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/claude/project" \
   "$T/kimi/session_k1/agents/main" "$T/kimi/session_k1/logs" \
   "$T/agy/brain/a1/.system_generated/logs" "$T/agy/log" \
+  "$T/agy-unpriced/brain/a2/.system_generated/logs" \
   "$T/codex/sessions/2026/12/17" \
   "$T/orca-codex/home/sessions/2026/12/17" \
   "$T/orca-codex/home/archived_sessions" \
@@ -79,6 +80,10 @@ cat > "$T/agy/brain/a1/.system_generated/logs/transcript_full.jsonl" <<'EOF'
 {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-17T19:30:00Z","model":"gemini-4-neon-high","input_tokens":1000000,"output_tokens":1000000,"cache_read_tokens":1000000}
 {"step_index":2,"type":"CHECKPOINT","status":"DONE","created_at":"2026-12-17T19:31:00Z","input_tokens":999999,"output_tokens":999999,"cache_read_tokens":999999}
 {"step_index":3,"type":"PLANNER_RESPONSE","status":"ERROR","created_at":"2026-12-17T19:32:00Z","error":"RESOURCE_EXHAUSTED: rate limit"}
+{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-17T19:33:00Z","model":"gemini-helium-high","input_tokens":1000000,"output_tokens":1000000,"cache_read_tokens":2000000}
+EOF
+cat > "$T/agy-unpriced/brain/a2/.system_generated/logs/transcript_full.jsonl" <<'EOF'
+{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-17T19:35:00Z","model":"gemini-internal-exp","input_tokens":50000,"output_tokens":10000,"cache_read_tokens":200000}
 EOF
 cat > "$T/agy/log/cli-20261217_193230.log" <<'EOF'
 E1217 11:32:30.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 46h1m35s.
@@ -127,11 +132,13 @@ cat > "$T/config.json" <<EOF
   },
   "model_aliases": {
     "gemini-4-neon-high":"gemini-4-neon",
+    "gemini-helium-high":"gemini-helium",
     "kimi-code/k3.1-pro":"kimi-k3.1-pro"
   },
   "rates": {
     "claude-opus-5-5": {"verified_on":"2026-12-17","source":"https://platform.claude.com/docs/en/about-claude/pricing","per_million_tokens":{"input":4,"output":20,"cache_read":0.2,"cache_write_5m":5,"cache_write_1h":8}},
     "gemini-4-neon": {"verified_on":"2026-12-17","source":"https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon","per_million_tokens":{"input":3,"output":15,"cache_read":0.15}},
+    "gemini-helium": {"verified_on":"2026-12-21","source":"https://ai.google.dev/gemini-api/docs/pricing#gemini-helium","per_million_tokens":{"input":1.5,"output":7.5,"cache_read":0.075}},
     "kimi-k3.1-pro": {"verified_on":"2026-12-17","source":"https://platform.moonshot.ai/docs/pricing/chat","per_million_tokens":{"input":2,"output":10,"cache_read":0.2,"cache_write_5m":2,"cache_write_1h":4}},
     "gpt-5.5": {"verified_on":"2026-12-21","source":"https://developers.openai.com/api/docs/pricing","per_million_tokens":{"input":5,"output":30,"cache_read":0.5},"long_context":{"threshold":272000,"per_million_tokens":{"input":10,"output":45,"cache_read":1}}},
     "gpt-6.3-astra": {"verified_on":"2026-12-21","source":"https://developers.openai.com/api/docs/pricing","per_million_tokens":{"input":8,"output":40,"cache_read":0.4,"cache_write_5m":10},"long_context":{"threshold":272000,"per_million_tokens":{"input":16,"output":60,"cache_read":0.8,"cache_write_5m":20}}}
@@ -153,13 +160,23 @@ if jq -e '
   .windows[0].services[0].plan_price == 45.16 and
   .windows[0].services[0].responses == 1 and
   .windows[0].services[0].pricing_complete == true and
+  .windows[0].services[0].value_is_lower_bound == false and
   .windows[0].services[0].models[0].tokens.output == 1000000 and
   .windows[0].services[0].models[0].api_value == 29.8 and
   .windows[0].services[0].limit_hits == 1 and
   .windows[0].services[0].verdict == "cancel" and
+  .windows[0].services[1].pricing_complete == true and
+  .windows[0].services[1].value_is_lower_bound == false and
+  (.windows[0].services[1].reason | contains("partial API value") | not) and
+  .windows[0].services[1].api_equivalent_value == 27.3 and
   .windows[0].services[1].models[0].model == "gemini-4-neon" and
   .windows[0].services[1].models[0].responses == 1 and
   .windows[0].services[1].models[0].api_value == 18.15 and
+  .windows[0].services[1].models[1].model == "gemini-helium" and
+  .windows[0].services[1].models[1].logged_as == ["gemini-helium-high"] and
+  .windows[0].services[1].models[1].responses == 1 and
+  .windows[0].services[1].models[1].tokens.cache_write == 0 and
+  .windows[0].services[1].models[1].api_value == 9.15 and
   .windows[0].services[1].limit_hits == 2 and
   .windows[0].services[1].verdict == "downgrade" and
   .windows[0].services[2].plan_price == 35.9 and
@@ -172,6 +189,7 @@ if jq -e '
   .windows[0].services[3].sessions == 1 and
   .windows[0].services[3].responses == 2 and
   .windows[0].services[3].pricing_complete == true and
+  .windows[0].services[3].value_is_lower_bound == false and
   .windows[0].services[3].api_equivalent_value == 11.24 and
   .windows[0].services[3].limit_hits == 2 and
   .windows[0].services[3].verdict == "keep" and
@@ -201,7 +219,8 @@ cat > "$T/config-unpriced.json" <<EOF
   "rates_verified_on": "2026-12-21",
   "verdict_thresholds": {"keep": 1.0, "downgrade": 0.25},
   "subscriptions": {
-    "openai": {"name":"ChatGPT/Codex Plus","billed_price":3000,"billed_currency":"JPY","fx_rate_per_usd":161.57,"period":"month","collector":"codex","roots":["$T/codex-unpriced"]}
+    "openai": {"name":"ChatGPT/Codex Plus","billed_price":3000,"billed_currency":"JPY","fx_rate_per_usd":161.57,"period":"month","collector":"codex","roots":["$T/codex-unpriced"]},
+    "google": {"name":"Google AI Ultra","price":200,"period":"month","collector":"antigravity","roots":["$T/agy-unpriced"]}
   },
   "rates": {}
 }
@@ -209,31 +228,54 @@ EOF
 if "$bin" --config "$T/config-unpriced.json" --now 2026-12-17T12:00:00-08:00 --days 7 --json |
    jq -e '
      .windows[0].services[0].pricing_complete == false and
+     .windows[0].services[0].value_is_lower_bound == true and
      .windows[0].services[0].unpriced_models == ["codex-auto-review"] and
      .windows[0].services[0].models[0].tokens.input == 4000 and
      .windows[0].services[0].models[0].tokens.cache_read == 6000 and
-     .windows[0].services[0].models[0].tokens.output == 500
+     .windows[0].services[0].models[0].tokens.output == 500 and
+     .windows[0].services[1].pricing_complete == false and
+     .windows[0].services[1].value_is_lower_bound == true and
+     .windows[0].services[1].unpriced_models == ["gemini-internal-exp"] and
+     (.windows[0].services[1].reason | contains("(partial API value)"))
    ' >/dev/null; then
-  pass "Codex unpriced internal models retain split tokens and mark partial pricing"
+  pass "unpriced Codex and Antigravity models mark partial pricing and lower bound"
 else
-  fail "Codex unpriced model" "unexpected JSON output"
+  fail "unpriced models" "unexpected JSON output"
+fi
+
+if "$bin" --config "$T/config-unpriced.json" --now 2026-12-17T12:00:00-08:00 --days 7 > "$T/report-unpriced.md" &&
+   grep -q '| Google AI Ultra | \$45.16 | \$0.00+ |' "$T/report-unpriced.md" &&
+   grep -q '(partial API value)' "$T/report-unpriced.md" &&
+   grep -q '| Google AI Ultra | gemini-internal-exp |.*| \$0.00+ |' "$T/report-unpriced.md"; then
+  pass "unpriced Antigravity model renders + and partial API value in Markdown"
+else
+  fail "unpriced Antigravity Markdown" "missing + or partial API value marker"
 fi
 
 if HOME="$T/empty-home" "$bin" --config "$FLAKE/home/ai-usage-report.json" --now 2026-12-21T12:00:00-08:00 \
      --start 2026-12-01 --end 2026-12-01 --json |
-   jq -e '.windows[0].services | map(select(.service == "openai")) | length == 1 and .[0].plan_price == 0.6' >/dev/null; then
-  pass "repo config parses cleanly with openai service"
+   jq -e '.windows[0].services | map(select(.service == "openai")) | length == 1 and .[0].plan_price == 0.6' >/dev/null &&
+   jq -e '
+     .model_aliases["gemini-helium-high"] == "gemini-helium" and
+     .rates["gemini-helium"].per_million_tokens == {"input": 1.5, "output": 7.5, "cache_read": 0.075}
+   ' "$FLAKE/home/ai-usage-report.json" >/dev/null; then
+  pass "repo config parses cleanly with openai service and gemini-helium pricing"
 else
-  fail "repo config" "failed to run with home/ai-usage-report.json"
+  fail "repo config" "failed to validate home/ai-usage-report.json"
 fi
 
 if "$bin" --config "$T/config.json" --now 2026-12-17T12:00:00-08:00 --days 7 > "$T/report.md" &&
    grep -q '^## Last 7 days$' "$T/report.md" &&
    grep -q '| Service | Plan | API value | Value/price |' "$T/report.md" &&
+   grep -q '| Google AI Ultra | \$45.16 | \$27.30 |' "$T/report.md" &&
+   ! grep -q '| Google AI Ultra | \$45.16 | \$27.30+ |' "$T/report.md" &&
+   ! grep -q '(partial API value)' "$T/report.md" &&
+   grep -q 'no separate cache-write fee' "$T/report.md" &&
+   ! grep -q 'cache writes are not; its API value is therefore a lower bound' "$T/report.md" &&
    ! grep -q '^## Month to date$' "$T/report.md"; then
-  pass "--days emits only the requested Markdown window"
+  pass "--days emits accurate Markdown without misleading Antigravity cache-write claim"
 else
-  fail "Markdown invocation" "window or table mismatch"
+  fail "Markdown invocation" "window, table, or Antigravity note mismatch"
 fi
 
 if "$bin" --config "$T/config.json" --now 2026-12-17T12:00:00-08:00 \

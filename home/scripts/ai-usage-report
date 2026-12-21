@@ -560,7 +560,7 @@ def summarize_window(window, subscriptions, collections, rates, aliases, thresho
             "value_price_ratio": round(ratio, 4) if ratio is not None else None,
             "pricing_complete": pricing_complete,
             "unpriced_models": sorted(unpriced),
-            "value_is_lower_bound": subscription["collector"] == "antigravity",
+            "value_is_lower_bound": not pricing_complete,
             "sessions": len(sessions),
             "responses": responses,
             "active_days": len(active_days),
@@ -665,7 +665,7 @@ def markdown(report):
     lines.extend([
         "Notes:",
         "- Claude Code: input, output, cache read and cache write are recorded; repeated message IDs use their final snapshot. Cache-write TTLs are priced separately.",
-        "- Antigravity: input, output and cache read are recorded, but cache writes are not; its API value is therefore a lower bound. Checkpoint totals are excluded; primary executor log lines count quota failures.",
+        "- Antigravity: `input_tokens` already includes uncached/newly cached prompt tokens and Gemini implicit caching has no separate cache-write fee, so `cache_write` is `0` by design rather than an uncounted surcharge. Checkpoint totals are excluded; primary executor log lines count quota failures, and models without a configured public rate are marked `+`.",
         "- Kimi Code: native `usage.record` events provide all four token classes; duplicate `step.end` usage is excluded. Older models without a configured public rate are marked `+`.",
         "- Codex: rollout `token_count` and `token_usage_record` snapshots are deduplicated by cumulative totals and across copied/linked roots; cached input and cache writes are split from total input, and reasoning tokens are included in output. Internal models without a public rate (such as `codex-auto-review`) are marked `+`.",
         "- Limit hits are conservative local error records, not provider-side quota telemetry. Active hours in JSON count hours containing a local usage event.",

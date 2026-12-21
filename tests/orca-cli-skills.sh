@@ -203,10 +203,18 @@ else fail "exit status" "unknown command exited $rc"; fi
 # directly from app.asar.unpacked (1.4.284's afterPack prunes unused shared JS
 # from app.asar.unpacked after packing, so full `asar extract` hits ENOENT);
 # fall back to `asar extract-file` for the packed main bundle if needed.
+# For local fork builds (`<ver>-local.<shortsha>`), `orcaSkillsSrc` pins the
+# upstream base commit (skills/ untouched) while the build stamps its own fork
+# commit as `sourceCommit`; exact skill bytes are still verified below against
+# `current-manifest.json`.
 rev=$(nix eval --raw "$HM.home.file" --apply 'f: f.".claude/skills/orca-cli".source' 2>/dev/null | sed -nE 's|.*-orca-skills-([0-9a-f]{40})/.*|\1|p')
 if [ -n "$rev" ] && grep -a -q -F "sourceCommit:\`$rev\`" \
   "$contents"/resources/app.asar.unpacked/out/renderer/assets/use-bundled-skill-install-action-*.js 2>/dev/null; then
   pass "skills rev ${rev:0:8} is this build's sourceCommit"
+elif [ -n "$rev" ] && [[ "$want_version" == *-local.* ]] \
+  && grep -a -q -F "sourceCommit:\`${want_version##*-local.}" \
+    "$contents"/resources/app.asar.unpacked/out/renderer/assets/use-bundled-skill-install-action-*.js 2>/dev/null; then
+  pass "fork build ${want_version} stamps matching sourceCommit (skills pinned to base ${rev:0:8})"
 else fail "skills rev" "'${rev:-unparsed}' is not the sourceCommit in app.asar.unpacked"; fi
 
 for s in $SKILLS; do

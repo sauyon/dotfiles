@@ -47,7 +47,7 @@ host=$(cat /etc/hostname 2>/dev/null); host=${host:-$(uname -n)}
 ORCA="${1:-}"
 if [ -z "$ORCA" ]; then
   drv=$(nix eval --raw "$FLAKE#homeConfigurations.$host.config.home.packages" \
-    --apply 'ps: (builtins.head (builtins.filter (p: builtins.match "orca-[0-9.]+" (p.name or "") != null) ps)).drvPath') \
+    --apply 'ps: (builtins.head (builtins.filter (p: (p.pname or "") == "orca") ps)).drvPath') \
     || { echo "orca is not in home.packages here" >&2; exit 1; }
   ORCA=$(nix-store --realise "$drv" | tail -1) || { echo "could not build orca" >&2; exit 1; }
 fi

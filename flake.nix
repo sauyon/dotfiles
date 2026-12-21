@@ -85,6 +85,43 @@
         base = prev.forgejo-cli;
       };
     };
+    # Declarative Orca Linux release spec, exposed as `pkgs.orca-ide` (keeping
+    # nixpkgs' GNOME screen reader `pkgs.orca` untouched). Supports either a
+    # single AppImage `src = { url; hash; }` (upstream stablyai/orca GitHub
+    # releases) or chunked Forgejo Generic Package `parts` reassembled with
+    # size + sha256 verification. Reverting to an upstream release is a single
+    # replacement of this `orcaRelease` block. See ./nix/orca.nix.
+    orcaRelease = {
+      version = "1.4.302-local.698d52d3fcc";
+      parts = {
+        baseUrl = "https://forge.ko.ag/api/packages/sauyon/generic/orca/1.4.302-local.698d52d3fcc";
+        sha256Hex = "543adac641d3b6b41ee8f857193e08f32ac087535a71bd257febb149c4f548b2";
+        size = 578500912;
+        files = [
+          { name = "orca-linux.AppImage.part00"; hash = "sha256-Zb7XAEBdeQ597iblDfUuwA25xZiXT1Xt6+uIK+5Wnas="; }
+          { name = "orca-linux.AppImage.part01"; hash = "sha256-bSYTSFkwdpx0MvTmb1xszvH3R2M3ycVYcBVXJ3v+FRE="; }
+          { name = "orca-linux.AppImage.part02"; hash = "sha256-hKQ+bC4NOwEyEbDlxNciVAbFtJ/lbUiEN9s2Sacgh3E="; }
+          { name = "orca-linux.AppImage.part03"; hash = "sha256-+rhn8z3yS9Z/OX7AE3H7ir8P4LWhzxOjhf/We8eFPdE="; }
+          { name = "orca-linux.AppImage.part04"; hash = "sha256-Ja8jGjBAI+TjVU8neAe52CB48gtC6xXFNZG3fVmysho="; }
+          { name = "orca-linux.AppImage.part05"; hash = "sha256-BWM2FvkWvN1gVPslN6MQmsCXUsPvYwK6Bf6vxeR/2Ns="; }
+          { name = "orca-linux.AppImage.part06"; hash = "sha256-A5f/kfGIp0M76oEzlqDMMDOwELHes8hkX2AEYk6r/OI="; }
+        ];
+      };
+      # Upstream stablyai/orca base commit for skills/ and src/shared/keybindings/
+      # (neither fork patch touches skills/ or src/shared/keybindings/).
+      skills = {
+        owner = "stablyai";
+        repo = "orca";
+        rev = "15f0e7bd2958967cdd7251943ab01540d4ae663e";
+        hash = "sha256-TinqEXEBBgFP8o5TrBlC7S7Qv5+UGk31rVm7GD4aaPw=";
+      };
+    };
+    orcaOverlay = final: prev: {
+      orca-ide = import ./nix/orca.nix {
+        pkgs = final;
+        release = orcaRelease;
+      };
+    };
     # Workaround for nixpkgs' xorg package-set deprecation: nix-community/nixGL
     # main still takes `xorg` and references `xorg.{libX11,libxcb,libxshmfence}`
     # in nixVulkanMesa (upstream PRs #223/#226 fix it, but predate PR #227's
@@ -120,7 +157,7 @@
         nixVulkanIntel = ng.nixVulkanIntel;
       };
     mkHome = system: machine: home-manager.lib.homeManagerConfiguration {
-      pkgs = (nixpkgs.legacyPackages.${system}.appendOverlays [ fjOverlay ]);
+      pkgs = (nixpkgs.legacyPackages.${system}.appendOverlays [ fjOverlay orcaOverlay ]);
       extraSpecialArgs = {
         inherit sops-nix walker mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex machine;
         inherit dotfiles-private kube;
@@ -135,6 +172,8 @@
     };
     linuxHome = mkHome "x86_64-linux";
   in {
+    overlays.orca = orcaOverlay;
+
     homeConfigurations.utsuho = linuxHome {
       hostname = "utsuho";
       gui = true;

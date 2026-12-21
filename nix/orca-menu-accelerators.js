@@ -105,44 +105,35 @@ const applyPatches = (content, patches, fileLabel) => {
   return out;
 };
 
-// As of 1.4.290, out/main/index.js loads out/main/main-runtime.js, which
-// synchronously requires the packed out/main/chunks/main-startup-*.js chunk
-// holding the entire app menu (including File > Quit) and Menu.setApplicationMenu.
+// As of 1.4.302 (15f0e7bd295), upstream split the main bundle chunks:
+//   - out/main/chunks/main-startup-*.js: loaded synchronously at startup; holds
+//     File > Quit (`menu.quit` / bare `quit` role) and the macOS tray helper.
+//     Our runtime `Menu.setApplicationMenu` wrapper + Super-chord dispatch is
+//     appended here so it installs before any window or menu is created.
+//   - out/main/chunks/main-lazy-backend-ready-*.js: holds the rest of the app
+//     menu (Edit/View items + `Menu.setApplicationMenu`).
+//   - out/main/chunks/packed-backend-*.js: holds `loadInternal` /
+//     `carryChatUiChoices`, where declarative profile settings are wired in.
 const mainChunks = lookup('out/main/chunks');
-const startupNames = Object.entries(mainChunks?.files || {})
-  .filter(([name, entry]) => /^main-startup-[^/]+\.js$/.test(name) && !entry.files && !entry.unpacked)
-  .map(([name]) => name);
-if (startupNames.length !== 1) {
-  console.error(`orca: expected 1 packed main-startup chunk in out/main/chunks, found ${JSON.stringify(startupNames)}`);
-  process.exit(1);
-}
-const startupRel = `out/main/chunks/${startupNames[0]}`;
+const findSinglePackedChunk = (pattern, label) => {
+  const matches = Object.entries(mainChunks?.files || {})
+    .filter(([name, entry]) => pattern.test(name) && !entry.files && !entry.unpacked)
+    .map(([name]) => name);
+  if (matches.length !== 1) {
+    console.error(`orca: expected 1 packed ${label} chunk in out/main/chunks, found ${JSON.stringify(matches)}`);
+    process.exit(1);
+  }
+  return `out/main/chunks/${matches[0]}`;
+};
+
+const startupRel = findSinglePackedChunk(/^main-startup-[^/]+\.js$/, 'main-startup');
 let startup = readPacked(startupRel);
+
+const lazyReadyRel = findSinglePackedChunk(/^main-lazy-backend-ready-[^/]+\.js$/, 'main-lazy-backend-ready');
+let lazyReady = readPacked(lazyReadyRel);
 
 // Each entry: [needle, replacement, why]. All must match exactly once.
 const STARTUP_PATCHES = [
-  // Edit > Undo / Redo roles: inert off macOS upstream (registerAccelerator:!1
-  // spread from a minified k as of 1.4.301), so a field had only Chromium's Ctrl+Z.
-  ['{role:`undo`,label:z(`menu.undo`,`Undo`),...k}', '{role:`undo`,label:z(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
-  ['{role:`redo`,label:z(`menu.redo`,`Redo`),...k}', '{role:`redo`,label:z(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
-  // Edit > Cut role: Electron registers Ctrl+X for it, which took C-x from
-  // the terminal (emacs C-x C-s, etc). The item is built by a minified
-  // (role, key, label) helper -- Gm({role:e,label:z(t,n)}) as of 1.4.301,
-  // renamed by the minifier on most bumps -- so the call is replaced with
-  // the same object plus the accelerator.
-  ['Gm(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:z(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
-  // Edit > Copy and Select All (as of 1.4.301): Command+C / Command+A on
-  // macOS, no accelerator anywhere else.
-  ['...n?{accelerator:e===`copy`?`Command+C`:`Command+A`}:{}', '...{accelerator:e===`copy`?`Super+C`:`Super+A`}', 'copy and select-all accelerators'],
-  // Edit > Paste: CmdOrCtrl+V. The click handler stays.
-  ['accelerator:`CmdOrCtrl+V`', 'accelerator:`Super+V`', 'paste accelerator'],
-  // View > Toggle Full Screen role: F11 off macOS, which a terminal F11
-  // (less, etc) should get; the Mac chord is Ctrl+Cmd+F. Same Gm shape as
-  // cut. (Window > Zoom has no chord on either platform: no patch.)
-  ['Gm(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:z(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
-  // View > Toggle Developer Tools: the role MenuItem's accelerator is passed
-  // through -- Ctrl+Shift+I here, Alt+Cmd+I on macOS.
-  ['accelerator:t.accelerator??void 0', 'accelerator:`Super+Alt+I`', 'devtools accelerator'],
   // File > Quit: with an onQuit handler, CmdOrCtrl+Q on every platform but
   // win32, spread from a platform ternary; without one, the bare quit role,
   // which Electron gives its own CommandOrControl+Q.
@@ -151,8 +142,45 @@ const STARTUP_PATCHES = [
 ];
 startup = applyPatches(startup, STARTUP_PATCHES, startupRel);
 
-const mainRel = 'out/main/main-runtime.js';
-let main = readPacked(mainRel);
+const LAZY_READY_PATCHES = [
+  // Edit > Undo / Redo roles: inert off macOS upstream (registerAccelerator:!1
+  // spread from a minified k), so a field had only Chromium's Ctrl+Z.
+  ['{role:`undo`,label:s.do(`menu.undo`,`Undo`),...k}', '{role:`undo`,label:s.do(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
+  ['{role:`redo`,label:s.do(`menu.redo`,`Redo`),...k}', '{role:`redo`,label:s.do(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
+  // Edit > Cut role: Electron registers Ctrl+X for it, which took C-x from
+  // the terminal (emacs C-x C-s, etc). Built by minified helper
+  // `function J(e,t,n){return{role:e,label:s.do(t,n)}}` as of 15f0e7bd295, so
+  // the call is replaced with the same object plus the accelerator.
+  ['J(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:s.do(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
+  // Edit > Copy and Select All: Command+C / Command+A on macOS, none elsewhere.
+  ['...n?{accelerator:e===`copy`?`Command+C`:`Command+A`}:{}', '...{accelerator:e===`copy`?`Super+C`:`Super+A`}', 'copy and select-all accelerators'],
+  // Edit > Paste: CmdOrCtrl+V. The click handler stays.
+  ['accelerator:`CmdOrCtrl+V`', 'accelerator:`Super+V`', 'paste accelerator'],
+  // View > Toggle Full Screen role: F11 off macOS, which a terminal F11
+  // (less, etc) should get; the Mac chord is Ctrl+Cmd+F.
+  ['J(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:s.do(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
+  // View > Toggle Developer Tools: the role MenuItem's accelerator is passed
+  // through -- Ctrl+Shift+I here, Alt+Cmd+I on macOS.
+  ['accelerator:t.accelerator??void 0', 'accelerator:`Super+Alt+I`', 'devtools accelerator'],
+];
+lazyReady = applyPatches(lazyReady, LAZY_READY_PATCHES, lazyReadyRel);
+
+let backendRel = null;
+let backend = null;
+if (settingsFile) {
+  const backendCandidates = Object.entries(mainChunks?.files || {})
+    .filter(([name, entry]) => /^packed-backend-[^/]+\.js$/.test(name) && !entry.files && !entry.unpacked)
+    .map(([name]) => `out/main/chunks/${name}`)
+    .filter((rel) => readPacked(rel).includes('this.cohorts.carryChatUiChoices('));
+  if (backendCandidates.length !== 1) {
+    console.error(
+      `orca: expected 1 packed-backend chunk containing carryChatUiChoices, found ${JSON.stringify(backendCandidates)}`,
+    );
+    process.exit(1);
+  }
+  backendRel = backendCandidates[0];
+  backend = readPacked(backendRel);
+}
 
 // The dispatch appended below unregisters every app-menu item by wrapping
 // Menu.setApplicationMenu, so that must stay the only way a menu is set,
@@ -169,7 +197,12 @@ const walkPacked = (dir, pfx) => {
     else if (!entry.unpacked && rel.startsWith('out/') && /\.(c|m)?js$/.test(name)) {
       jsFiles.push({
         rel,
-        read: () => (rel === startupRel ? startup : rel === mainRel ? main : raw.subarray(dataBase + Number(entry.offset), dataBase + Number(entry.offset) + entry.size).toString('utf8')),
+        read: () => (
+          rel === startupRel ? startup
+            : rel === lazyReadyRel ? lazyReady
+              : rel === backendRel ? backend
+                : raw.subarray(dataBase + Number(entry.offset), dataBase + Number(entry.offset) + entry.size).toString('utf8')
+        ),
       });
     }
   }
@@ -405,18 +438,18 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateNeedle =
-    'b={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(v,i,r),s),c),c),c),c),s,y),chatUiLaunchTipAudience:y}';
-  const loadStateMatches = main.split(loadStateNeedle).length - 1;
+    'y={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(kdi(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(_,a,r),c),l),l),l),l,this.runtime),l),c,v),chatUiLaunchTipAudience:v}';
+  const loadStateMatches = backend.split(loadStateNeedle).length - 1;
   if (loadStateMatches !== 1) {
     console.error(
-      `orca: declarative settings patch: ${loadStateMatches} matches in ${mainRel}, want 1`,
+      `orca: declarative settings patch: ${loadStateMatches} matches in ${backendRel}, want 1`,
     );
     process.exit(1);
   }
   const loadStateReplacement =
-    'b=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(v,i,r),s),c),c),c),c),s,y),chatUiLaunchTipAudience:y},this.runtime)';
-  main = main.replace(loadStateNeedle, loadStateReplacement);
-  main += `
+    'y=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(kdi(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(_,a,r),c),l),l),l),l,this.runtime),l),c,v),chatUiLaunchTipAudience:v},this.runtime)';
+  backend = backend.replace(loadStateNeedle, loadStateReplacement);
+  backend += `
 /* orca: declarative profile settings (nix/orca-menu-accelerators.js) */
 function __applyNixOrcaSettings(state, runtime) {
   const desired = ${JSON.stringify(desiredSettings)};
@@ -437,14 +470,16 @@ function __applyNixOrcaSettings(state, runtime) {
 }
 
 syntaxCheck(startupRel, startup);
-syntaxCheck(mainRel, main);
+syntaxCheck(lazyReadyRel, lazyReady);
+if (backendRel) syntaxCheck(backendRel, backend);
 
 // Rebuild the packed payload section in header order, substituting only the
-// two patched packed files and leaving every unpacked entry verbatim.
+// patched packed chunks and leaving every unpacked entry verbatim.
 const replacements = new Map([
   [startupRel, Buffer.from(startup, 'utf8')],
-  [mainRel, Buffer.from(main, 'utf8')],
+  [lazyReadyRel, Buffer.from(lazyReady, 'utf8')],
 ]);
+if (backendRel) replacements.set(backendRel, Buffer.from(backend, 'utf8'));
 const chunks = [];
 let nextOffset = 0;
 const rewritePacked = (dir, pfx) => {

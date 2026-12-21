@@ -60,7 +60,7 @@ HOSTNAME_=$(host cat /etc/hostname) || { echo "cannot reach the host" >&2; exit 
 ORCA="${1:-}"
 if [ -z "$ORCA" ]; then
   drv=$(nix eval --raw "$FLAKE#homeConfigurations.$HOSTNAME_.config.home.packages" \
-    --apply 'ps: (builtins.head (builtins.filter (p: builtins.match "orca-[0-9.]+" (p.name or "") != null) ps)).drvPath') \
+    --apply 'ps: (builtins.head (builtins.filter (p: (p.pname or "") == "orca") ps)).drvPath') \
     || { echo "orca is not in home.packages here" >&2; exit 1; }
   ORCA=$(nix-store --realise "$drv" | tail -1) || { echo "could not build orca" >&2; exit 1; }
 fi
@@ -355,7 +355,7 @@ cli=${ORCA_CLI:-}
 if [ -z "$cli" ]; then
   # Realised by drv, as the GUI is above: a bare output path cannot be built.
   clidrv=$(nix eval --raw "$FLAKE#homeConfigurations.$HOSTNAME_.config.home.packages" \
-    --apply 'ps: let c = builtins.filter (p: builtins.match "orca-cli-[0-9.]+" (p.name or "") != null) ps;
+    --apply 'ps: let c = builtins.filter (p: (p.pname or "") == "orca-cli") ps;
                  in if c == [] then "" else (builtins.head c).drvPath') \
     || { echo "could not evaluate home.packages for orca-cli" >&2; exit 1; }
   if [ -n "$clidrv" ]; then

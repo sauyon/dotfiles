@@ -50,7 +50,7 @@
     # `nix flake update` does not silently drift it out of sync with
     # nix/ko-auth.nix's and nix/ko-mail.nix's vendorHashes; shallow=1 pulls only
     # the pinned commit instead of full repo history.
-    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=f7c3ce4e412712beffbdbdd4d64e388a0ce3eaa9&shallow=1";
+    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=f63d612e86ca2aab5c244bc6576135465abc31cc&shallow=1";
     kube.flake = false;
     # Zen browser. Not in nixpkgs (checked against this lock), so it comes from
     # the community flake, which ships the `zen-beta` package plus a

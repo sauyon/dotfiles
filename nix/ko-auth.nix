@@ -128,7 +128,7 @@ pkgs.buildGoModule {
         echo "$config_out" >&2
         exit 1
       }
-      for tok in external_account "ko-auth gcp-exec --scope $scope" /v1/gcp/token; do
+      for tok in external_account "ko-auth gcp-exec --scope $scope" /v1/gcp/token token_info_url /v1/gcp/introspect; do
         case "$config_out" in
           *"$tok"*) ;;
           *)
@@ -138,6 +138,13 @@ pkgs.buildGoModule {
             ;;
         esac
       done
+      case "$config_out" in
+        *service_account_impersonation_url*)
+          echo "ko-auth gcp-config --scope $scope unexpectedly enabled client-side service account impersonation" >&2
+          echo "$config_out" >&2
+          exit 1
+          ;;
+      esac
     done
 
     check_tmp=$(mktemp -d)
@@ -175,6 +182,15 @@ pkgs.buildGoModule {
           ;;
       esac
     }
+
+    # gcp-config accepts only a canonical HTTPS origin, before any network access
+    for broker_url in 'HTTPS://broker.example' 'https://broker.example?q=1'; do
+      assert_fail_contains "gcp-config rejects malformed broker URL $broker_url" \
+        "invalid --broker-url" \
+        gcp-config --scope gcp:admin \
+        --audience //iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/ko-auth/providers/secguard \
+        --broker-url "$broker_url"
+    done
 
     # kube:secrets + --namespace and kube:breakglass validation
     assert_fail_contains "request kube:secrets missing namespace" \

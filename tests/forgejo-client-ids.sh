@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 rendered=$(nix eval --json .#homeConfigurations --apply '
   builtins.mapAttrs (_: home: home.config.xdg.configFile."forgejo-cli/client_ids".text)
 ')
+# The interpolations below belong to Nix.
+# shellcheck disable=SC2016
 nix-instantiate --eval --strict --argstr rendered "$rendered" --expr '
   { rendered }:
   let

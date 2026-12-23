@@ -23,6 +23,13 @@ import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+try:
+    from PIL import Image as _PILImage
+    from PIL import ImageFile as _PILImageFile
+except ImportError:
+    _PILImage = None
+    _PILImageFile = None
+
 DEFAULT_URL = "http://127.0.0.1:8188"
 DEFAULT_CLIP = "qwen_3_06b_base.safetensors"
 DEFAULT_CLIP_TYPE = "stable_diffusion"
@@ -38,6 +45,7 @@ DEFAULT_PREFIX = "comfy-gen"
 DEFAULT_TIMEOUT = 600.0
 DEFAULT_POLL_INTERVAL = 0.5
 READ_CHUNK_SIZE = 65536
+SEND_CHUNK_SIZE = 16384
 MAX_SEED = (1 << 53) - 1
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -215,6 +223,39 @@ def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]
 
 def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
     safe_name, safe_sub = validate_output_components(filename, subfolder)
+    if base_dir.exists():
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            cur_fd = os.open(str(base_dir), os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise ComfyError(f"unable to open output directory {base_dir}: {exc}") from exc
+        try:
+            sub_exists = True
+            if safe_sub:
+                for part in safe_sub.split("/"):
+                    try:
+                        next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                    except FileNotFoundError:
+                        sub_exists = False
+                        break
+                    except OSError as exc:
+                        raise ComfyError(
+                            f"refusing unsafe subfolder component {part!r} under {base_dir}: {exc}"
+                        ) from exc
+                    os.close(cur_fd)
+                    cur_fd = next_fd
+            if sub_exists:
+                try:
+                    st = os.lstat(safe_name, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    st = None
+                if st is not None and stat.S_ISLNK(st.st_mode):
+                    raise ComfyError(
+                        f"refusing symlink output path inside {base_dir}: subfolder={subfolder!r}, filename={filename!r}"
+                    )
+        finally:
+            os.close(cur_fd)
+
     base_real = os.path.realpath(base_dir)
     candidate = Path(base_real) / safe_sub / safe_name if safe_sub else Path(base_real) / safe_name
     if candidate.is_symlink():
@@ -528,6 +569,50 @@ def _create_connection_with_deadline(
     raise OSError("getaddrinfo returns an empty list")
 
 
+def _send_with_deadline(
+    conn: http.client.HTTPConnection,
+    data: Any,
+    config: _DeadlineConfig,
+) -> None:
+    if conn.sock is None:
+        if conn.auto_open:
+            conn.connect()
+        else:
+            raise http.client.NotConnected()
+
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        view = memoryview(data)
+        offset = 0
+        total = len(view)
+        while offset < total:
+            if config.deadline is not None:
+                rem = config.deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("deadline exceeded while sending request")
+                conn.sock.settimeout(min(rem, config.max_timeout))
+            end = min(offset + SEND_CHUNK_SIZE, total)
+            conn.sock.sendall(view[offset:end])
+            offset = end
+            if config.deadline is not None and time.monotonic() >= config.deadline:
+                raise TimeoutError("deadline exceeded while sending request")
+        return
+
+    if hasattr(data, "read"):
+        while True:
+            chunk = data.read(SEND_CHUNK_SIZE)
+            if not chunk:
+                break
+            _send_with_deadline(conn, chunk, config)
+        return
+
+    if isinstance(data, str):
+        _send_with_deadline(conn, data.encode("iso-8859-1"), config)
+        return
+
+    for part in data:
+        _send_with_deadline(conn, part, config)
+
+
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args: Any, deadline_config: _DeadlineConfig, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -542,6 +627,9 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
         )
         if self._tunnel_host:
             self._tunnel()
+
+    def send(self, data: Any) -> None:
+        _send_with_deadline(self, data, self._deadline_config)
 
     def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
         return _DeadlineHTTPResponse(sock, *args, deadline_config=self._deadline_config, **kwargs)
@@ -577,8 +665,35 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
             self.sock = None
             raise TimeoutError("deadline exceeded during TLS handshake")
 
+    def send(self, data: Any) -> None:
+        _send_with_deadline(self, data, self._deadline_config)
+
     def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
         return _DeadlineHTTPResponse(sock, *args, deadline_config=self._deadline_config, **kwargs)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def _reject_redirect(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP {code} redirects are not allowed",
+            headers,
+            fp,
+        )
+
+    http_error_301 = _reject_redirect
+    http_error_302 = _reject_redirect
+    http_error_303 = _reject_redirect
+    http_error_307 = _reject_redirect
+    http_error_308 = _reject_redirect
 
 
 class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
@@ -607,7 +722,11 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
 
 def build_opener(url: str) -> urllib.request.OpenerDirector:
     cfg = _DeadlineConfig()
-    handlers: list[Any] = [_DeadlineHTTPHandler(cfg), _DeadlineHTTPSHandler(cfg)]
+    handlers: list[Any] = [
+        _NoRedirectHandler(),
+        _DeadlineHTTPHandler(cfg),
+        _DeadlineHTTPSHandler(cfg),
+    ]
     if is_local_url(url):
         handlers.insert(0, urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
@@ -790,6 +909,8 @@ def http_request(
             else:
                 detail = format_comfy_api_errors(parsed) or text[:500]
         msg = f"ComfyUI HTTP {exc.code} on {method} {url}"
+        if 300 <= exc.code < 400:
+            msg += ": HTTP redirects are not allowed"
         if detail:
             msg += f": {detail}"
         raise ComfyError(msg) from exc
@@ -1010,18 +1131,58 @@ def build_view_url(base_url: str, img: dict[str, str]) -> str:
     return f"{base_url}/view?{query}"
 
 
-def _is_complete_png(data: bytes) -> bool:
+_PNG_COLOR_CHANNELS: dict[int, tuple[int, set[int]]] = {
+    0: (1, {1, 2, 4, 8, 16}),
+    2: (3, {8, 16}),
+    3: (1, {1, 2, 4, 8}),
+    4: (2, {8, 16}),
+    6: (4, {8, 16}),
+}
+_PNG_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def _png_scanline_passes(width: int, height: int, bits_per_pixel: int, interlace: int) -> list[tuple[int, int]]:
+    if interlace == 0:
+        row_bytes = (width * bits_per_pixel + 7) // 8
+        return [(height, 1 + row_bytes)]
+    passes: list[tuple[int, int]] = []
+    for x0, y0, dx, dy in _PNG_ADAM7_PASSES:
+        if width > x0 and height > y0:
+            pw = (width - x0 + dx - 1) // dx
+            ph = (height - y0 + dy - 1) // dy
+            row_bytes = (pw * bits_per_pixel + 7) // 8
+            passes.append((ph, 1 + row_bytes))
+    return passes
+
+
+def _is_complete_png_stdlib(data: bytes) -> bool:
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return False
     pos = 8
     seen_ihdr = False
-    seen_idat = False
+    seen_plte = False
+    idat_chunks: list[bytes] = []
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = 0
+    interlace = 0
+
     while pos + 12 <= len(data):
         chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
         chunk_type = data[pos + 4:pos + 8]
         chunk_end = pos + 12 + chunk_len
         if chunk_end > len(data):
             return False
+        chunk_payload = data[pos + 8:pos + 8 + chunk_len]
         crc_expected = struct.unpack(">I", data[pos + 8 + chunk_len:chunk_end])[0]
         crc_actual = zlib.crc32(data[pos + 4:pos + 8 + chunk_len]) & 0xFFFFFFFF
         if crc_actual != crc_expected:
@@ -1029,248 +1190,77 @@ def _is_complete_png(data: bytes) -> bool:
         if pos == 8:
             if chunk_type != b"IHDR" or chunk_len != 13:
                 return False
-            width, height = struct.unpack(">II", data[pos + 8:pos + 16])
-            if width == 0 or height == 0:
+            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+                ">IIBBBBB", chunk_payload
+            )
+            if width == 0 or height == 0 or compression != 0 or filter_method != 0 or interlace not in (0, 1):
+                return False
+            spec = _PNG_COLOR_CHANNELS.get(color_type)
+            if spec is None or bit_depth not in spec[1]:
                 return False
             seen_ihdr = True
+        elif chunk_type == b"PLTE":
+            if chunk_len == 0 or chunk_len % 3 != 0:
+                return False
+            seen_plte = True
         elif chunk_type == b"IDAT":
-            seen_idat = True
+            idat_chunks.append(chunk_payload)
         elif chunk_type == b"IEND":
-            return seen_ihdr and seen_idat and chunk_len == 0 and chunk_end == len(data)
+            if not (seen_ihdr and idat_chunks and chunk_len == 0 and chunk_end == len(data)):
+                return False
+            if color_type == 3 and not seen_plte:
+                return False
+            channels = _PNG_COLOR_CHANNELS[color_type][0]
+            passes = _png_scanline_passes(width, height, channels * bit_depth, interlace)
+            expected_len = sum(rows * stride for rows, stride in passes)
+            if expected_len <= 0:
+                return False
+            decomp = zlib.decompressobj()
+            try:
+                raw = decomp.decompress(b"".join(idat_chunks), expected_len + 1)
+                raw += decomp.flush()
+            except zlib.error:
+                return False
+            if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
+                return False
+            offset = 0
+            for rows, stride in passes:
+                for _ in range(rows):
+                    if raw[offset] > 4:
+                        return False
+                    offset += stride
+            return offset == expected_len
         pos = chunk_end
     return False
 
 
-def _is_complete_jpeg(data: bytes) -> bool:
-    n = len(data)
-    if n < 16 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+def _decode_with_pillow(data: bytes) -> bool:
+    if _PILImage is None or _PILImageFile is None:
         return False
-    sof_markers = {
-        0xC0, 0xC1, 0xC2, 0xC3,
-        0xC5, 0xC6, 0xC7,
-        0xC9, 0xCA, 0xCB,
-        0xCD, 0xCE, 0xCF,
-    }
-    standalone_markers = {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7}
-    pos = 2
-    seen_sof = False
-    seen_sos = False
-    while pos < n:
-        if data[pos] != 0xFF:
-            return False
-        while pos < n and data[pos] == 0xFF:
-            pos += 1
-        if pos >= n:
-            return False
-        marker = data[pos]
-        pos += 1
-        if marker == 0xD9:
-            return seen_sof and seen_sos and pos == n
-        if marker == 0xD8 or marker == 0x00:
-            return False
-        if marker in standalone_markers:
-            continue
-        if pos + 2 > n:
-            return False
-        seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
-        if seg_len < 2 or pos + seg_len > n:
-            return False
-        if marker in sof_markers:
-            if seg_len < 8:
+    _PILImageFile.LOAD_TRUNCATED_IMAGES = False
+    try:
+        with _PILImage.open(io.BytesIO(data)) as img:
+            img.verify()
+        with _PILImage.open(io.BytesIO(data)) as img:
+            if img.width <= 0 or img.height <= 0:
                 return False
-            height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
-            if width == 0 or height == 0:
-                return False
-            seen_sof = True
-        elif marker == 0xDA:
-            if not seen_sof or seg_len < 6:
-                return False
-            seen_sos = True
-            pos += seg_len
-            scan_start = pos
-            while pos < n:
-                if data[pos] == 0xFF:
-                    j = pos
-                    while j < n and data[j] == 0xFF:
-                        j += 1
-                    if j >= n:
-                        return False
-                    nxt = data[j]
-                    if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
-                        pos = j + 1
-                        continue
-                    break
-                pos += 1
-            if pos <= scan_start or pos >= n:
-                return False
-            continue
-        pos += seg_len
-    return False
-
-
-def _is_complete_gif(data: bytes) -> bool:
-    n = len(data)
-    if n < 14 or not data.startswith((b"GIF87a", b"GIF89a")) or data[-1] != 0x3B:
+            img.load()
+        return True
+    except Exception:
         return False
-    width, height = struct.unpack("<HH", data[6:10])
-    if width == 0 or height == 0:
-        return False
-    packed = data[10]
-    pos = 13
-    if packed & 0x80:
-        gct_size = 3 * (1 << ((packed & 0x07) + 1))
-        pos += gct_size
-    if pos >= n:
-        return False
-
-    def _skip_subblocks(idx: int) -> int:
-        while idx < n:
-            sub_len = data[idx]
-            idx += 1
-            if sub_len == 0:
-                return idx
-            idx += sub_len
-            if idx > n:
-                return -1
-        return -1
-
-    seen_image = False
-    while pos < n:
-        introducer = data[pos]
-        pos += 1
-        if introducer == 0x3B:
-            return seen_image and pos == n
-        if introducer == 0x2C:
-            if pos + 9 > n:
-                return False
-            img_packed = data[pos + 8]
-            pos += 9
-            if img_packed & 0x80:
-                lct_size = 3 * (1 << ((img_packed & 0x07) + 1))
-                pos += lct_size
-            if pos >= n:
-                return False
-            pos += 1  # LZW minimum code size
-            pos = _skip_subblocks(pos)
-            if pos < 0:
-                return False
-            seen_image = True
-        elif introducer == 0x21:
-            if pos >= n:
-                return False
-            pos += 1  # extension label
-            pos = _skip_subblocks(pos)
-            if pos < 0:
-                return False
-        else:
-            return False
-    return False
-
-
-def _is_complete_webp(data: bytes) -> bool:
-    n = len(data)
-    if n < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-        return False
-    riff_size = struct.unpack("<I", data[4:8])[0]
-    if riff_size < 12 or n != riff_size + 8:
-        return False
-    pos = 12
-    seen_image_chunk = False
-    while pos + 8 <= n:
-        fourcc = data[pos:pos + 4]
-        chunk_len = struct.unpack("<I", data[pos + 4:pos + 8])[0]
-        payload_end = pos + 8 + chunk_len
-        if payload_end > n:
-            return False
-        if fourcc in (b"VP8 ", b"VP8L", b"VP8X") and chunk_len > 0:
-            seen_image_chunk = True
-        pos = payload_end + (chunk_len & 1)
-        if pos > n:
-            return False
-    return seen_image_chunk and pos == n
-
-
-def _is_complete_tiff(data: bytes) -> bool:
-    n = len(data)
-    if n < 14:
-        return False
-    if data[:2] == b"II":
-        endian = "<"
-    elif data[:2] == b"MM":
-        endian = ">"
-    else:
-        return False
-    magic = struct.unpack(endian + "H", data[2:4])[0]
-    if magic != 42:
-        return False
-    ifd_offset = struct.unpack(endian + "I", data[4:8])[0]
-    if ifd_offset < 8 or ifd_offset + 2 > n:
-        return False
-    entry_count = struct.unpack(endian + "H", data[ifd_offset:ifd_offset + 2])[0]
-    if entry_count == 0:
-        return False
-    ifd_end = ifd_offset + 2 + entry_count * 12 + 4
-    return ifd_end <= n
-
-
-def _is_complete_bmp(data: bytes) -> bool:
-    n = len(data)
-    if n < 26 or data[:2] != b"BM":
-        return False
-    bmp_size = struct.unpack("<I", data[2:6])[0]
-    pixel_offset = struct.unpack("<I", data[10:14])[0]
-    dib_size = struct.unpack("<I", data[14:18])[0]
-    if dib_size < 12 or pixel_offset < 14 + dib_size:
-        return False
-    return bmp_size > pixel_offset and n == bmp_size
-
-
-def _is_complete_isobmff(data: bytes) -> bool:
-    pos = 0
-    boxes = 0
-    while pos + 8 <= len(data):
-        size = struct.unpack(">I", data[pos:pos + 4])[0]
-        if size == 0:
-            return boxes > 0
-        if size == 1:
-            if pos + 16 > len(data):
-                return False
-            size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
-            if size < 16:
-                return False
-        elif size < 8:
-            return False
-        if pos + size > len(data):
-            return False
-        pos += size
-        boxes += 1
-    return boxes >= 2 and pos == len(data)
 
 
 def _is_valid_image_payload(data: bytes) -> bool:
     if len(data) < 4:
         return False
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return _is_complete_png(data)
-    if data.startswith(b"\xff\xd8"):
-        return _is_complete_jpeg(data)
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return _is_complete_gif(data)
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return _is_complete_webp(data)
-    if data.startswith(b"BM"):
-        return _is_complete_bmp(data)
-    if data.startswith((b"II*\x00", b"MM\x00*")):
-        return _is_complete_tiff(data)
-    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (
-        b"avif",
-        b"avis",
-        b"mif1",
-        b"msf1",
-        b"heic",
-        b"heix",
-    ):
-        return _is_complete_isobmff(data)
+        if not _is_complete_png_stdlib(data):
+            return False
+        if _PILImage is not None:
+            return _decode_with_pillow(data)
+        return True
+    if _PILImage is not None:
+        return _decode_with_pillow(data)
     return False
 
 
@@ -1295,12 +1285,44 @@ def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: st
         )
 
 
-def _open_dir_fd(dir_path: Path) -> int:
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+def _mkdir_and_open_dir_fd(dir_path: Path) -> int:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    parts = dir_path.parts
+    if dir_path.is_absolute():
+        root = dir_path.anchor or "/"
+        try:
+            cur_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise ComfyError(f"failed to open root directory {root}: {exc}") from exc
+        rel_parts = [p for p in parts[1:] if p not in ("", ".")]
+    else:
+        try:
+            cur_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise ComfyError(f"failed to open current directory: {exc}") from exc
+        rel_parts = [p for p in parts if p not in ("", ".")]
+
     try:
-        return os.open(str(dir_path), flags)
+        for part in rel_parts:
+            if part == "..":
+                next_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+            else:
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
     except OSError as exc:
-        raise ComfyError(f"refusing or unable to open output directory {dir_path}: {exc}") from exc
+        os.close(cur_fd)
+        raise ComfyError(
+            f"refusing or unable to open/create output directory {dir_path}: {exc}"
+        ) from exc
 
 
 def _create_temp_in_dir_fd(dir_fd: int, prefix: str, data: bytes) -> str:
@@ -1341,26 +1363,17 @@ def _check_not_symlink_in_dir(dir_fd: int, dir_path: Path, name: str) -> None:
         raise ComfyError(f"refusing symlink output path {dir_path / name}")
 
 
-def write_bytes_atomic(dest: Path, data: bytes) -> None:
+def _replace_in_dir(dir_fd: int, dir_path: Path, name: str, data: bytes) -> None:
+    _check_not_symlink_in_dir(dir_fd, dir_path, name)
+    tmp_name = _create_temp_in_dir_fd(dir_fd, name, data)
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ComfyError(f"failed to create output directory {dest.parent}: {exc}") from exc
-    dir_fd = _open_dir_fd(dest.parent)
-    try:
-        name = dest.name
-        _check_not_symlink_in_dir(dir_fd, dest.parent, name)
-        tmp_name = _create_temp_in_dir_fd(dir_fd, name, data)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
         try:
-            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except BaseException:
-            try:
-                os.unlink(tmp_name, dir_fd=dir_fd)
-            except OSError:
-                pass
-            raise
-    finally:
-        os.close(dir_fd)
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
 
 
 def _publish_no_clobber_in_dir(
@@ -1422,20 +1435,12 @@ def download_images(
             raise ComfyError(f"refusing symlink output directory {target}")
         if target.exists() and not target.is_dir():
             raise ComfyError(f"output path {target} exists and is not a directory")
-        try:
-            target.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise ComfyError(f"failed to create output directory {target}: {exc}") from exc
         parent_dir = target
     else:
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise ComfyError(f"failed to create output directory {target.parent}: {exc}") from exc
         parent_dir = target.parent
 
     saved_paths: list[str] = []
-    dir_fd = _open_dir_fd(parent_dir)
+    dir_fd = _mkdir_and_open_dir_fd(parent_dir)
     try:
         for idx, img in enumerate(images, start=1):
             safe_name, _ = validate_output_components(img["filename"], img["subfolder"])
@@ -1470,16 +1475,7 @@ def download_images(
                     )
                     saved_paths.append(str(saved.resolve()))
                 elif len(images) == 1:
-                    _check_not_symlink_in_dir(dir_fd, parent_dir, target.name)
-                    tmp_name = _create_temp_in_dir_fd(dir_fd, target.name, payload)
-                    try:
-                        os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    except BaseException:
-                        try:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
-                        except OSError:
-                            pass
-                        raise
+                    _replace_in_dir(dir_fd, parent_dir, target.name, payload)
                     saved_paths.append(str(target))
                 else:
                     saved = _publish_no_clobber_in_dir(

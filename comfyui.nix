@@ -165,8 +165,10 @@ let
 
   # Declarative CLI wrapper for submitting image generation jobs to ComfyUI.
   # Packaged via writePython3Bin so it uses a pinned Nix Python 3 interpreter
-  # with stdlib-only imports and zero ambient PATH/pip dependencies.
+  # with Pillow from nixpkgs for genuine downloaded-image decoding and zero
+  # ambient PATH/pip dependencies.
   comfyGen = pkgs.writers.writePython3Bin "comfy-gen" {
+    libraries = [ pkgs.python3Packages.pillow ];
     flakeIgnore = [
       "E265"
       "E501"

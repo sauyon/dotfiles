@@ -272,11 +272,18 @@ post_drv=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.fujiwara.confi
 post_out=$([ -n "$post_drv" ] && nix build --no-link --print-out-paths "${post_drv}^out" 2>/dev/null || true)
 if [ -n "$post_out" ] && [ -x "$post_out/bin/qwen4-wait-ready" ]; then
   post_src=$(cat "$post_out/bin/qwen4-wait-ready")
-  if grep -Fq 'http://127.0.0.1:8080/health' <<<"$post_src" && grep -Fq 'kill -0' <<<"$post_src"; then
-    ok "qwen4-wait-ready polls http://127.0.0.1:8080/health and checks MAINPID liveness"
+  if grep -Fq 'ss -H -tlnp' <<<"$post_src" \
+    && grep -Fq 'pid=' <<<"$post_src" \
+    && grep -Fq 'kill -0' <<<"$post_src" \
+    && grep -Fq '%{http_code}' <<<"$post_src" \
+    && grep -Fq '"200"' <<<"$post_src" \
+    && grep -Fq 'QWEN4_HEALTH_HOST:-127.0.0.1' <<<"$post_src" \
+    && grep -Fq 'QWEN4_HEALTH_PORT:-8080' <<<"$post_src"; then
+    ok "qwen4-wait-ready verifies MAINPID socket ownership via ss and requires exact HTTP 200 on 127.0.0.1:8080/health"
   else
-    bad "qwen4-wait-ready missing /health URL or kill -0 check"
+    bad "qwen4-wait-ready missing ss ownership check, kill -0, or exact HTTP 200 check"
   fi
+
   # Dead PID must fail immediately rather than hanging
   (exit 0) &
   dead_pid=$!
@@ -284,11 +291,141 @@ if [ -n "$post_out" ] && [ -x "$post_out/bin/qwen4-wait-ready" ]; then
   set +e
   "$post_out/bin/qwen4-wait-ready" "$dead_pid" >/dev/null 2>&1
   rc_dead=$?
+  "$post_out/bin/qwen4-wait-ready" "" >/dev/null 2>&1
+  rc_empty_pid=$?
   set -e
-  if [ "$rc_dead" -ne 0 ]; then
-    ok "qwen4-wait-ready exits non-zero immediately when MAINPID is dead"
+  if [ "$rc_dead" -ne 0 ] && [ "$rc_empty_pid" -ne 0 ]; then
+    ok "qwen4-wait-ready exits non-zero immediately on dead or missing MAINPID"
   else
-    bad "qwen4-wait-ready unexpectedly succeeded for dead MAINPID"
+    bad "qwen4-wait-ready dead/missing PID check unexpected (dead=$rc_dead empty=$rc_empty_pid)"
+  fi
+
+  # End-to-end loopback behavioral tests: HTTP 200 + owner passes; HTTP 302 fails;
+  # unrelated live PID fails even when /health returns HTTP 200.
+  if command -v python3 >/dev/null 2>&1; then
+    cat > "$tmp_dir/mock-health.py" <<'PYEOF'
+import http.server, sys
+
+status = int(sys.argv[1])
+port_file = sys.argv[2]
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(status)
+        if status == 302:
+            self.send_header("Location", "http://127.0.0.1/redirected")
+        self.end_headers()
+        self.wfile.write(b'{"status":"ok"}\n')
+    def log_message(self, *args):
+        pass
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PYEOF
+
+    # Subcase A: HTTP 200 owned by MAINPID -> succeeds; unrelated live PID -> fails
+    port_200_file="$tmp_dir/port-200"
+    python3 "$tmp_dir/mock-health.py" 200 "$port_200_file" &
+    srv_200_pid=$!
+    for _ in $(seq 1 50); do [ -s "$port_200_file" ] && break; sleep 0.05; done
+    port_200=$(cat "$port_200_file")
+
+    sleep 30 &
+    unrelated_pid=$!
+
+    set +e
+    QWEN4_HEALTH_PORT="$port_200" QWEN4_WAIT_MAX_ATTEMPTS=2 QWEN4_WAIT_INTERVAL=0.05 \
+      "$post_out/bin/qwen4-wait-ready" "$srv_200_pid" >/dev/null 2>&1
+    rc_owner_200=$?
+    QWEN4_HEALTH_PORT="$port_200" QWEN4_WAIT_MAX_ATTEMPTS=2 QWEN4_WAIT_INTERVAL=0.05 \
+      "$post_out/bin/qwen4-wait-ready" "$unrelated_pid" >/dev/null 2>&1
+    rc_unrelated_200=$?
+    set -e
+
+    kill "$srv_200_pid" "$unrelated_pid" 2>/dev/null || true
+    wait "$srv_200_pid" "$unrelated_pid" 2>/dev/null || true
+
+    if [ "$rc_owner_200" -eq 0 ]; then
+      ok "qwen4-wait-ready succeeds when MAINPID owns 127.0.0.1:<port> and /health returns HTTP 200"
+    else
+      bad "qwen4-wait-ready failed for owning MAINPID + HTTP 200 (rc=$rc_owner_200)"
+    fi
+
+    if [ "$rc_unrelated_200" -ne 0 ]; then
+      ok "qwen4-wait-ready rejects unrelated live PID even when /health returns HTTP 200"
+    else
+      bad "qwen4-wait-ready unexpectedly accepted unrelated live PID"
+    fi
+
+    # Subcase B: HTTP 302 owned by MAINPID -> fails (no redirect acceptance)
+    port_302_file="$tmp_dir/port-302"
+    python3 "$tmp_dir/mock-health.py" 302 "$port_302_file" &
+    srv_302_pid=$!
+    for _ in $(seq 1 50); do [ -s "$port_302_file" ] && break; sleep 0.05; done
+    port_302=$(cat "$port_302_file")
+
+    set +e
+    QWEN4_HEALTH_PORT="$port_302" QWEN4_WAIT_MAX_ATTEMPTS=2 QWEN4_WAIT_INTERVAL=0.05 \
+      "$post_out/bin/qwen4-wait-ready" "$srv_302_pid" >/dev/null 2>&1
+    rc_owner_302=$?
+    set -e
+
+    kill "$srv_302_pid" 2>/dev/null || true
+    wait "$srv_302_pid" 2>/dev/null || true
+
+    if [ "$rc_owner_302" -ne 0 ]; then
+      ok "qwen4-wait-ready rejects HTTP 302 on /health even when owned by MAINPID"
+    else
+      bad "qwen4-wait-ready unexpectedly accepted HTTP 302"
+    fi
+  else
+    # Minimal CI fallback without python3: stub ss + curl in a copy of the script
+    harness_bin="$tmp_dir/wait-bin"
+    mkdir -p "$harness_bin"
+    harness_wait="$tmp_dir/qwen4-wait-ready-harness.sh"
+    sed -E "s|^export PATH=\"(.*)\"$|export PATH=\"${harness_bin}:\1\"|" \
+      "$post_out/bin/qwen4-wait-ready" > "$harness_wait"
+    chmod +x "$harness_wait"
+
+    sleep 30 &
+    owner_pid=$!
+    sleep 30 &
+    unrelated_pid=$!
+
+    cat > "$harness_bin/ss" <<EOF
+#!/usr/bin/env bash
+printf 'LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("llama-server",pid=%s,fd=9))\n' "$owner_pid"
+EOF
+    chmod +x "$harness_bin/ss"
+
+    cat > "$harness_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s' "${STUB_HTTP_CODE:-200}"
+EOF
+    chmod +x "$harness_bin/curl"
+
+    set +e
+    STUB_HTTP_CODE=200 QWEN4_WAIT_MAX_ATTEMPTS=2 QWEN4_WAIT_INTERVAL=0.05 \
+      bash "$harness_wait" "$owner_pid" >/dev/null 2>&1
+    rc_owner_200=$?
+    STUB_HTTP_CODE=200 QWEN4_WAIT_MAX_ATTEMPTS=2 QWEN4_WAIT_INTERVAL=0.05 \
+      bash "$harness_wait" "$unrelated_pid" >/dev/null 2>&1
+    rc_unrelated_200=$?
+    STUB_HTTP_CODE=302 QWEN4_WAIT_MAX_ATTEMPTS=2 QWEN4_WAIT_INTERVAL=0.05 \
+      bash "$harness_wait" "$owner_pid" >/dev/null 2>&1
+    rc_owner_302=$?
+    set -e
+
+    kill "$owner_pid" "$unrelated_pid" 2>/dev/null || true
+    wait "$owner_pid" "$unrelated_pid" 2>/dev/null || true
+
+    if [ "$rc_owner_200" -eq 0 ] && [ "$rc_unrelated_200" -ne 0 ] && [ "$rc_owner_302" -ne 0 ]; then
+      ok "qwen4-wait-ready stub harness accepts owner+200 and rejects unrelated PID and HTTP 302"
+    else
+      bad "qwen4-wait-ready stub harness unexpected (owner200=$rc_owner_200 unrelated=$rc_unrelated_200 code302=$rc_owner_302)"
+    fi
   fi
 else
   bad "failed to build qwen4-wait-ready (${post_drv:-<none>})"

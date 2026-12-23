@@ -21,11 +21,14 @@
 #         LAN) and requires `--api-key-file ~/.config/llama-qwen4/api-key`
 #         (managed via sops-nix in home.nix; never stored in /nix/store).
 #       * `ExecStartPre` (`qwen4-check-api-key`) fails fast (exit 78) if the
-#         API key file is missing, unreadable, or empty/whitespace-only.
-#       * `ExecStartPost` (`qwen4-wait-ready`) polls `http://127.0.0.1:8080/health`
-#         until 200 OK (aborting immediately if `$MAINPID` dies) so systemd
-#         enforces `TimeoutStartSec=180` and never marks `qwen4-server.service`
-#         active until Qwen4 is loaded and bound on port 8080.
+#         API key file is missing, unreadable, or empty/whitespace-only;
+#         `StartLimitBurst=3` / `StartLimitIntervalSec=300` bounds retries.
+#       * `ExecStartPost` (`qwen4-wait-ready`) requires BOTH that `$MAINPID`
+#         is alive and owns the `127.0.0.1:8080` listening socket (`ss -H -tlnp`)
+#         AND that `http://127.0.0.1:8080/health` returns exact HTTP `200` (no
+#         redirects, rejecting 302/401/503) so systemd enforces
+#         `TimeoutStartSec=180` and never marks `qwen4-server.service` active
+#         until Qwen4 itself is loaded and bound on port 8080.
 #       * `cloudflared-ai.service` declares `BindsTo=qwen4-server.service`,
 #         `PartOf=qwen4-server.service`, and `After=qwen4-server.service`, plus
 #         `ConditionPathExists` on both `~/.cloudflared/ai-config.yml` and its
@@ -42,7 +45,8 @@
 #       * `qwen4-server.service` runs in `Slice=app-qwen4.slice` with
 #         `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3` /
 #         `StartLimitIntervalSec=300`, and `RestartPreventExitStatus=SIGKILL 78`
-#         so an OOM kill or bad config backs off instead of thrashing 50+ GiB.
+#         (applied to the main process per `systemd.service(5)`) so an OOM
+#         SIGKILL backs off instead of thrashing 50+ GiB.
 #       * Does NOT declare `Conflicts=comfyui.service` so the two GPU workloads
 #         stay independently controllable.
 let
@@ -95,7 +99,8 @@ let
   };
 
   # ExecStartPre guard: refuse to start llama-server without a readable,
-  # non-empty API key file (exit 78 / EX_CONFIG, in RestartPreventExitStatus).
+  # non-empty API key file (exits 78 / EX_CONFIG; retries bounded by
+  # Unit.StartLimitBurst=3 / StartLimitIntervalSec=300).
   qwen4CheckApiKey = pkgs.writeShellApplication {
     name = "qwen4-check-api-key";
     runtimeInputs = [ pkgs.gnugrep ];
@@ -112,26 +117,55 @@ let
     '';
   };
 
-  # ExecStartPost readiness probe: wait until llama-server answers 200 OK on
-  # loopback /health, failing immediately if $MAINPID exits early.
+  # ExecStartPost readiness probe: require BOTH that $MAINPID is alive and owns
+  # the 127.0.0.1:8080 listening socket (via iproute2 ss) AND that /health
+  # returns exact HTTP 200 (no redirects, rejecting 302/401/503).
   qwen4WaitReady = pkgs.writeShellApplication {
     name = "qwen4-wait-ready";
     runtimeInputs = [
       pkgs.curl
       pkgs.coreutils
+      pkgs.gawk
+      pkgs.iproute2
     ];
     text = ''
       main_pid="''${1:-''${MAINPID:-}}"
-      health_url="''${QWEN4_HEALTH_URL:-http://127.0.0.1:8080/health}"
+      case "$main_pid" in
+        ""|*[!0-9]*)
+          printf 'qwen4-server: invalid or missing MAINPID: %s\n' "$main_pid" >&2
+          exit 1
+          ;;
+      esac
+
+      host="''${QWEN4_HEALTH_HOST:-127.0.0.1}"
+      port="''${QWEN4_HEALTH_PORT:-8080}"
+      max_attempts="''${QWEN4_WAIT_MAX_ATTEMPTS:-0}"
+      interval="''${QWEN4_WAIT_INTERVAL:-1}"
+      attempts=0
+
       while true; do
-        if [ -n "$main_pid" ] && ! kill -0 "$main_pid" 2>/dev/null; then
+        if ! kill -0 "$main_pid" 2>/dev/null; then
           printf 'qwen4-server: main process %s exited before /health became ready\n' "$main_pid" >&2
           exit 1
         fi
-        if curl --noproxy '*' -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
-          exit 0
+
+        if ss -H -tlnp "sport = :''${port}" 2>/dev/null | awk -v addr="''${host}:''${port}" -v pid="pid=''${main_pid}," '
+          $4 == addr && index($0, pid) > 0 { found = 1 }
+          END { exit !found }
+        '; then
+          code=$(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' "http://''${host}:''${port}/health" 2>/dev/null || true)
+          if [ "$code" = "200" ]; then
+            exit 0
+          fi
         fi
-        sleep 1
+
+        attempts=$((attempts + 1))
+        if [ "$max_attempts" -gt 0 ] && [ "$attempts" -ge "$max_attempts" ]; then
+          printf 'qwen4-server: pid %s not ready with HTTP 200 on %s:%s/health after %s attempts\n' \
+            "$main_pid" "$host" "$port" "$attempts" >&2
+          exit 1
+        fi
+        sleep "$interval"
       done
     '';
   };
@@ -211,7 +245,9 @@ in
       TimeoutStopSec = 30;
       Restart = "on-failure";
       RestartSec = 5;
-      # Prevent OOM-kill thrashing (SIGKILL) and config crash-loops (78 / EX_CONFIG).
+      # Applies to the main service process (ExecStart) per systemd.service(5):
+      # prevents immediate respawn after an OOM SIGKILL (or EX_CONFIG 78).
+      # ExecStartPre failures are bounded by Unit.StartLimitBurst/IntervalSec.
       RestartPreventExitStatus = [ "SIGKILL" 78 ];
       # Kernel OOM yields qwen4-server (+500) before default-0 services such as
       # orca-serve.service; systemd-oomd pressure monitoring lives on app-qwen4.slice.

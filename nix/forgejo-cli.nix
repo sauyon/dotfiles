@@ -1,15 +1,12 @@
 # forgejo-cli (binary: `fj`), built from our fork instead of nixpkgs' v0.6.0.
 #
-# The fork (forge.ko.ag/sauyon/forgejo-cli, merged into its `main`) carries three
+# The fork (forge.ko.ag/sauyon/forgejo-cli) carries three
 # changes upstream does not have yet:
 #
-#   * `KeyInfo::get_api` takes an advisory lock around the whole
-#     load-refresh-save cycle and re-reads keys.json under it.  Forgejo issues
-#     one-shot refresh tokens and treats a reused one as compromise evidence,
-#     so two fj processes refreshing at once leave one login dead with no
-#     recovery but an interactive `fj auth login`.  The wait is bounded (60s,
-#     FJ_LOCK_WAIT_SECS) because a holder that stalls -- a suspended laptop
-#     mid-refresh -- must not wedge every other invocation.
+#   * All key-store readers and writers use one persistent sibling keys.lock.
+#     Updates reload under flock and publish keys.json by atomic rename with
+#     file and directory fsync. OAuth refresh has a 15s deadline and the lock
+#     wait is capped at 60s. Browser login waits outside the critical section.
 #   * `fj git-credential <get|store|erase>`, a real git credential helper, which
 #     is what lets home.nix's shim be a one-line `exec` instead of 55 lines of
 #     jq-and-flock.  See the comment there for why that mattered.
@@ -48,7 +45,7 @@
 { pkgs, base ? pkgs.forgejo-cli }:
 
 let
-  rev = "e2b24beab6cd0d4e257db7cc3c0b96d3c822ddbb";
+  rev = "5dd487c200f3ad11b725b0384f69cc37231356f2";
 in
 base.overrideAttrs (old: {
   # The fork's Cargo.toml version, not nixpkgs': nixpkgs' versionCheckHook
@@ -60,7 +57,7 @@ base.overrideAttrs (old: {
     owner = "sauyon";
     repo = "forgejo-cli";
     inherit rev;
-    hash = "sha256-PhhWSNJptIi7UNOU+ECvnwb7uqlH6u+hUfDlCG40zn0=";
+    hash = "sha256-EY8QWhYXerQuAsXaqKXn+6f57P2EqclSnUK5ziuq7hE=";
   };
 
   # nixpkgs derives cargoDeps from its own cargoHash against v0.6.0's lockfile.
@@ -72,21 +69,8 @@ base.overrideAttrs (old: {
     lockFile = ../forgejo-cli-Cargo.lock;
   };
 
-  # tests/git_credential.rs redirects the key store with XDG_DATA_HOME, which is
-  # how `directories::ProjectDirs` finds keys.json on Linux. macOS resolves data
-  # dirs through Apple's standard paths (~/Library/Application Support) and
-  # ignores XDG_DATA_HOME, so on darwin every case reads an empty store: the
-  # known-host case prints no token, and the two lock cases "give up and serve
-  # the stored token" with nothing to serve. The subcommand itself is fine on
-  # darwin -- a real `fj git-credential get` against the live keys.json serves
-  # the token -- so skip these three here (CI builds Linux and runs the full
-  # suite) and lean on installCheckPhase below, whose checks are path-agnostic.
-  checkFlags = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-    "--skip=get_emits_username_and_token_for_a_known_host"
-    "--skip=get_gives_up_on_a_wedged_lock_and_serves_the_stored_token"
-    "--skip=get_waits_for_another_process_to_leave_the_refresh_lock"
-  ];
-
+  # The fork isolates HOME on Darwin and XDG_DATA_HOME on Linux, so
+  # both platforms run the credential and concurrency tests.
   # Build-time facts about $out belong here rather than in tests/ (see README's
   # "## Tests").  Both assertions below are about the contract home.nix depends
   # on, and both would have caught shipping nixpkgs' fj by mistake.

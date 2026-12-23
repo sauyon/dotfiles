@@ -1274,12 +1274,9 @@ let
   # needing a refresh hung forever. One process taking the lock once cannot
   # deadlock against itself.
   #
-  # The semantics the shim worked for are unchanged, only relocated: fj
-  # refreshes when expires_at has passed, serializes it on
-  # $XDG_RUNTIME_DIR/fj-refresh.lock with a 60s bound, and on a wedged lock
-  # falls through to the stored token rather than erroring -- so git still
-  # never drops to a prompt, which is the behaviour that matters here (this box
-  # is reached over SSH, where `fj auth login`'s xdg-open is useless).
+  # fj reloads keys.json under a persistent sibling keys.lock. It waits
+  # up to 60s for the lock and 15s for refresh. On failure it gives Git an
+  # empty response so an expired or uncommitted credential cannot escape.
   git-credential-fj = pkgs.writeShellScriptBin "git-credential-fj" ''
     exec ${lib.getExe pkgs.forgejo-cli} git-credential "$@"
   '';

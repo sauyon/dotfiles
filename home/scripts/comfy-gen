@@ -31,6 +31,7 @@ DEFAULT_DENOISE = 1.0
 DEFAULT_PREFIX = "comfy-gen"
 DEFAULT_TIMEOUT = 600.0
 DEFAULT_POLL_INTERVAL = 0.5
+READ_CHUNK_SIZE = 65536
 MAX_SEED = (1 << 53) - 1
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -66,14 +67,33 @@ def eprint(message: str) -> None:
 
 
 def normalize_url(raw_url: str) -> str:
-    url = raw_url.strip().rstrip("/")
+    url = raw_url.strip()
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ComfyError(
-            f"invalid ComfyUI URL {raw_url!r}: expected http:// or https:// URL",
+            "invalid ComfyUI URL: expected http:// or https:// URL",
             exit_code=2,
         )
-    return url
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ComfyError(
+            "invalid ComfyUI URL: credentials (userinfo) are not allowed in --url/COMFYUI_URL",
+            exit_code=2,
+        )
+    if parsed.query or parsed.fragment or "?" in url or "#" in url:
+        raise ComfyError(
+            "invalid ComfyUI URL: query strings and fragments are not allowed in --url/COMFYUI_URL",
+            exit_code=2,
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ComfyError(f"invalid ComfyUI URL port: {exc}", exit_code=2) from exc
+    if not parsed.hostname:
+        raise ComfyError(
+            "invalid ComfyUI URL: missing hostname",
+            exit_code=2,
+        )
+    return url.rstrip("/")
 
 
 def is_local_url(url: str) -> bool:
@@ -181,6 +201,10 @@ def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
     safe_name, safe_sub = validate_output_components(filename, subfolder)
     base_real = os.path.realpath(base_dir)
     candidate = Path(base_real) / safe_sub / safe_name if safe_sub else Path(base_real) / safe_name
+    if candidate.is_symlink():
+        raise ComfyError(
+            f"refusing symlink output path inside {base_dir}: subfolder={subfolder!r}, filename={filename!r}"
+        )
     candidate_real = os.path.realpath(candidate)
     try:
         Path(candidate_real).relative_to(Path(base_real))
@@ -408,29 +432,81 @@ def format_comfy_api_errors(body: Any) -> str:
     return "; ".join(parts)
 
 
+def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        sock.settimeout(timeout)
+
+
+def _read_response_with_deadline(
+    resp: Any,
+    *,
+    deadline: float | None,
+    max_per_read: float,
+) -> bytes:
+    chunks: list[bytes] = []
+    reader = getattr(resp, "read1", None) or resp.read
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("deadline exceeded")
+            _set_response_socket_timeout(resp, min(remaining, max_per_read))
+        chunk = reader(READ_CHUNK_SIZE)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded")
+    return b"".join(chunks)
+
+
 def http_request(
     opener: urllib.request.OpenerDirector,
     url: str,
     *,
     method: str = "GET",
     json_body: dict[str, Any] | None = None,
+    deadline: float | None = None,
     timeout: float = 30.0,
     base_url: str = "",
-) -> bytes:
+) -> tuple[bytes, dict[str, str]]:
     data: bytes | None = None
     headers: dict[str, str] = {}
     if json_body is not None:
         data = json.dumps(json_body).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
+    req_timeout = timeout
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("deadline exceeded")
+        req_timeout = min(remaining, timeout)
+
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with opener.open(req, timeout=max(0.1, timeout)) as resp:
-            return resp.read()
+        with opener.open(req, timeout=req_timeout) as resp:
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            body = _read_response_with_deadline(
+                resp,
+                deadline=deadline,
+                max_per_read=timeout,
+            )
+            return body, resp_headers
     except urllib.error.HTTPError as exc:
         raw_body = b""
         try:
-            raw_body = exc.read()
+            err_deadline = deadline
+            if err_deadline is not None:
+                rem = err_deadline - time.monotonic()
+                if rem > 0:
+                    _set_response_socket_timeout(exc, min(rem, 5.0))
+                    raw_body = exc.read(8192)
+            else:
+                raw_body = exc.read(8192)
         except OSError:
             pass
         text = raw_body.decode("utf-8", errors="replace").strip()
@@ -470,15 +546,16 @@ def submit_prompt(
     opener: urllib.request.OpenerDirector,
     base_url: str,
     payload: dict[str, Any],
-    timeout: float,
+    deadline: float,
 ) -> str:
     try:
-        raw = http_request(
+        raw, _ = http_request(
             opener,
             f"{base_url}/prompt",
             method="POST",
             json_body=payload,
-            timeout=min(timeout, 30.0),
+            deadline=deadline,
+            timeout=30.0,
             base_url=base_url,
         )
     except TimeoutError as exc:
@@ -494,13 +571,17 @@ def submit_prompt(
         raise ComfyError(f"ComfyUI /prompt returned unexpected response: {data!r}")
 
     err_msg = format_comfy_api_errors(data)
+    prompt_id = data.get("prompt_id")
+    if isinstance(prompt_id, str) and prompt_id:
+        if err_msg:
+            eprint(
+                f"comfy-gen: warning: prompt {prompt_id} queued with partial node errors: {err_msg}"
+            )
+        return prompt_id
+
     if err_msg:
         raise ComfyError(f"ComfyUI rejected prompt: {err_msg}")
-
-    prompt_id = data.get("prompt_id")
-    if not isinstance(prompt_id, str) or not prompt_id:
-        raise ComfyError(f"ComfyUI /prompt response missing prompt_id: {data!r}")
-    return prompt_id
+    raise ComfyError(f"ComfyUI /prompt response missing prompt_id: {data!r}")
 
 
 def extract_execution_error(status: dict[str, Any]) -> str | None:
@@ -591,11 +672,12 @@ def wait_for_completion(
                 f"timed out waiting for ComfyUI prompt {prompt_id}"
             )
         try:
-            raw = http_request(
+            raw, _ = http_request(
                 opener,
                 history_url,
                 method="GET",
-                timeout=min(remaining, 30.0),
+                deadline=deadline,
+                timeout=30.0,
                 base_url=base_url,
             )
         except TimeoutError as exc:
@@ -649,23 +731,86 @@ def build_view_url(base_url: str, img: dict[str, str]) -> str:
     return f"{base_url}/view?{query}"
 
 
+def _has_image_magic(data: bytes) -> bool:
+    if len(data) < 4:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return True
+    if data.startswith(b"BM") and len(data) >= 14:
+        return True
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return True
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (
+        b"avif",
+        b"avis",
+        b"mif1",
+        b"msf1",
+        b"heic",
+        b"heix",
+    ):
+        return True
+    return False
+
+
+def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: str) -> None:
+    if not data:
+        raise ComfyError(f"ComfyUI /view returned an empty response body for {view_url}")
+    raw_ct = headers.get("content-type", "")
+    media_type = raw_ct.split(";", 1)[0].strip().lower()
+    if media_type and not (media_type.startswith("image/") or media_type == "application/octet-stream"):
+        raise ComfyError(
+            f"ComfyUI /view returned non-image Content-Type {media_type!r} for {view_url}"
+        )
+    if not _has_image_magic(data):
+        raise ComfyError(
+            f"ComfyUI /view response did not contain valid image data for {view_url}"
+        )
+
+
 def write_bytes_atomic(dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(dest.parent),
         prefix=f".{dest.name}.tmp.",
     )
+    closed = False
     try:
         with os.fdopen(fd, "wb") as handle:
+            closed = True
             handle.write(data)
             handle.flush()
         os.replace(tmp_name, dest)
-    except Exception:
+    except BaseException:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
+
+
+def _allocate_unique_dir_dest(target: Path, safe_name: str, used_names: set[Path]) -> Path:
+    base_dest = resolve_safe_path(target, "", safe_name)
+    if base_dest not in used_names:
+        return base_dest
+    stem = base_dest.stem
+    suffix = base_dest.suffix
+    counter = 2
+    while True:
+        candidate = resolve_safe_path(target, "", f"{stem}_{counter}{suffix}")
+        if candidate not in used_names:
+            return candidate
+        counter += 1
 
 
 def download_images(
@@ -693,11 +838,7 @@ def download_images(
     for idx, img in enumerate(images, start=1):
         safe_name, _ = validate_output_components(img["filename"], img["subfolder"])
         if is_dir_target:
-            dest = resolve_safe_path(target, "", safe_name)
-            if dest in used_names:
-                stem = dest.stem
-                suffix = dest.suffix
-                dest = resolve_safe_path(target, "", f"{stem}_{idx}{suffix}")
+            dest = _allocate_unique_dir_dest(target, safe_name, used_names)
         elif len(images) == 1:
             dest = target
         else:
@@ -711,15 +852,18 @@ def download_images(
 
         view_url = build_view_url(base_url, img)
         try:
-            payload = http_request(
+            payload, resp_headers = http_request(
                 opener,
                 view_url,
                 method="GET",
-                timeout=min(remaining, 60.0),
+                deadline=deadline,
+                timeout=60.0,
                 base_url=base_url,
             )
         except TimeoutError as exc:
             raise ComfyError("timed out while downloading image from ComfyUI /view") from exc
+
+        validate_downloaded_image(payload, resp_headers, view_url)
 
         try:
             write_bytes_atomic(dest, payload)
@@ -1039,7 +1183,7 @@ def run(argv: list[str] | None = None) -> int:
     start = time.monotonic()
     deadline = start + args.timeout
 
-    prompt_id = submit_prompt(opener, base_url, payload, timeout=args.timeout)
+    prompt_id = submit_prompt(opener, base_url, payload, deadline=deadline)
     eprint(f"comfy-gen: queued prompt_id={prompt_id} on {base_url}")
 
     if args.no_wait:

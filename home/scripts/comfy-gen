@@ -2,11 +2,14 @@
 """Declarative CLI wrapper for submitting image generation jobs to ComfyUI."""
 
 import argparse
+import http.client
+import io
 import json
 import math
 import os
 import re
 import secrets
+import struct
 import sys
 import tempfile
 import time
@@ -68,13 +71,21 @@ def eprint(message: str) -> None:
 
 def normalize_url(raw_url: str) -> str:
     url = raw_url.strip()
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        username = parsed.username
+        password = parsed.password
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise ComfyError(f"invalid ComfyUI URL: {exc}", exit_code=2) from exc
+
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ComfyError(
             "invalid ComfyUI URL: expected http:// or https:// URL",
             exit_code=2,
         )
-    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+    if username is not None or password is not None or "@" in parsed.netloc:
         raise ComfyError(
             "invalid ComfyUI URL: credentials (userinfo) are not allowed in --url/COMFYUI_URL",
             exit_code=2,
@@ -84,11 +95,7 @@ def normalize_url(raw_url: str) -> str:
             "invalid ComfyUI URL: query strings and fragments are not allowed in --url/COMFYUI_URL",
             exit_code=2,
         )
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise ComfyError(f"invalid ComfyUI URL port: {exc}", exit_code=2) from exc
-    if not parsed.hostname:
+    if not hostname:
         raise ComfyError(
             "invalid ComfyUI URL: missing hostname",
             exit_code=2,
@@ -97,7 +104,10 @@ def normalize_url(raw_url: str) -> str:
 
 
 def is_local_url(url: str) -> bool:
-    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
     return host in ("127.0.0.1", "localhost", "::1")
 
 
@@ -390,10 +400,100 @@ def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
     return {"prompt": prompt_dict, "client_id": client_id}
 
 
+class _DeadlineConfig:
+    def __init__(self) -> None:
+        self.deadline: float | None = None
+        self.max_timeout: float = 30.0
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    def __init__(self, sock: Any, config: _DeadlineConfig) -> None:
+        self._sock = sock
+        self._raw = sock.makefile("rb", buffering=0)
+        self._config = config
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        deadline = self._config.deadline
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("deadline exceeded")
+            self._sock.settimeout(min(rem, self._config.max_timeout))
+        n = self._raw.readinto(b)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded")
+        return n
+
+    def close(self) -> None:
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineHTTPResponse(http.client.HTTPResponse):
+    def __init__(self, sock: Any, *args: Any, deadline_config: _DeadlineConfig, **kwargs: Any) -> None:
+        super().__init__(sock, *args, **kwargs)
+        self._deadline_config = deadline_config
+        if deadline_config.deadline is not None:
+            old_fp = self.fp
+            self.fp = io.BufferedReader(_DeadlineRawIO(sock, deadline_config))
+            old_fp.close()
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, deadline_config: _DeadlineConfig, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline_config = deadline_config
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        return _DeadlineHTTPResponse(sock, *args, deadline_config=self._deadline_config, **kwargs)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, deadline_config: _DeadlineConfig, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._deadline_config = deadline_config
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        return _DeadlineHTTPResponse(sock, *args, deadline_config=self._deadline_config, **kwargs)
+
+
+class _DeadlineHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, deadline_config: _DeadlineConfig) -> None:
+        super().__init__()
+        self._deadline_config = deadline_config
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(
+            lambda host, **kw: _DeadlineHTTPConnection(host, deadline_config=self._deadline_config, **kw),
+            req,
+        )
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, deadline_config: _DeadlineConfig) -> None:
+        super().__init__()
+        self._deadline_config = deadline_config
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(
+            lambda host, **kw: _DeadlineHTTPSConnection(host, deadline_config=self._deadline_config, **kw),
+            req,
+        )
+
+
 def build_opener(url: str) -> urllib.request.OpenerDirector:
+    cfg = _DeadlineConfig()
+    handlers: list[Any] = [_DeadlineHTTPHandler(cfg), _DeadlineHTTPSHandler(cfg)]
     if is_local_url(url):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener()
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    setattr(opener, "_deadline_config", cfg)
+    return opener
 
 
 def format_comfy_api_errors(body: Any) -> str:
@@ -433,7 +533,8 @@ def format_comfy_api_errors(body: Any) -> str:
 
 
 def _set_response_socket_timeout(resp: Any, timeout: float) -> None:
-    fp = getattr(resp, "fp", None)
+    stream = resp.fp if isinstance(resp, urllib.error.HTTPError) else resp
+    fp = getattr(stream, "fp", None)
     raw = getattr(fp, "raw", None)
     sock = getattr(raw, "_sock", None)
     if sock is not None and hasattr(sock, "settimeout"):
@@ -445,22 +546,58 @@ def _read_response_with_deadline(
     *,
     deadline: float | None,
     max_per_read: float,
+    max_bytes: int | None = None,
 ) -> bytes:
+    stream = resp.fp if isinstance(resp, urllib.error.HTTPError) and getattr(resp, "fp", None) is not None else resp
     chunks: list[bytes] = []
-    reader = getattr(resp, "read1", None) or resp.read
+    total = 0
+    reader = getattr(stream, "read1", None) or stream.read
     while True:
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("deadline exceeded")
             _set_response_socket_timeout(resp, min(remaining, max_per_read))
-        chunk = reader(READ_CHUNK_SIZE)
+        to_read = READ_CHUNK_SIZE
+        if max_bytes is not None:
+            to_read = min(to_read, max_bytes - total)
+            if to_read <= 0:
+                break
+        chunk = reader(to_read)
         if not chunk:
             break
         chunks.append(chunk)
+        total += len(chunk)
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("deadline exceeded")
     return b"".join(chunks)
+
+
+def _parse_content_length(headers: Any) -> int | None:
+    if hasattr(headers, "get_all"):
+        te_vals = [v.lower() for v in (headers.get_all("Transfer-Encoding") or [])]
+        if any("chunked" in v for v in te_vals):
+            return None
+        values = headers.get_all("Content-Length") or []
+    elif isinstance(headers, dict):
+        if "chunked" in str(headers.get("transfer-encoding", "")).lower():
+            return None
+        val = headers.get("content-length")
+        values = [val] if val is not None else []
+    else:
+        values = []
+
+    if not values:
+        return None
+    parsed_values: set[int] = set()
+    for raw in values:
+        text = str(raw).strip()
+        if not re.fullmatch(r"\d+", text):
+            raise ComfyError(f"invalid Content-Length header from ComfyUI: {raw!r}")
+        parsed_values.add(int(text))
+    if len(parsed_values) != 1:
+        raise ComfyError(f"conflicting Content-Length headers from ComfyUI: {values!r}")
+    return next(iter(parsed_values))
 
 
 def http_request(
@@ -486,28 +623,43 @@ def http_request(
             raise TimeoutError("deadline exceeded")
         req_timeout = min(remaining, timeout)
 
+    deadline_cfg = getattr(opener, "_deadline_config", None)
+    if isinstance(deadline_cfg, _DeadlineConfig):
+        deadline_cfg.deadline = deadline
+        deadline_cfg.max_timeout = timeout
+
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with opener.open(req, timeout=req_timeout) as resp:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("deadline exceeded")
+            expected_len = _parse_content_length(resp.headers)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             body = _read_response_with_deadline(
                 resp,
                 deadline=deadline,
                 max_per_read=timeout,
             )
+            if expected_len is not None and len(body) != expected_len:
+                raise ComfyError(
+                    f"incomplete HTTP response on {method} {url}: "
+                    f"expected {expected_len} bytes, received {len(body)}"
+                )
             return body, resp_headers
     except urllib.error.HTTPError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded") from exc
         raw_body = b""
         try:
-            err_deadline = deadline
-            if err_deadline is not None:
-                rem = err_deadline - time.monotonic()
-                if rem > 0:
-                    _set_response_socket_timeout(exc, min(rem, 5.0))
-                    raw_body = exc.read(8192)
-            else:
-                raw_body = exc.read(8192)
-        except OSError:
+            raw_body = _read_response_with_deadline(
+                exc,
+                deadline=deadline,
+                max_per_read=5.0,
+                max_bytes=8192,
+            )
+        except TimeoutError:
+            raise
+        except (OSError, http.client.HTTPException):
             pass
         text = raw_body.decode("utf-8", errors="replace").strip()
         detail = ""
@@ -522,6 +674,14 @@ def http_request(
         if detail:
             msg += f": {detail}"
         raise ComfyError(msg) from exc
+    except http.client.IncompleteRead as exc:
+        raise ComfyError(
+            f"incomplete HTTP response from ComfyUI on {method} {url}: {exc}"
+        ) from exc
+    except http.client.HTTPException as exc:
+        raise ComfyError(
+            f"HTTP protocol error from ComfyUI on {method} {url}: {exc}"
+        ) from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
             raise TimeoutError(str(exc.reason)) from exc
@@ -731,21 +891,66 @@ def build_view_url(base_url: str, img: dict[str, str]) -> str:
     return f"{base_url}/view?{query}"
 
 
-def _has_image_magic(data: bytes) -> bool:
+def _is_complete_png(data: bytes) -> bool:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 20:
+        return False
+    pos = 8
+    seen_ihdr = False
+    while pos + 12 <= len(data):
+        chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
+        chunk_type = data[pos + 4:pos + 8]
+        chunk_end = pos + 12 + chunk_len
+        if chunk_end > len(data):
+            return False
+        if pos == 8:
+            if chunk_type != b"IHDR" or chunk_len != 13:
+                return False
+            seen_ihdr = True
+        if chunk_type == b"IEND":
+            return seen_ihdr and chunk_len == 0 and chunk_end == len(data)
+        pos = chunk_end
+    return False
+
+
+def _is_complete_isobmff(data: bytes) -> bool:
+    pos = 0
+    boxes = 0
+    while pos + 8 <= len(data):
+        size = struct.unpack(">I", data[pos:pos + 4])[0]
+        if size == 0:
+            return boxes > 0
+        if size == 1:
+            if pos + 16 > len(data):
+                return False
+            size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            if size < 16:
+                return False
+        elif size < 8:
+            return False
+        if pos + size > len(data):
+            return False
+        pos += size
+        boxes += 1
+    return boxes > 0 and pos == len(data)
+
+
+def _is_valid_image_payload(data: bytes) -> bool:
     if len(data) < 4:
         return False
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return True
+        return _is_complete_png(data)
     if data.startswith(b"\xff\xd8\xff"):
-        return True
+        return len(data) >= 4 and data.endswith(b"\xff\xd9")
     if data.startswith((b"GIF87a", b"GIF89a")):
-        return True
+        return len(data) >= 14 and data.endswith(b"\x3b")
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return True
+        riff_size = struct.unpack("<I", data[4:8])[0]
+        return riff_size >= 4 and len(data) == riff_size + 8
     if data.startswith(b"BM") and len(data) >= 14:
-        return True
+        bmp_size = struct.unpack("<I", data[2:6])[0]
+        return bmp_size >= 14 and len(data) >= bmp_size
     if data.startswith((b"II*\x00", b"MM\x00*")):
-        return True
+        return len(data) >= 8
     if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (
         b"avif",
         b"avis",
@@ -754,22 +959,28 @@ def _has_image_magic(data: bytes) -> bool:
         b"heic",
         b"heix",
     ):
-        return True
+        return _is_complete_isobmff(data)
     return False
 
 
 def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: str) -> None:
     if not data:
         raise ComfyError(f"ComfyUI /view returned an empty response body for {view_url}")
+    expected_len = _parse_content_length(headers)
+    if expected_len is not None and len(data) != expected_len:
+        raise ComfyError(
+            f"ComfyUI /view returned truncated image for {view_url}: "
+            f"expected {expected_len} bytes, received {len(data)}"
+        )
     raw_ct = headers.get("content-type", "")
     media_type = raw_ct.split(";", 1)[0].strip().lower()
     if media_type and not (media_type.startswith("image/") or media_type == "application/octet-stream"):
         raise ComfyError(
             f"ComfyUI /view returned non-image Content-Type {media_type!r} for {view_url}"
         )
-    if not _has_image_magic(data):
+    if not _is_valid_image_payload(data):
         raise ComfyError(
-            f"ComfyUI /view response did not contain valid image data for {view_url}"
+            f"ComfyUI /view response did not contain complete valid image data for {view_url}"
         )
 
 
@@ -801,14 +1012,25 @@ def write_bytes_atomic(dest: Path, data: bytes) -> None:
 
 def _allocate_unique_dir_dest(target: Path, safe_name: str, used_names: set[Path]) -> Path:
     base_dest = resolve_safe_path(target, "", safe_name)
-    if base_dest not in used_names:
+    if base_dest not in used_names and not base_dest.exists():
         return base_dest
     stem = base_dest.stem
     suffix = base_dest.suffix
     counter = 2
     while True:
         candidate = resolve_safe_path(target, "", f"{stem}_{counter}{suffix}")
-        if candidate not in used_names:
+        if candidate not in used_names and not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def _allocate_unique_numbered_dest(target: Path, start_idx: int, used_names: set[Path]) -> Path:
+    counter = start_idx
+    while True:
+        candidate = target.with_name(f"{target.stem}_{counter}{target.suffix}")
+        if candidate.is_symlink():
+            raise ComfyError(f"refusing symlink output path {candidate}")
+        if candidate not in used_names and not candidate.exists():
             return candidate
         counter += 1
 
@@ -842,7 +1064,7 @@ def download_images(
         elif len(images) == 1:
             dest = target
         else:
-            dest = target.with_name(f"{target.stem}_{idx}{target.suffix}")
+            dest = _allocate_unique_numbered_dest(target, idx, used_names)
 
         used_names.add(dest)
 
@@ -1001,7 +1223,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         metavar="PATH",
-        help="Download generated PNG(s) via /view to PATH (file or directory)",
+        help=(
+            "Download generated image(s) via /view to PATH (single-file PATH overwrites "
+            "atomically; directory and multi-image numbered targets avoid clobbering "
+            "existing files)"
+        ),
     )
     parser.add_argument(
         "--no-wait",

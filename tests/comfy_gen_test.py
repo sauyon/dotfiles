@@ -2,12 +2,14 @@
 """Unit and end-to-end mock-server tests for home/scripts/comfy-gen."""
 
 import contextlib
+import http.client
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -23,6 +25,28 @@ PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 JPEG_HEADER = b"\xff\xd8\xff\xe0"
 WEBP_HEADER = b"RIFF\x24\x00\x00\x00WEBP"
 GIF_HEADER = b"GIF89a\x01\x00"
+
+
+def make_png(tag: bytes = b"test") -> bytes:
+    ihdr_data = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    ihdr = struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00"
+    text = struct.pack(">I", len(tag)) + b"tEXt" + tag + b"\x00\x00\x00\x00"
+    iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+    return PNG_HEADER + ihdr + text + iend
+
+
+def make_jpeg(tag: bytes = b"test") -> bytes:
+    return JPEG_HEADER + tag + b"\xff\xd9"
+
+
+def make_webp(tag: bytes = b"test") -> bytes:
+    body = b"WEBP" + tag
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def make_gif(tag: bytes = b"test") -> bytes:
+    # 6-byte header + 7-byte logical screen descriptor + tag + 0x3b trailer
+    return b"GIF89a" + b"\x01\x00\x01\x00\x00\x00\x00" + tag + b"\x3b"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMFY_GEN_BIN = Path(os.environ.get("COMFY_GEN_BIN", str(REPO_ROOT / "home/scripts/comfy-gen")))
@@ -59,8 +83,10 @@ class MockComfyState:
         self.history_poll_count: int = 0
         self.view_files: dict[tuple[str, str, str], bytes] = {}
         self.view_content_types: dict[tuple[str, str, str], str] = {}
+        self.view_declared_lengths: dict[tuple[str, str, str], int | None] = {}
         self.view_status: int = 200
         self.prompt_delay: float = 0.0
+        self.prompt_trickle: tuple[int, float] | None = None
         self.history_delay: float = 0.0
         self.view_trickle: tuple[int, float] | None = None
 
@@ -71,14 +97,27 @@ class MockComfyHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_json(self, code: int, payload: Any) -> None:
+    def _send_json(
+        self,
+        code: int,
+        payload: Any,
+        *,
+        trickle: tuple[int, float] | None = None,
+    ) -> None:
         raw = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         try:
-            self.wfile.write(raw)
+            if trickle is not None:
+                chunk_size, pause_s = trickle
+                for offset in range(0, len(raw), chunk_size):
+                    self.wfile.write(raw[offset:offset + chunk_size])
+                    self.wfile.flush()
+                    time.sleep(pause_s)
+            else:
+                self.wfile.write(raw)
         except OSError:
             pass
 
@@ -91,7 +130,11 @@ class MockComfyHandler(BaseHTTPRequestHandler):
         self.state.prompt_requests.append(json.loads(body.decode("utf-8")))
         if self.state.prompt_delay > 0:
             time.sleep(self.state.prompt_delay)
-        self._send_json(self.state.prompt_status, self.state.prompt_response)
+        self._send_json(
+            self.state.prompt_status,
+            self.state.prompt_response,
+            trickle=self.state.prompt_trickle,
+        )
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -124,7 +167,15 @@ class MockComfyHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             if content_type:
                 self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
+            if key in self.state.view_declared_lengths:
+                declared = self.state.view_declared_lengths[key]
+                if declared is not None:
+                    self.send_header("Content-Length", str(declared))
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+            else:
+                self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             try:
                 if self.state.view_trickle is not None:
@@ -135,8 +186,11 @@ class MockComfyHandler(BaseHTTPRequestHandler):
                         time.sleep(pause_s)
                 else:
                     self.wfile.write(data)
+                    self.wfile.flush()
             except OSError:
                 pass
+            if key in self.state.view_declared_lengths:
+                self.close_connection = True
             return
 
         self._send_json(404, {"error": "not found"})
@@ -202,6 +256,7 @@ class ComfyGenTest(unittest.TestCase):
             text=True,
             capture_output=True,
             env=env,
+            timeout=15,
             check=False,
         )
 
@@ -467,18 +522,29 @@ class ComfyGenTest(unittest.TestCase):
                 }
             }
         ]
-        self.state.view_files[("img_00001_.png", "sub", "output")] = PNG_HEADER + b"SINGLE-BYTES"
+        single_png = make_png(b"SINGLE-BYTES")
+        self.state.view_files[("img_00001_.png", "sub", "output")] = single_png
 
-        # 1) Single file path
+        # 1) Single file path (and explicit single-file overwrite)
         single_dest = self.tmp_path / "nested" / "result.png"
         r1 = self.run_cli(["--url", self.base_url, "-o", str(single_dest), "cat"])
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertEqual(r1.stdout.strip(), str(single_dest))
-        self.assertEqual(single_dest.read_bytes(), PNG_HEADER + b"SINGLE-BYTES")
+        self.assertEqual(single_dest.read_bytes(), single_png)
         # Ensure atomic write left no temp files behind
         self.assertEqual(list(single_dest.parent.iterdir()), [single_dest])
 
-        # 2) Existing directory target
+        # Explicit single-file overwrite replaces existing file atomically
+        updated_png = make_png(b"SINGLE-OVERWRITE")
+        self.state.history_poll_count = 0
+        self.state.view_files[("img_00001_.png", "sub", "output")] = updated_png
+        r1b = self.run_cli(["--url", self.base_url, "-o", str(single_dest), "cat"])
+        self.assertEqual(r1b.returncode, 0, r1b.stderr)
+        self.assertEqual(single_dest.read_bytes(), updated_png)
+
+        self.state.view_files[("img_00001_.png", "sub", "output")] = single_png
+
+        # 2) Existing directory target (and preserves pre-existing file on second run)
         self.state.history_poll_count = 0
         dir_dest = self.tmp_path / "existing-dir"
         dir_dest.mkdir()
@@ -486,7 +552,19 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         saved_in_dir = dir_dest / "img_00001_.png"
         self.assertEqual(r2.stdout.strip(), str(saved_in_dir.resolve()))
-        self.assertEqual(saved_in_dir.read_bytes(), PNG_HEADER + b"SINGLE-BYTES")
+        self.assertEqual(saved_in_dir.read_bytes(), single_png)
+
+        self.state.history_poll_count = 0
+        second_png = make_png(b"SECOND-IN-DIR")
+        self.state.view_files[("img_00001_.png", "sub", "output")] = second_png
+        r2_second = self.run_cli(["--url", self.base_url, "-o", str(dir_dest), "cat"])
+        self.assertEqual(r2_second.returncode, 0, r2_second.stderr)
+        saved_second = dir_dest / "img_00001__2.png"
+        self.assertEqual(r2_second.stdout.strip(), str(saved_second.resolve()))
+        self.assertEqual(saved_in_dir.read_bytes(), single_png)
+        self.assertEqual(saved_second.read_bytes(), second_png)
+
+        self.state.view_files[("img_00001_.png", "sub", "output")] = single_png
 
         # 2b) Non-existent directory target with trailing slash is created automatically
         self.state.history_poll_count = 0
@@ -495,9 +573,9 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r2b.returncode, 0, r2b.stderr)
         saved_in_new_dir = new_dir / "img_00001_.png"
         self.assertEqual(r2b.stdout.strip(), str(saved_in_new_dir.resolve()))
-        self.assertEqual(saved_in_new_dir.read_bytes(), PNG_HEADER + b"SINGLE-BYTES")
+        self.assertEqual(saved_in_new_dir.read_bytes(), single_png)
 
-        # 3) Multi-image batch saved to file path stem_1.png, stem_2.png
+        # 3) Multi-image batch saved to file path stem_1.png, stem_2.png (and preserves pre-existing numbered files)
         pid_batch = "pid-batch-2"
         self.state.history_poll_count = 0
         self.state.prompt_response = {"prompt_id": pid_batch, "number": 2, "node_errors": {}}
@@ -516,8 +594,10 @@ class ComfyGenTest(unittest.TestCase):
                 }
             }
         ]
-        self.state.view_files[("b_00001_.png", "", "output")] = PNG_HEADER + b"BATCH-1"
-        self.state.view_files[("b_00002_.png", "", "output")] = PNG_HEADER + b"BATCH-2"
+        batch_1 = make_png(b"BATCH-1")
+        batch_2 = make_png(b"BATCH-2")
+        self.state.view_files[("b_00001_.png", "", "output")] = batch_1
+        self.state.view_files[("b_00002_.png", "", "output")] = batch_2
 
         batch_dest = self.tmp_path / "shot.png"
         r3 = self.run_cli(["--url", self.base_url, "--batch", "2", "-o", str(batch_dest), "dogs"])
@@ -525,8 +605,24 @@ class ComfyGenTest(unittest.TestCase):
         expected_1 = self.tmp_path / "shot_1.png"
         expected_2 = self.tmp_path / "shot_2.png"
         self.assertEqual(r3.stdout.splitlines(), [str(expected_1), str(expected_2)])
-        self.assertEqual(expected_1.read_bytes(), PNG_HEADER + b"BATCH-1")
-        self.assertEqual(expected_2.read_bytes(), PNG_HEADER + b"BATCH-2")
+        self.assertEqual(expected_1.read_bytes(), batch_1)
+        self.assertEqual(expected_2.read_bytes(), batch_2)
+
+        # Second multi-image batch into same prefix preserves shot_1.png/shot_2.png and writes shot_3/shot_4
+        self.state.history_poll_count = 0
+        batch_3 = make_png(b"BATCH-3")
+        batch_4 = make_png(b"BATCH-4")
+        self.state.view_files[("b_00001_.png", "", "output")] = batch_3
+        self.state.view_files[("b_00002_.png", "", "output")] = batch_4
+        r3b = self.run_cli(["--url", self.base_url, "--batch", "2", "-o", str(batch_dest), "dogs"])
+        self.assertEqual(r3b.returncode, 0, r3b.stderr)
+        expected_3 = self.tmp_path / "shot_3.png"
+        expected_4 = self.tmp_path / "shot_4.png"
+        self.assertEqual(r3b.stdout.splitlines(), [str(expected_3), str(expected_4)])
+        self.assertEqual(expected_1.read_bytes(), batch_1)
+        self.assertEqual(expected_2.read_bytes(), batch_2)
+        self.assertEqual(expected_3.read_bytes(), batch_3)
+        self.assertEqual(expected_4.read_bytes(), batch_4)
 
     def test_directory_batch_filename_collision_avoided(self) -> None:
         # Distinct subfolders + colliding names like (a_3.png, a.png, a.png, a.png) must never overwrite
@@ -549,10 +645,14 @@ class ComfyGenTest(unittest.TestCase):
                 }
             }
         ]
-        self.state.view_files[("a_3.png", "s0", "output")] = PNG_HEADER + b"IMG-0"
-        self.state.view_files[("a.png", "s1", "output")] = PNG_HEADER + b"IMG-1"
-        self.state.view_files[("a.png", "s2", "output")] = PNG_HEADER + b"IMG-2"
-        self.state.view_files[("a.png", "s3", "output")] = PNG_HEADER + b"IMG-3"
+        img0 = make_png(b"IMG-0")
+        img1 = make_png(b"IMG-1")
+        img2 = make_png(b"IMG-2")
+        img3 = make_png(b"IMG-3")
+        self.state.view_files[("a_3.png", "s0", "output")] = img0
+        self.state.view_files[("a.png", "s1", "output")] = img1
+        self.state.view_files[("a.png", "s2", "output")] = img2
+        self.state.view_files[("a.png", "s3", "output")] = img3
 
         out_dir = self.tmp_path / "collision-dir"
         out_dir.mkdir()
@@ -565,12 +665,12 @@ class ComfyGenTest(unittest.TestCase):
             [p.name for p in paths],
             ["a_3.png", "a.png", "a_2.png", "a_4.png"],
         )
-        self.assertEqual((out_dir / "a_3.png").read_bytes(), PNG_HEADER + b"IMG-0")
-        self.assertEqual((out_dir / "a.png").read_bytes(), PNG_HEADER + b"IMG-1")
-        self.assertEqual((out_dir / "a_2.png").read_bytes(), PNG_HEADER + b"IMG-2")
-        self.assertEqual((out_dir / "a_4.png").read_bytes(), PNG_HEADER + b"IMG-3")
+        self.assertEqual((out_dir / "a_3.png").read_bytes(), img0)
+        self.assertEqual((out_dir / "a.png").read_bytes(), img1)
+        self.assertEqual((out_dir / "a_2.png").read_bytes(), img2)
+        self.assertEqual((out_dir / "a_4.png").read_bytes(), img3)
 
-    def test_view_validation_rejects_empty_and_non_image_without_clobbering(self) -> None:
+    def test_view_validation_rejects_empty_truncated_and_non_image_without_clobbering(self) -> None:
         pid = "pid-bad-view"
         self.state.prompt_response = {"prompt_id": pid, "number": 1, "node_errors": {}}
         self.state.history_sequence = [
@@ -585,27 +685,54 @@ class ComfyGenTest(unittest.TestCase):
         ]
         dest = self.tmp_path / "view-check" / "existing.png"
         dest.parent.mkdir()
-        sentinel = PNG_HEADER + b"EXISTING-DO-NOT-CLOBBER"
+        sentinel = make_png(b"EXISTING-DO-NOT-CLOBBER")
         dest.write_bytes(sentinel)
 
         bad_cases = [
-            (b"", "image/png", "empty"),
-            (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8", "non-image"),
-            (b"not valid image bytes", "image/png", "valid image"),
+            (b"", "image/png", "empty", None),
+            (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8", "non-image", None),
+            (b"not valid image bytes", "image/png", "valid image", None),
+            # Declared Content-Length: 20000 with only 8-byte PNG signature
+            (PNG_HEADER, "image/png", "incomplete", 20000),
+            # No Content-Length (Connection: close), truncated PNG missing IEND
+            (make_png(b"partial")[:-12], "image/png", "valid image", "close"),
+            # No Content-Length (Connection: close), truncated JPEG missing FFD9
+            (JPEG_HEADER + b"truncated-jpeg", "image/jpeg", "valid image", "close"),
+            # No Content-Length (Connection: close), WebP RIFF declared size > actual bytes
+            (b"RIFF" + struct.pack("<I", 500) + b"WEBPshort", "image/webp", "valid image", "close"),
         ]
-        for body, content_type, expected_err in bad_cases:
+        for body, content_type, expected_err, length_mode in bad_cases:
             self.state.history_poll_count = 0
+            self.state.view_declared_lengths.clear()
             self.state.view_files[("bad.png", "", "output")] = body
             self.state.view_content_types[("bad.png", "", "output")] = content_type
+            if length_mode == "close":
+                self.state.view_declared_lengths[("bad.png", "", "output")] = None
+            elif isinstance(length_mode, int):
+                self.state.view_declared_lengths[("bad.png", "", "output")] = length_mode
             res = self.run_cli(["--url", self.base_url, "-o", str(dest), "test"])
-            self.assertNotEqual(res.returncode, 0, f"expected rejection for {(body, content_type)}")
+            self.assertNotEqual(res.returncode, 0, f"expected rejection for {(len(body), content_type, length_mode)}")
             self.assertIn(expected_err, res.stderr.lower())
             self.assertEqual(dest.read_bytes(), sentinel)
             self.assertEqual(list(dest.parent.iterdir()), [dest])
 
-        # Valid JPEG, WebP, and GIF responses are accepted
+        # http.client.IncompleteRead is handled cleanly as ComfyError without touching dest
+        fake_opener = mock.Mock()
+        fake_opener.open.side_effect = http.client.IncompleteRead(PNG_HEADER, expected=1024)
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm:
+            COMFY_GEN.http_request(
+                fake_opener,
+                "http://127.0.0.1:8188/view?filename=bad.png",
+                deadline=time.monotonic() + 5.0,
+                base_url="http://127.0.0.1:8188",
+            )
+        self.assertIn("incomplete", str(cm.exception).lower())
+        self.assertEqual(dest.read_bytes(), sentinel)
+
+        # Valid complete JPEG, WebP, and GIF responses are accepted
+        self.state.view_declared_lengths.clear()
         for idx, (magic, ctype) in enumerate(
-            [(JPEG_HEADER + b"data", "image/jpeg"), (WEBP_HEADER + b"data", "image/webp"), (GIF_HEADER + b"data", "image/gif")],
+            [(make_jpeg(b"data"), "image/jpeg"), (make_webp(b"data"), "image/webp"), (make_gif(b"data"), "image/gif")],
             start=1,
         ):
             self.state.history_poll_count = 0
@@ -700,6 +827,16 @@ class ComfyGenTest(unittest.TestCase):
         r_frag = self.run_cli(["--dry-run", "--url", "http://127.0.0.1:8188#section", "hi"])
         self.assertEqual(r_frag.returncode, 2)
         self.assertIn("fragment", r_frag.stderr.lower())
+
+        r_ipv6 = self.run_cli(["--dry-run", "--url", "http://[::1", "hi"])
+        self.assertEqual(r_ipv6.returncode, 2)
+        self.assertIn("invalid comfyui url", r_ipv6.stderr.lower())
+        self.assertNotIn("traceback", r_ipv6.stderr.lower())
+
+        r_env_ipv6 = self.run_cli(["--dry-run", "hi"], env_extra={"COMFYUI_URL": "http://[::1"})
+        self.assertEqual(r_env_ipv6.returncode, 2)
+        self.assertIn("invalid comfyui url", r_env_ipv6.stderr.lower())
+        self.assertNotIn("traceback", r_env_ipv6.stderr.lower())
 
     def test_failed_and_interrupted_atomic_write_cleans_up_temp_files(self) -> None:
         dest = self.tmp_path / "atomic" / "out.png"
@@ -922,7 +1059,7 @@ class ComfyGenTest(unittest.TestCase):
                 }
             }
         ]
-        self.state.view_files[("slow.png", "", "output")] = PNG_HEADER + (b"x" * 200)
+        self.state.view_files[("slow.png", "", "output")] = make_png(b"x" * 200)
         self.state.view_trickle = (4, 0.04)
 
         dest = self.tmp_path / "trickle-out.png"
@@ -933,6 +1070,52 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("timed out", r_trickle.stderr.lower())
         self.assertLess(elapsed_trickle, 1.0)
         self.assertFalse(dest.exists())
+
+        # 4) Trickling HTTP 400 error body on /prompt must fail at absolute deadline (0.15s),
+        # not wait for the entire ~1s trickled error payload.
+        self.state.reset()
+        self.state.prompt_status = 400
+        self.state.prompt_response = {"error": {"message": "x" * 160}}
+        self.state.prompt_trickle = (4, 0.03)
+        t_err = time.monotonic()
+        r_err = self.run_cli(["--url", self.base_url, "--timeout", "0.15", "trickle-400"])
+        elapsed_err = time.monotonic() - t_err
+        self.assertNotEqual(r_err.returncode, 0)
+        self.assertIn("timed out", r_err.stderr.lower())
+        self.assertLess(elapsed_err, 0.65)
+
+        # 5) Trickling HTTP response headers must also fail at absolute deadline (0.15s)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        hdr_port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def serve_trickling_headers() -> None:
+            try:
+                conn, _ = srv.accept()
+                try:
+                    conn.recv(4096)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\n")
+                    for i in range(30):
+                        time.sleep(0.04)
+                        conn.sendall(f"X-Slow-{i}: pad\r\n".encode("ascii"))
+                    conn.sendall(b"Content-Length: 2\r\n\r\n{}")
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            finally:
+                srv.close()
+
+        hdr_thread = threading.Thread(target=serve_trickling_headers, daemon=True)
+        hdr_thread.start()
+        t_hdr = time.monotonic()
+        r_hdr = self.run_cli(["--url", f"http://127.0.0.1:{hdr_port}", "--timeout", "0.15", "trickle-hdr"])
+        elapsed_hdr = time.monotonic() - t_hdr
+        hdr_thread.join(timeout=2)
+        self.assertNotEqual(r_hdr.returncode, 0)
+        self.assertIn("timed out", r_hdr.stderr.lower())
+        self.assertLess(elapsed_hdr, 0.65)
 
 
 if __name__ == "__main__":

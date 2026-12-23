@@ -61,7 +61,7 @@ MAX_SEED = (1 << 53) - 1
 _URL_TOKEN_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,15})?://\S+")
 _AUTH_HEADER_RE = re.compile(r"(?i)(?:Bearer|Basic)(?:\s|\\[tnrvf]|\\x[0-9a-fA-F]{2})+\S+")
 _ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
-_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9:;<=>?]*[\x20-\x2f]*[@-~]")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -269,12 +269,12 @@ def get_poll_interval() -> float:
         val = float(raw)
     except ValueError as exc:
         raise ComfyError(
-            f"invalid COMFYUI_POLL_INTERVAL={raw!r}: must be a positive number",
+            "invalid COMFYUI_POLL_INTERVAL: expected positive number",
             exit_code=2,
         ) from exc
     if not math.isfinite(val) or val <= 0:
         raise ComfyError(
-            f"invalid COMFYUI_POLL_INTERVAL={raw!r}: must be > 0",
+            "invalid COMFYUI_POLL_INTERVAL: expected positive number",
             exit_code=2,
         )
     return val
@@ -287,7 +287,18 @@ def parse_size(size_str: str) -> tuple[int, int]:
             "invalid --size: expected WxH (e.g. 1024x1024 or 832x1216)",
             exit_code=2,
         )
-    return int(match.group(1)), int(match.group(2))
+    w_str, h_str = match.group(1), match.group(2)
+    if (
+        len(w_str) > 6
+        or len(h_str) > 6
+        or not (w_str.isascii() and w_str.isdigit())
+        or not (h_str.isascii() and h_str.isdigit())
+    ):
+        raise ComfyError(
+            "invalid --size: expected WxH (e.g. 1024x1024 or 832x1216)",
+            exit_code=2,
+        )
+    return int(w_str), int(h_str)
 
 
 def validate_dimension(name: str, value: int) -> int:
@@ -569,6 +580,34 @@ def _validate_api_prompt(prompt_dict: Any) -> dict[str, Any]:
     return prompt_dict
 
 
+def _reject_nonfinite(constant: str) -> Any:
+    raise ValueError(f"non-finite JSON constant not allowed: {constant}")
+
+
+def _validate_workflow_json_values(root: Any) -> None:
+    stack: list[Any] = [root]
+    while stack:
+        val = stack.pop()
+        if isinstance(val, str):
+            if _has_surrogates(val):
+                raise ComfyError(
+                    "invalid workflow JSON: lone Unicode surrogate characters are not allowed",
+                    exit_code=2,
+                )
+        elif isinstance(val, float):
+            if not math.isfinite(val):
+                raise ComfyError(
+                    "invalid workflow JSON: NaN and Infinity numbers are not allowed",
+                    exit_code=2,
+                )
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(val, list):
+            stack.extend(val)
+
+
 def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
     try:
         if workflow_path == "-":
@@ -579,7 +618,7 @@ def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
         raise ComfyError(f"failed to read workflow {workflow_path!r}: {exc}", exit_code=2) from exc
 
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, parse_constant=_reject_nonfinite)
     except (ValueError, RecursionError) as exc:
         raise ComfyError(
             f"invalid JSON in workflow {workflow_path!r}: {type(exc).__name__}",
@@ -591,6 +630,8 @@ def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
             f"workflow {workflow_path!r} must be a JSON object",
             exit_code=2,
         )
+
+    _validate_workflow_json_values(data)
 
     if _looks_like_ui_workflow(data):
         raise ComfyError(
@@ -1043,7 +1084,13 @@ def http_request(
     data: bytes | None = None
     headers: dict[str, str] = {}
     if json_body is not None:
-        data = json.dumps(json_body).encode("utf-8")
+        try:
+            data = json.dumps(json_body, allow_nan=False).encode("utf-8")
+        except (ValueError, UnicodeEncodeError) as exc:
+            raise ComfyError(
+                f"invalid JSON request payload ({type(exc).__name__})",
+                exit_code=2,
+            ) from exc
         headers["Content-Type"] = "application/json"
 
     req_timeout = timeout
@@ -1427,13 +1474,17 @@ def _check_indexed_png_indices(
     passes: list[tuple[int, int, int]],
     bit_depth: int,
     plte_entries: int,
+    *,
+    deadline: float | None = None,
 ) -> bool:
     mask = (1 << bit_depth) - 1
     offset = 0
     for pw, rows, stride in passes:
         row_len = stride - 1
         prev = bytearray(row_len)
-        for _ in range(rows):
+        for row_idx in range(rows):
+            if deadline is not None and (row_idx & 63) == 0 and time.monotonic() >= deadline:
+                raise TimeoutError("deadline exceeded")
             flt = raw[offset]
             scan = raw[offset + 1:offset + stride]
             offset += stride
@@ -1487,9 +1538,13 @@ def _verify_png_zlib_frame(
     interlace: int,
     *,
     indexed_plte_entries: int | None = None,
+    check_indexed_pixels: bool = True,
+    deadline: float | None = None,
 ) -> bool:
     if not chunks or width <= 0 or height <= 0:
         return False
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("deadline exceeded")
     passes = _png_scanline_passes(width, height, channels * bit_depth, interlace)
     expected_len = sum(rows * stride for _pw, rows, stride in passes)
     if expected_len <= 0:
@@ -1502,28 +1557,44 @@ def _verify_png_zlib_frame(
         raw += decomp.flush(expected_len - len(raw) + 1)
     except zlib.error:
         return False
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("deadline exceeded")
     if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
         return False
     offset = 0
     for _pw, rows, stride in passes:
-        for _ in range(rows):
+        for row_idx in range(rows):
+            if deadline is not None and (row_idx & 63) == 0 and time.monotonic() >= deadline:
+                raise TimeoutError("deadline exceeded")
             if raw[offset] > 4:
                 return False
             offset += stride
     if offset != expected_len:
         return False
-    if indexed_plte_entries is not None:
-        return _check_indexed_png_indices(raw, passes, bit_depth, indexed_plte_entries)
+    if indexed_plte_entries is not None and check_indexed_pixels:
+        return _check_indexed_png_indices(
+            raw,
+            passes,
+            bit_depth,
+            indexed_plte_entries,
+            deadline=deadline,
+        )
     return True
 
 
-def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
+def _is_complete_png_stdlib(
+    data: bytes,
+    *,
+    check_indexed_pixels: bool = True,
+    deadline: float | None = None,
+) -> tuple[bool, int | None]:
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return False, None
     pos = 8
     seen_ihdr = False
     seen_plte = False
     seen_trns = False
+    seen_ancillary: set[bytes] = set()
     plte_entries = 0
     idat_chunks: list[bytes] = []
     idat_finished = False
@@ -1535,8 +1606,31 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
 
     known_critical = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
     apng_chunks = (b"acTL", b"fcTL", b"fdAT")
+    single_ancillary = (
+        b"cHRM",
+        b"gAMA",
+        b"iCCP",
+        b"sBIT",
+        b"sRGB",
+        b"bKGD",
+        b"hIST",
+        b"pHYs",
+        b"tIME",
+    )
+    before_idat_ancillary = (
+        b"cHRM",
+        b"gAMA",
+        b"iCCP",
+        b"sBIT",
+        b"sRGB",
+        b"bKGD",
+        b"hIST",
+        b"pHYs",
+    )
 
     while pos + 12 <= len(data):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded")
         chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
         chunk_type = data[pos + 4:pos + 8]
         chunk_end = pos + 12 + chunk_len
@@ -1615,18 +1709,37 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
                 bit_depth,
                 interlace,
                 indexed_plte_entries=indexed_limit,
+                check_indexed_pixels=check_indexed_pixels,
+                deadline=deadline,
             )
             return ok, indexed_limit
         else:
+            if chunk_type in single_ancillary:
+                if chunk_type in seen_ancillary:
+                    return False, None
+                if chunk_type in before_idat_ancillary and idat_chunks:
+                    return False, None
+                if chunk_type == b"hIST" and not seen_plte:
+                    return False, None
+                if chunk_type == b"bKGD" and color_type == 3 and not seen_plte:
+                    return False, None
+                seen_ancillary.add(chunk_type)
             if idat_chunks:
                 idat_finished = True
         pos = chunk_end
     return False, None
 
 
-def _decode_with_pillow(data: bytes, *, indexed_plte_entries: int | None = None) -> bool:
+def _decode_with_pillow(
+    data: bytes,
+    *,
+    indexed_plte_entries: int | None = None,
+    deadline: float | None = None,
+) -> bool:
     if _PILImage is None or _PILImageFile is None:
         return False
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("deadline exceeded")
     _PILImageFile.LOAD_TRUNCATED_IMAGES = False
     _PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
@@ -1636,6 +1749,8 @@ def _decode_with_pillow(data: bytes, *, indexed_plte_entries: int | None = None)
                 if img.format not in ALLOWED_PILLOW_FORMATS:
                     return False
                 img.verify()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("deadline exceeded")
             with _PILImage.open(io.BytesIO(data)) as img:
                 if img.format not in ALLOWED_PILLOW_FORMATS:
                     return False
@@ -1644,6 +1759,8 @@ def _decode_with_pillow(data: bytes, *, indexed_plte_entries: int | None = None)
                     return False
                 total_pixels = 0
                 for idx in range(n_frames):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("deadline exceeded")
                     img.seek(idx)
                     if img.width <= 0 or img.height <= 0:
                         return False
@@ -1654,16 +1771,28 @@ def _decode_with_pillow(data: bytes, *, indexed_plte_entries: int | None = None)
                     if total_pixels > MAX_IMAGE_PIXELS:
                         return False
                     img.load()
-                    if indexed_plte_entries is not None and img.mode == "P":
-                        extrema = img.getextrema()
-                        if isinstance(extrema, tuple) and len(extrema) == 2 and extrema[1] >= indexed_plte_entries:
+                    if indexed_plte_entries is not None:
+                        if img.mode != "P":
                             return False
+                        extrema = img.getextrema()
+                        if not (
+                            isinstance(extrema, tuple)
+                            and len(extrema) == 2
+                            and isinstance(extrema[1], int)
+                        ):
+                            return False
+                        if extrema[1] >= indexed_plte_entries:
+                            return False
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("deadline exceeded")
         return True
+    except TimeoutError:
+        raise
     except Exception:
         return False
 
 
-def _is_valid_webp_riff_structure(data: bytes) -> bool:
+def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None) -> bool:
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return False
     riff_size = struct.unpack("<I", data[4:8])[0]
@@ -1674,6 +1803,8 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
     total_chunks = 0
     vp8x_count = 0
     vp8x_flags = 0
+    canvas_w = 0
+    canvas_h = 0
     vp8_count = 0
     vp8l_count = 0
     alph_count = 0
@@ -1685,6 +1816,8 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
     first_chunk = True
 
     while pos < len(data):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded")
         if pos + 8 > len(data):
             return False
         total_chunks += 1
@@ -1706,6 +1839,8 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
             vp8x_flags = data[payload_start]
             if (vp8x_flags & 0xC1) != 0 or data[payload_start + 1:payload_start + 4] != b"\x00\x00\x00":
                 return False
+            canvas_w = int.from_bytes(data[payload_start + 4:payload_start + 7], "little") + 1
+            canvas_h = int.from_bytes(data[payload_start + 7:payload_start + 10], "little") + 1
         elif fourcc == b"VP8 ":
             if chunk_size == 0:
                 return False
@@ -1735,7 +1870,13 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
                 return False
             anim_count += 1
         elif fourcc == b"ANMF":
-            if chunk_size < 16:
+            if chunk_size < 16 or vp8x_count != 1:
+                return False
+            frame_x = int.from_bytes(data[payload_start:payload_start + 3], "little") * 2
+            frame_y = int.from_bytes(data[payload_start + 3:payload_start + 6], "little") * 2
+            frame_w = int.from_bytes(data[payload_start + 6:payload_start + 9], "little") + 1
+            frame_h = int.from_bytes(data[payload_start + 9:payload_start + 12], "little") + 1
+            if frame_x + frame_w > canvas_w or frame_y + frame_h > canvas_h:
                 return False
             anmf_count += 1
             sub_pos = payload_start + 16
@@ -1798,26 +1939,36 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
     return alph_count == 0
 
 
-def _is_valid_image_payload(data: bytes) -> bool:
+def _is_valid_image_payload(data: bytes, *, deadline: float | None = None) -> bool:
     if len(data) < 4:
         return False
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        ok, indexed_limit = _is_complete_png_stdlib(data)
+        ok, indexed_limit = _is_complete_png_stdlib(
+            data,
+            check_indexed_pixels=(_PILImage is None),
+            deadline=deadline,
+        )
         if not ok:
             return False
         if _PILImage is not None:
-            return _decode_with_pillow(data, indexed_plte_entries=indexed_limit)
+            return _decode_with_pillow(data, indexed_plte_entries=indexed_limit, deadline=deadline)
         return True
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        if not _is_valid_webp_riff_structure(data):
+        if not _is_valid_webp_riff_structure(data, deadline=deadline):
             return False
         if _PILImage is not None:
-            return _decode_with_pillow(data)
+            return _decode_with_pillow(data, deadline=deadline)
         return False
     return False
 
 
-def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: str) -> None:
+def validate_downloaded_image(
+    data: bytes,
+    headers: dict[str, str],
+    view_url: str,
+    *,
+    deadline: float | None = None,
+) -> None:
     safe_view = _sanitize_url_for_log(view_url)
     if not data:
         raise ComfyError(f"ComfyUI /view returned an empty response body for {safe_view}")
@@ -1833,7 +1984,11 @@ def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: st
         raise ComfyError(
             f"ComfyUI /view returned unexpected non-image Content-Type for {safe_view}"
         )
-    if not _is_valid_image_payload(data):
+    try:
+        valid = _is_valid_image_payload(data, deadline=deadline)
+    except TimeoutError as exc:
+        raise ComfyError("timed out while validating image from ComfyUI /view") from exc
+    if not valid:
         raise ComfyError(
             f"ComfyUI /view response did not contain complete valid image data for {safe_view}"
         )
@@ -2045,7 +2200,7 @@ def download_images(
             except TimeoutError as exc:
                 raise ComfyError("timed out while downloading image from ComfyUI /view") from exc
 
-            validate_downloaded_image(payload, resp_headers, view_url)
+            validate_downloaded_image(payload, resp_headers, view_url, deadline=deadline)
 
             if time.monotonic() >= deadline:
                 raise ComfyError("timed out while downloading image from ComfyUI /view")
@@ -2412,7 +2567,7 @@ def run(argv: list[str] | None = None) -> int:
         )
 
     if args.dry_run:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2, allow_nan=False))
         return 0
 
     poll_interval = get_poll_interval()

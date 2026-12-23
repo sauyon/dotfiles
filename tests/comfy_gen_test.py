@@ -2214,8 +2214,14 @@ class ComfyGenTest(unittest.TestCase):
 
             real_create_tmp = COMFY_GEN._create_temp_in_dir_fd
 
-            def slow_create_tmp(dir_fd: int, prefix: str, data: bytes) -> str:
-                tmp_name = real_create_tmp(dir_fd, prefix, data)
+            def slow_create_tmp(
+                dir_fd: int,
+                prefix: str,
+                data: bytes,
+                *,
+                deadline: float | None = None,
+            ) -> str:
+                tmp_name = real_create_tmp(dir_fd, prefix, data, deadline=deadline)
                 now[0] = 200.0
                 return tmp_name
 
@@ -2395,6 +2401,109 @@ class ComfyGenTest(unittest.TestCase):
         with mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=lambda: next(ticks, 200.0)):
             with self.assertRaises(TimeoutError):
                 COMFY_GEN._is_valid_webp_riff_structure(valid_anim_riff, deadline=100.0)
+
+        # 15) Chunked PNG zlib decompression checks deadline across 32 KiB compressed slices
+        # and 1 MiB inflated steps without replacing the destination file.
+        big_z_raw = b"\x00" * (2048 * 2048 + 2048)
+        big_z_idat = zlib.compress(big_z_raw, level=1)
+        z_ticks = iter([10.0, 10.0, 10.0, 200.0])  # expires mid-inflation step
+        with mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=lambda: next(z_ticks, 200.0)):
+            with self.assertRaises(TimeoutError):
+                COMFY_GEN._verify_png_zlib_frame(
+                    [big_z_idat], 2048, 2048, 1, 8, 0, deadline=100.0
+                )
+
+        # 16) Blocking Pillow decode must abort promptly at deadline via daemon thread join
+        # without replacing destination sentinel.
+        pil_dir = self.tmp_path / "pil-block"
+        pil_dir.mkdir()
+        pil_dest = pil_dir / "keep.png"
+        pil_dest.write_bytes(b"SENTINEL-PIL")
+        pil_block_evt = threading.Event()
+
+        def blocking_pillow_sync(*args: Any, **kwargs: Any) -> bool:
+            pil_block_evt.wait(timeout=0.5)
+            return True
+
+        self.state.reset()
+        self.state.view_files[("slow_pil.png", "", "output")] = make_png(b"NEW-PIL")
+        opener_pil = COMFY_GEN.build_opener(self.base_url)
+        pil_patches = [
+            mock.patch.object(COMFY_GEN, "_decode_with_pillow_sync", side_effect=blocking_pillow_sync),
+        ]
+        if COMFY_GEN._PILImage is None:
+            pil_patches.append(mock.patch.object(COMFY_GEN, "_PILImage", object()))
+            pil_patches.append(mock.patch.object(COMFY_GEN, "_PILImageFile", object()))
+        with contextlib.ExitStack() as stack:
+            for p in pil_patches:
+                stack.enter_context(p)
+            t_pil_blk = time.monotonic()
+            with self.assertRaises(COMFY_GEN.ComfyError) as cm_pil_blk:
+                COMFY_GEN.download_images(
+                    opener_pil,
+                    self.base_url,
+                    [{"filename": "slow_pil.png", "subfolder": "", "type": "output"}],
+                    str(pil_dest),
+                    t_pil_blk + 0.05,
+                )
+            elapsed_pil_blk = time.monotonic() - t_pil_blk
+        pil_block_evt.set()
+        self.assertIn("timed out", str(cm_pil_blk.exception).lower())
+        self.assertLess(elapsed_pil_blk, 0.3)
+        self.assertEqual(pil_dest.read_bytes(), b"SENTINEL-PIL")
+        self.assertEqual(list(pil_dir.iterdir()), [pil_dest])
+
+        # 17) Chunked temp file writes check deadline per 64 KiB chunk, abort early,
+        # clean up temp files, and leave existing destination sentinel untouched.
+        wr_dir = self.tmp_path / "chunk-write"
+        wr_dir.mkdir()
+        wr_dest = wr_dir / "keep.png"
+        wr_dest.write_bytes(b"SENTINEL-WRITE")
+        wr_fd = COMFY_GEN._mkdir_and_open_dir_fd(wr_dir)
+        try:
+            wr_now = [100.0]
+            wr_chunks = [0]
+            real_fdopen = os.fdopen
+
+            class _SlowChunkWriter:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                def write(self, chunk: Any) -> int:
+                    wr_chunks[0] += 1
+                    n = self._inner.write(chunk)
+                    if wr_chunks[0] == 1:
+                        wr_now[0] = 200.0
+                    return n
+
+                def flush(self) -> None:
+                    self._inner.flush()
+
+                def __enter__(self) -> Any:
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc_info: Any) -> Any:
+                    return self._inner.__exit__(*exc_info)
+
+            with (
+                mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=lambda: wr_now[0]),
+                mock.patch.object(
+                    COMFY_GEN.os,
+                    "fdopen",
+                    side_effect=lambda fd, mode="wb": _SlowChunkWriter(real_fdopen(fd, mode)),
+                ),
+            ):
+                with self.assertRaises(COMFY_GEN.ComfyError) as cm_wr:
+                    COMFY_GEN._replace_in_dir(
+                        wr_fd, wr_dir, wr_dest.name, b"Z" * (256 * 1024), deadline=150.0
+                    )
+            self.assertIn("timed out", str(cm_wr.exception).lower())
+            self.assertEqual(wr_chunks[0], 1)
+            self.assertEqual(wr_dest.read_bytes(), b"SENTINEL-WRITE")
+            self.assertEqual(list(wr_dir.iterdir()), [wr_dest])
+        finally:
+            os.close(wr_fd)
 
 
 if __name__ == "__main__":

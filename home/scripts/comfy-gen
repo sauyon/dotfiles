@@ -1576,17 +1576,46 @@ def _verify_png_zlib_frame(
     if expected_len <= 0:
         return False
     decomp = zlib.decompressobj()
+    out_parts: list[bytes] = []
+    out_len = 0
+    max_allowed = expected_len + 1
+    zlib_chunk_size = 32768
+    zlib_step_out = 1024 * 1024
     try:
-        raw = decomp.decompress(b"".join(chunks), expected_len + 1)
-        if len(raw) > expected_len or decomp.unconsumed_tail:
-            return False
-        raw += decomp.flush(expected_len - len(raw) + 1)
+        for idat in chunks:
+            view = memoryview(idat)
+            for start in range(0, len(view), zlib_chunk_size):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("deadline exceeded")
+                pending = bytes(view[start:start + zlib_chunk_size])
+                while pending:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("deadline exceeded")
+                    budget = max_allowed - out_len
+                    if budget <= 0:
+                        return False
+                    piece = decomp.decompress(pending, min(budget, zlib_step_out))
+                    if piece:
+                        out_parts.append(piece)
+                        out_len += len(piece)
+                        if out_len > expected_len:
+                            return False
+                    pending = decomp.unconsumed_tail
+                    if pending and not piece:
+                        return False
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded")
+        tail = decomp.flush(max_allowed - out_len)
+        if tail:
+            out_parts.append(tail)
+            out_len += len(tail)
     except zlib.error:
         return False
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("deadline exceeded")
-    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
+    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or out_len != expected_len:
         return False
+    raw = b"".join(out_parts)
     offset = 0
     for _pw, rows, stride in passes:
         for row_idx in range(rows):
@@ -1766,7 +1795,7 @@ def _is_complete_png_stdlib(
     return False, None
 
 
-def _decode_with_pillow(
+def _decode_with_pillow_sync(
     data: bytes,
     *,
     indexed_plte_entries: int | None = None,
@@ -1826,6 +1855,45 @@ def _decode_with_pillow(
         raise
     except Exception:
         return False
+
+
+def _decode_with_pillow(
+    data: bytes,
+    *,
+    indexed_plte_entries: int | None = None,
+    deadline: float | None = None,
+) -> bool:
+    if _PILImage is None or _PILImageFile is None:
+        return False
+    if deadline is None:
+        return _decode_with_pillow_sync(data, indexed_plte_entries=indexed_plte_entries, deadline=None)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("deadline exceeded")
+    result: list[Any] = [False, None]
+
+    def _worker() -> None:
+        try:
+            result[0] = _decode_with_pillow_sync(
+                data,
+                indexed_plte_entries=indexed_plte_entries,
+                deadline=deadline,
+            )
+        except BaseException as exc:
+            result[1] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=remaining)
+    if thread.is_alive():
+        raise TimeoutError("deadline exceeded")
+    if result[1] is not None:
+        if isinstance(result[1], TimeoutError):
+            raise result[1]
+        return False
+    if time.monotonic() >= deadline:
+        raise TimeoutError("deadline exceeded")
+    return bool(result[0])
 
 
 def _parse_vp8_dimensions(payload: bytes) -> tuple[int, int] | None:
@@ -2135,9 +2203,18 @@ def _mkdir_and_open_dir_fd(dir_path: Path) -> int:
         ) from exc
 
 
-def _create_temp_in_dir_fd(dir_fd: int, prefix: str, data: bytes) -> str:
+def _create_temp_in_dir_fd(
+    dir_fd: int,
+    prefix: str,
+    data: bytes,
+    *,
+    deadline: float | None = None,
+) -> str:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    write_chunk_size = 65536
     for _ in range(64):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ComfyError("timed out while writing image output")
         tmp_name = f".{prefix}.tmp.{secrets.token_hex(8)}"
         try:
             fd = os.open(tmp_name, flags, 0o644, dir_fd=dir_fd)
@@ -2147,7 +2224,13 @@ def _create_temp_in_dir_fd(dir_fd: int, prefix: str, data: bytes) -> str:
         try:
             with os.fdopen(fd, "wb") as handle:
                 closed = True
-                handle.write(data)
+                view = memoryview(data)
+                for start in range(0, len(view), write_chunk_size):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise ComfyError("timed out while writing image output")
+                    handle.write(view[start:start + write_chunk_size])
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ComfyError("timed out while writing image output")
                 handle.flush()
             return tmp_name
         except BaseException:
@@ -2184,7 +2267,7 @@ def _replace_in_dir(
     _check_not_symlink_in_dir(dir_fd, dir_path, name)
     if deadline is not None and time.monotonic() >= deadline:
         raise ComfyError("timed out while writing image output")
-    tmp_name = _create_temp_in_dir_fd(dir_fd, name, data)
+    tmp_name = _create_temp_in_dir_fd(dir_fd, name, data, deadline=deadline)
     committed = False
     try:
         if deadline is not None and time.monotonic() >= deadline:
@@ -2222,7 +2305,7 @@ def _publish_no_clobber_in_dir(
     if deadline is not None and time.monotonic() >= deadline:
         raise ComfyError("timed out while writing image output")
 
-    tmp_name = _create_temp_in_dir_fd(dir_fd, safe_name, data)
+    tmp_name = _create_temp_in_dir_fd(dir_fd, safe_name, data, deadline=deadline)
     try:
         candidates = [safe_name] if start_counter is None else []
         counter = 2 if start_counter is None else start_counter

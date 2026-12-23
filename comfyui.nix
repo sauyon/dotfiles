@@ -162,11 +162,23 @@ let
       podman rm -f --ignore comfyui >/dev/null 2>&1 || true
     '';
   };
+
+  # Declarative CLI wrapper for submitting image generation jobs to ComfyUI.
+  # Packaged via writePython3Bin so it uses a pinned Nix Python 3 interpreter
+  # with stdlib-only imports and zero ambient PATH/pip dependencies.
+  comfyGen = pkgs.writers.writePython3Bin "comfy-gen" {
+    flakeIgnore = [
+      "E265"
+      "E501"
+      "W503"
+    ];
+  } (builtins.readFile ./home/scripts/comfy-gen);
 in
 {
   home.packages = lib.optionals isComfyuiHost [
     pkgs.podman
     comfyuiBuild
+    comfyGen
   ];
 
   # Rootless Podman configuration (~/.config/containers/*).

@@ -1,0 +1,1106 @@
+#!/usr/bin/env python3
+"""Declarative CLI wrapper for submitting image generation jobs to ComfyUI."""
+
+import argparse
+import json
+import math
+import os
+import re
+import secrets
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+DEFAULT_URL = "http://127.0.0.1:8188"
+DEFAULT_CLIP = "qwen_3_06b_base.safetensors"
+DEFAULT_CLIP_TYPE = "stable_diffusion"
+DEFAULT_VAE = "qwen_image_vae.safetensors"
+DEFAULT_NEGATIVE = (
+    "worst quality, low quality, artist name, blurry, "
+    "jpeg artifacts, chromatic aberration"
+)
+DEFAULT_SIZE = "1024x1024"
+DEFAULT_BATCH = 1
+DEFAULT_DENOISE = 1.0
+DEFAULT_PREFIX = "comfy-gen"
+DEFAULT_TIMEOUT = 600.0
+DEFAULT_POLL_INTERVAL = 0.5
+MAX_SEED = (1 << 53) - 1
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "turbo": {
+        "unet": "anima-turbo-v1.2b.safetensors",
+        "steps": 10,
+        "cfg": 1.0,
+        "sampler": "euler",
+        "scheduler": "simple",
+    },
+    "aesthetic": {
+        "unet": "anima-aesthetic-v1.1.safetensors",
+        "steps": 30,
+        "cfg": 4.5,
+        "sampler": "er_sde",
+        "scheduler": "simple",
+    },
+}
+
+SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$")
+
+
+class ComfyError(Exception):
+    """Expected operational or validation error surfaced cleanly to stderr."""
+
+    def __init__(self, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def eprint(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def normalize_url(raw_url: str) -> str:
+    url = raw_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ComfyError(
+            f"invalid ComfyUI URL {raw_url!r}: expected http:// or https:// URL",
+            exit_code=2,
+        )
+    return url
+
+
+def is_local_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def default_output_dir() -> Path:
+    override = os.environ.get("COMFYUI_OUTPUT_DIR")
+    if override:
+        return Path(override).expanduser()
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return Path(xdg_data).expanduser() / "comfyui" / "output"
+    return Path.home() / ".local" / "share" / "comfyui" / "output"
+
+
+def get_poll_interval() -> float:
+    raw = os.environ.get("COMFYUI_POLL_INTERVAL")
+    if not raw:
+        return DEFAULT_POLL_INTERVAL
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ComfyError(
+            f"invalid COMFYUI_POLL_INTERVAL={raw!r}: must be a positive number",
+            exit_code=2,
+        ) from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ComfyError(
+            f"invalid COMFYUI_POLL_INTERVAL={raw!r}: must be > 0",
+            exit_code=2,
+        )
+    return val
+
+
+def parse_size(size_str: str) -> tuple[int, int]:
+    match = SIZE_RE.match(size_str)
+    if not match:
+        raise ComfyError(
+            f"invalid --size {size_str!r}: expected WxH (e.g. 1024x1024 or 832x1216)",
+            exit_code=2,
+        )
+    return int(match.group(1)), int(match.group(2))
+
+
+def validate_dimension(name: str, value: int) -> int:
+    if value <= 0 or value % 8 != 0:
+        raise ComfyError(
+            f"invalid {name} {value}: must be a positive multiple of 8",
+            exit_code=2,
+        )
+    return value
+
+
+def validate_prefix(prefix: str) -> str:
+    if not prefix or not prefix.strip():
+        raise ComfyError("invalid --prefix: must not be empty", exit_code=2)
+    if "\x00" in prefix or "\\" in prefix:
+        raise ComfyError(
+            f"invalid --prefix {prefix!r}: must not contain backslashes or NUL bytes",
+            exit_code=2,
+        )
+    posix = PurePosixPath(prefix)
+    if posix.is_absolute() or any(part in ("..", ".") for part in posix.parts):
+        raise ComfyError(
+            f"invalid --prefix {prefix!r}: must be a safe relative path without '..'",
+            exit_code=2,
+        )
+    return prefix
+
+
+def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]:
+    if not isinstance(filename, str) or not filename:
+        raise ComfyError(f"invalid output filename from ComfyUI: {filename!r}")
+    if (
+        "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or filename in (".", "..")
+    ):
+        raise ComfyError(f"unsafe output filename from ComfyUI: {filename!r}")
+
+    if subfolder is None:
+        sub = ""
+    elif isinstance(subfolder, str):
+        sub = subfolder
+    else:
+        raise ComfyError(f"invalid output subfolder from ComfyUI: {subfolder!r}")
+
+    if "\x00" in sub or "\\" in sub:
+        raise ComfyError(f"unsafe output subfolder from ComfyUI: {sub!r}")
+    if sub:
+        if sub.startswith("/"):
+            raise ComfyError(f"unsafe absolute subfolder from ComfyUI: {sub!r}")
+        parts = [p for p in sub.split("/") if p != ""]
+        if any(part in (".", "..") or ":" in part for part in parts):
+            raise ComfyError(f"unsafe output subfolder from ComfyUI: {sub!r}")
+        sub = "/".join(parts)
+
+    return filename, sub
+
+
+def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
+    safe_name, safe_sub = validate_output_components(filename, subfolder)
+    base_real = os.path.realpath(base_dir)
+    candidate = Path(base_real) / safe_sub / safe_name if safe_sub else Path(base_real) / safe_name
+    candidate_real = os.path.realpath(candidate)
+    try:
+        Path(candidate_real).relative_to(Path(base_real))
+    except ValueError as exc:
+        raise ComfyError(
+            f"refusing output path escaping {base_dir}: subfolder={subfolder!r}, filename={filename!r}"
+        ) from exc
+    if candidate_real == base_real:
+        raise ComfyError(
+            f"refusing output path equal to base directory {base_dir}: filename={filename!r}"
+        )
+    return Path(candidate_real)
+
+
+def build_anima_graph(
+    *,
+    prompt_text: str,
+    negative_text: str,
+    unet: str,
+    clip: str,
+    clip_type: str,
+    vae: str,
+    width: int,
+    height: int,
+    batch_size: int,
+    seed: int,
+    steps: int,
+    cfg: float,
+    sampler: str,
+    scheduler: str,
+    denoise: float,
+    prefix: str,
+) -> dict[str, Any]:
+    return {
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": unet,
+                "weight_dtype": "default",
+            },
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": clip,
+                "type": clip_type,
+                "device": "default",
+            },
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": {
+                "vae_name": vae,
+            },
+        },
+        "4": {
+            "class_type": "EmptyLatentImage",
+            "inputs": {
+                "width": width,
+                "height": height,
+                "batch_size": batch_size,
+            },
+        },
+        "5": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {
+                "text": prompt_text,
+                "clip": ["2", 0],
+            },
+        },
+        "6": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {
+                "text": negative_text,
+                "clip": ["2", 0],
+            },
+        },
+        "7": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["1", 0],
+                "positive": ["5", 0],
+                "negative": ["6", 0],
+                "latent_image": ["4", 0],
+                "seed": seed,
+                "steps": steps,
+                "cfg": cfg,
+                "sampler_name": sampler,
+                "scheduler": scheduler,
+                "denoise": denoise,
+            },
+        },
+        "8": {
+            "class_type": "VAEDecode",
+            "inputs": {
+                "samples": ["7", 0],
+                "vae": ["3", 0],
+            },
+        },
+        "9": {
+            "class_type": "SaveImage",
+            "inputs": {
+                "images": ["8", 0],
+                "filename_prefix": prefix,
+            },
+        },
+    }
+
+
+def _looks_like_ui_workflow(data: dict[str, Any]) -> bool:
+    if isinstance(data.get("nodes"), list):
+        return True
+    if isinstance(data.get("links"), list):
+        return True
+    return False
+
+
+def _validate_api_prompt(prompt_dict: Any) -> dict[str, Any]:
+    if not isinstance(prompt_dict, dict) or not prompt_dict:
+        raise ComfyError(
+            "workflow must be a non-empty JSON object of ComfyUI API nodes",
+            exit_code=2,
+        )
+    if _looks_like_ui_workflow(prompt_dict):
+        raise ComfyError(
+            "UI-format ComfyUI workflow detected (contains 'nodes'/'links'); "
+            "export the workflow in API format ('Save (API Format)' / Dev Mode) and try again",
+            exit_code=2,
+        )
+    for node_id, node in prompt_dict.items():
+        if (
+            not isinstance(node_id, str)
+            or not isinstance(node, dict)
+            or not isinstance(node.get("class_type"), str)
+            or not isinstance(node.get("inputs"), dict)
+        ):
+            raise ComfyError(
+                f"invalid API workflow node {node_id!r}: each node must be an object "
+                "with string 'class_type' and object 'inputs'",
+                exit_code=2,
+            )
+    return prompt_dict
+
+
+def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
+    try:
+        if workflow_path == "-":
+            raw = sys.stdin.read()
+        else:
+            raw = Path(workflow_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ComfyError(f"failed to read workflow {workflow_path!r}: {exc}", exit_code=2) from exc
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ComfyError(
+            f"invalid JSON in workflow {workflow_path!r}: {exc}",
+            exit_code=2,
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ComfyError(
+            f"workflow {workflow_path!r} must be a JSON object",
+            exit_code=2,
+        )
+
+    if _looks_like_ui_workflow(data):
+        raise ComfyError(
+            "UI-format ComfyUI workflow detected (contains 'nodes'/'links'); "
+            "export the workflow in API format ('Save (API Format)' / Dev Mode) and try again",
+            exit_code=2,
+        )
+
+    if "prompt" in data and isinstance(data["prompt"], dict):
+        prompt_dict = _validate_api_prompt(data["prompt"])
+        payload = dict(data)
+        payload["prompt"] = prompt_dict
+        payload.setdefault("client_id", client_id)
+        return payload
+
+    prompt_dict = _validate_api_prompt(data)
+    return {"prompt": prompt_dict, "client_id": client_id}
+
+
+def build_opener(url: str) -> urllib.request.OpenerDirector:
+    if is_local_url(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
+def format_comfy_api_errors(body: Any) -> str:
+    parts: list[str] = []
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("type") or str(err)
+            details = err.get("details")
+            if details:
+                parts.append(f"{msg} ({details})")
+            else:
+                parts.append(str(msg))
+        elif isinstance(err, str) and err:
+            parts.append(err)
+
+        node_errors = body.get("node_errors")
+        if isinstance(node_errors, dict) and node_errors:
+            for node_id, info in node_errors.items():
+                if not isinstance(info, dict):
+                    parts.append(f"node {node_id}: {info}")
+                    continue
+                class_type = info.get("class_type", "unknown")
+                errs = info.get("errors")
+                if isinstance(errs, list) and errs:
+                    for item in errs:
+                        if isinstance(item, dict):
+                            m = item.get("message") or item.get("type") or str(item)
+                            d = item.get("details")
+                            detail_str = f": {d}" if d else ""
+                            parts.append(f"node {node_id} ({class_type}): {m}{detail_str}")
+                        else:
+                            parts.append(f"node {node_id} ({class_type}): {item}")
+                else:
+                    parts.append(f"node {node_id} ({class_type}): {info}")
+    return "; ".join(parts)
+
+
+def http_request(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    *,
+    method: str = "GET",
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+    base_url: str = "",
+) -> bytes:
+    data: bytes | None = None
+    headers: dict[str, str] = {}
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with opener.open(req, timeout=max(0.1, timeout)) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        raw_body = b""
+        try:
+            raw_body = exc.read()
+        except OSError:
+            pass
+        text = raw_body.decode("utf-8", errors="replace").strip()
+        detail = ""
+        if text:
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                detail = text[:500]
+            else:
+                detail = format_comfy_api_errors(parsed) or text[:500]
+        msg = f"ComfyUI HTTP {exc.code} on {method} {url}"
+        if detail:
+            msg += f": {detail}"
+        raise ComfyError(msg) from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError(str(exc.reason)) from exc
+        hint = ""
+        if base_url and is_local_url(base_url):
+            hint = " (hint: check 'systemctl --user status comfyui.service')"
+        raise ComfyError(
+            f"could not connect to ComfyUI at {base_url or url}: {exc.reason}{hint}"
+        ) from exc
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        hint = ""
+        if base_url and is_local_url(base_url):
+            hint = " (hint: check 'systemctl --user status comfyui.service')"
+        raise ComfyError(
+            f"network error talking to ComfyUI at {base_url or url}: {exc}{hint}"
+        ) from exc
+
+
+def submit_prompt(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    payload: dict[str, Any],
+    timeout: float,
+) -> str:
+    try:
+        raw = http_request(
+            opener,
+            f"{base_url}/prompt",
+            method="POST",
+            json_body=payload,
+            timeout=min(timeout, 30.0),
+            base_url=base_url,
+        )
+    except TimeoutError as exc:
+        raise ComfyError(
+            f"timed out submitting prompt to ComfyUI at {base_url}"
+        ) from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ComfyError(f"ComfyUI /prompt returned invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ComfyError(f"ComfyUI /prompt returned unexpected response: {data!r}")
+
+    err_msg = format_comfy_api_errors(data)
+    if err_msg:
+        raise ComfyError(f"ComfyUI rejected prompt: {err_msg}")
+
+    prompt_id = data.get("prompt_id")
+    if not isinstance(prompt_id, str) or not prompt_id:
+        raise ComfyError(f"ComfyUI /prompt response missing prompt_id: {data!r}")
+    return prompt_id
+
+
+def extract_execution_error(status: dict[str, Any]) -> str | None:
+    status_str = status.get("status_str")
+    messages = status.get("messages")
+    error_details: list[str] = []
+
+    if isinstance(messages, list):
+        for entry in messages:
+            if not isinstance(entry, list) or len(entry) < 2:
+                continue
+            kind, info = entry[0], entry[1]
+            if kind == "execution_error":
+                if isinstance(info, dict):
+                    node_id = info.get("node_id", "?")
+                    node_type = info.get("node_type", "unknown")
+                    exc_type = info.get("exception_type")
+                    exc_msg = info.get("exception_message") or str(info)
+                    prefix = f"node {node_id} ({node_type})"
+                    if exc_type:
+                        error_details.append(f"{prefix} {exc_type}: {exc_msg.strip()}")
+                    else:
+                        error_details.append(f"{prefix}: {exc_msg.strip()}")
+                else:
+                    error_details.append(str(info))
+            elif kind == "execution_interrupted":
+                error_details.append("execution interrupted")
+
+    if error_details:
+        return "; ".join(error_details)
+    if status_str == "error":
+        return "ComfyUI reported execution status 'error'"
+    return None
+
+
+def _node_sort_key(node_id: str) -> tuple[int, Any]:
+    if node_id.isdigit():
+        return (0, int(node_id))
+    return (1, node_id)
+
+
+def extract_output_images(entry: dict[str, Any]) -> list[dict[str, str]]:
+    outputs = entry.get("outputs")
+    if not isinstance(outputs, dict):
+        return []
+
+    all_images: list[dict[str, str]] = []
+    for node_id in sorted(outputs.keys(), key=_node_sort_key):
+        node_out = outputs[node_id]
+        if not isinstance(node_out, dict):
+            continue
+        imgs = node_out.get("images")
+        if not isinstance(imgs, list):
+            continue
+        for img in imgs:
+            if not isinstance(img, dict):
+                continue
+            filename, subfolder = validate_output_components(
+                img.get("filename"), img.get("subfolder", "")
+            )
+            img_type = img.get("type", "output")
+            if not isinstance(img_type, str) or not img_type:
+                img_type = "output"
+            all_images.append(
+                {
+                    "filename": filename,
+                    "subfolder": subfolder,
+                    "type": img_type,
+                }
+            )
+
+    saved_images = [img for img in all_images if img["type"] == "output"]
+    return saved_images if saved_images else all_images
+
+
+def wait_for_completion(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    prompt_id: str,
+    deadline: float,
+    poll_interval: float,
+) -> list[dict[str, str]]:
+    history_url = f"{base_url}/history/{urllib.parse.quote(prompt_id, safe='')}"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ComfyError(
+                f"timed out waiting for ComfyUI prompt {prompt_id}"
+            )
+        try:
+            raw = http_request(
+                opener,
+                history_url,
+                method="GET",
+                timeout=min(remaining, 30.0),
+                base_url=base_url,
+            )
+        except TimeoutError as exc:
+            if time.monotonic() >= deadline:
+                raise ComfyError(
+                    f"timed out waiting for ComfyUI prompt {prompt_id}"
+                ) from exc
+            continue
+
+        try:
+            history = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ComfyError(
+                f"ComfyUI /history/{prompt_id} returned invalid JSON: {exc}"
+            ) from exc
+
+        if isinstance(history, dict) and prompt_id in history:
+            entry = history[prompt_id]
+            if isinstance(entry, dict):
+                status = entry.get("status")
+                if isinstance(status, dict):
+                    err = extract_execution_error(status)
+                    if err is not None:
+                        raise ComfyError(f"ComfyUI execution failed: {err}")
+                    if status.get("completed") is True or status.get("status_str") == "success":
+                        images = extract_output_images(entry)
+                        if not images:
+                            raise ComfyError(
+                                f"ComfyUI prompt {prompt_id} completed with no output images"
+                            )
+                        return images
+                else:
+                    images = extract_output_images(entry)
+                    if images:
+                        return images
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ComfyError(f"timed out waiting for ComfyUI prompt {prompt_id}")
+        time.sleep(min(poll_interval, remaining))
+
+
+def build_view_url(base_url: str, img: dict[str, str]) -> str:
+    query = urllib.parse.urlencode(
+        {
+            "filename": img["filename"],
+            "subfolder": img["subfolder"],
+            "type": img["type"],
+        }
+    )
+    return f"{base_url}/view?{query}"
+
+
+def write_bytes_atomic(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dest.parent),
+        prefix=f".{dest.name}.tmp.",
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def download_images(
+    opener: urllib.request.OpenerDirector,
+    base_url: str,
+    images: list[dict[str, str]],
+    output_arg: str,
+    deadline: float,
+) -> list[str]:
+    target = Path(output_arg).expanduser()
+    is_dir_target = (
+        output_arg.endswith("/")
+        or (os.sep != "/" and output_arg.endswith(os.sep))
+        or (target.exists() and target.is_dir())
+    )
+
+    if is_dir_target:
+        if target.exists() and not target.is_dir():
+            raise ComfyError(f"output path {target} exists and is not a directory")
+        target.mkdir(parents=True, exist_ok=True)
+
+    saved_paths: list[str] = []
+    used_names: set[Path] = set()
+
+    for idx, img in enumerate(images, start=1):
+        safe_name, _ = validate_output_components(img["filename"], img["subfolder"])
+        if is_dir_target:
+            dest = resolve_safe_path(target, "", safe_name)
+            if dest in used_names:
+                stem = dest.stem
+                suffix = dest.suffix
+                dest = resolve_safe_path(target, "", f"{stem}_{idx}{suffix}")
+        elif len(images) == 1:
+            dest = target
+        else:
+            dest = target.with_name(f"{target.stem}_{idx}{target.suffix}")
+
+        used_names.add(dest)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ComfyError("timed out while downloading image from ComfyUI /view")
+
+        view_url = build_view_url(base_url, img)
+        try:
+            payload = http_request(
+                opener,
+                view_url,
+                method="GET",
+                timeout=min(remaining, 60.0),
+                base_url=base_url,
+            )
+        except TimeoutError as exc:
+            raise ComfyError("timed out while downloading image from ComfyUI /view") from exc
+
+        try:
+            write_bytes_atomic(dest, payload)
+        except OSError as exc:
+            raise ComfyError(f"failed to write output file {dest}: {exc}") from exc
+
+        saved_paths.append(str(dest))
+
+    return saved_paths
+
+
+def resolve_outputs_without_download(
+    base_url: str,
+    images: list[dict[str, str]],
+    output_dir: Path,
+) -> list[str]:
+    local = is_local_url(base_url)
+    results: list[str] = []
+    warned_remote = False
+    for img in images:
+        if local and img["type"] == "output":
+            resolved = resolve_safe_path(output_dir, img["subfolder"], img["filename"])
+            if not resolved.exists():
+                eprint(
+                    f"comfy-gen: note: expected local file not found at {resolved} "
+                    "(pass -o to download via /view)"
+                )
+            results.append(str(resolved))
+        else:
+            view_url = build_view_url(base_url, img)
+            if not local and not warned_remote:
+                eprint("comfy-gen: remote server; printing /view URL (pass -o <path> to download)")
+                warned_remote = True
+            results.append(view_url)
+    return results
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="comfy-gen",
+        description=(
+            "Submit image generation workflows to ComfyUI (defaulting to local Anima "
+            "presets on http://127.0.0.1:8188)."
+        ),
+        epilog=(
+            "Output behavior when -o/--output is omitted: for a local ComfyUI URL "
+            "(127.0.0.1/localhost/::1), prints the resolved local file path under "
+            "$COMFYUI_OUTPUT_DIR or ~/.local/share/comfyui/output/; for a non-local "
+            "URL, prints the ComfyUI /view URL (pass -o to download locally)."
+        ),
+    )
+    parser.add_argument(
+        "prompt_pos",
+        nargs="?",
+        metavar="PROMPT",
+        help="Positive prompt text (or '-' to read from stdin; piped stdin also works)",
+    )
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        dest="prompt_opt",
+        default=None,
+        metavar="PROMPT",
+        help="Positive prompt text (alternative to positional PROMPT)",
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        choices=sorted(PRESETS.keys()),
+        default=None,
+        help="Anima model preset: 'turbo' (default) or 'aesthetic'",
+    )
+    parser.add_argument("--unet", default=None, help="Override diffusion model filename")
+    parser.add_argument("--clip", default=None, help=f"Text encoder filename (default: {DEFAULT_CLIP})")
+    parser.add_argument(
+        "--clip-type",
+        default=None,
+        help=f"CLIPLoader type (default: {DEFAULT_CLIP_TYPE})",
+    )
+    parser.add_argument("--vae", default=None, help=f"VAE filename (default: {DEFAULT_VAE})")
+    parser.add_argument(
+        "-n",
+        "--negative",
+        default=None,
+        help="Negative prompt text (pass '' to clear the default negative prompt)",
+    )
+    parser.add_argument("--steps", type=int, default=None, help="Sampling steps (overrides preset)")
+    parser.add_argument("--cfg", type=float, default=None, help="CFG guidance scale (overrides preset)")
+    parser.add_argument("--sampler", default=None, help="Sampler name (overrides preset)")
+    parser.add_argument("--scheduler", default=None, help="Scheduler name (overrides preset)")
+    parser.add_argument(
+        "--denoise",
+        type=float,
+        default=None,
+        help=f"Denoise strength in [0.0, 1.0] (default: {DEFAULT_DENOISE})",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Random seed >= 0 (random positive 53-bit integer if omitted)",
+    )
+    parser.add_argument(
+        "--size",
+        default=None,
+        metavar="WxH",
+        help=f"Image dimensions as WxH, e.g. 832x1216 (default: {DEFAULT_SIZE})",
+    )
+    parser.add_argument("--width", type=int, default=None, help="Image width (overrides --size)")
+    parser.add_argument("--height", type=int, default=None, help="Image height (overrides --size)")
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=None,
+        help=f"Batch size / number of images (default: {DEFAULT_BATCH})",
+    )
+    parser.add_argument(
+        "--prefix",
+        default=None,
+        help=f"SaveImage filename_prefix (default: {DEFAULT_PREFIX})",
+    )
+    parser.add_argument(
+        "--workflow",
+        default=None,
+        metavar="API_JSON",
+        help="Submit a raw ComfyUI API-format workflow JSON file (or '-' for stdin)",
+    )
+    parser.add_argument(
+        "--url",
+        default=None,
+        help=f"ComfyUI server URL (default: $COMFYUI_URL or {DEFAULT_URL})",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="PATH",
+        help="Download generated PNG(s) via /view to PATH (file or directory)",
+    )
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Queue the prompt and print prompt_id immediately without waiting",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help=f"Maximum wait time in seconds (default: {int(DEFAULT_TIMEOUT)})",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit structured JSON result to stdout",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the exact ComfyUI /prompt JSON payload to stdout without sending it",
+    )
+    return parser
+
+
+def resolve_prompt_text(args: argparse.Namespace) -> str:
+    if args.prompt_pos is not None and args.prompt_opt is not None:
+        raise ComfyError(
+            "specify prompt either positionally or with -p/--prompt, not both",
+            exit_code=2,
+        )
+    raw = args.prompt_pos if args.prompt_pos is not None else args.prompt_opt
+    if raw == "-":
+        raw = sys.stdin.read()
+    elif raw is None:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read()
+        else:
+            raise ComfyError(
+                "missing prompt: provide PROMPT, -p/--prompt, piped stdin, or --workflow",
+                exit_code=2,
+            )
+    prompt = raw.strip()
+    if not prompt:
+        raise ComfyError("prompt must not be empty", exit_code=2)
+    return prompt
+
+
+def check_workflow_conflicts(args: argparse.Namespace) -> None:
+    conflict_flags = [
+        ("PROMPT", args.prompt_pos is not None),
+        ("-p/--prompt", args.prompt_opt is not None),
+        ("-m/--model", args.model is not None),
+        ("--unet", args.unet is not None),
+        ("--clip", args.clip is not None),
+        ("--clip-type", args.clip_type is not None),
+        ("--vae", args.vae is not None),
+        ("-n/--negative", args.negative is not None),
+        ("--steps", args.steps is not None),
+        ("--cfg", args.cfg is not None),
+        ("--sampler", args.sampler is not None),
+        ("--scheduler", args.scheduler is not None),
+        ("--denoise", args.denoise is not None),
+        ("--seed", args.seed is not None),
+        ("--size", args.size is not None),
+        ("--width", args.width is not None),
+        ("--height", args.height is not None),
+        ("--batch", args.batch is not None),
+        ("--prefix", args.prefix is not None),
+    ]
+    used = [name for name, present in conflict_flags if present]
+    if used:
+        raise ComfyError(
+            f"--workflow cannot be combined with generation options ({', '.join(used)})",
+            exit_code=2,
+        )
+
+
+def run(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ComfyError(f"invalid --timeout {args.timeout}: must be > 0", exit_code=2)
+
+    base_url = normalize_url(args.url if args.url is not None else os.environ.get("COMFYUI_URL", DEFAULT_URL))
+    client_id = str(uuid.uuid4())
+
+    model_name: str | None = None
+    unet_name: str | None = None
+    seed: int | None = None
+
+    if args.workflow is not None:
+        check_workflow_conflicts(args)
+        payload = load_workflow_payload(args.workflow, client_id)
+    else:
+        prompt_text = resolve_prompt_text(args)
+        model_name = args.model or "turbo"
+        preset = PRESETS[model_name]
+
+        unet_name = args.unet if args.unet is not None else preset["unet"]
+        clip_name = args.clip if args.clip is not None else DEFAULT_CLIP
+        clip_type = args.clip_type if args.clip_type is not None else DEFAULT_CLIP_TYPE
+        vae_name = args.vae if args.vae is not None else DEFAULT_VAE
+        negative_text = args.negative if args.negative is not None else DEFAULT_NEGATIVE
+        steps = args.steps if args.steps is not None else preset["steps"]
+        cfg = args.cfg if args.cfg is not None else preset["cfg"]
+        sampler = args.sampler if args.sampler is not None else preset["sampler"]
+        scheduler = args.scheduler if args.scheduler is not None else preset["scheduler"]
+        denoise = args.denoise if args.denoise is not None else DEFAULT_DENOISE
+        batch_size = args.batch if args.batch is not None else DEFAULT_BATCH
+        prefix = validate_prefix(args.prefix if args.prefix is not None else DEFAULT_PREFIX)
+
+        width, height = parse_size(args.size if args.size is not None else DEFAULT_SIZE)
+        if args.width is not None:
+            width = args.width
+        if args.height is not None:
+            height = args.height
+        width = validate_dimension("--width", width)
+        height = validate_dimension("--height", height)
+
+        for flag_name, flag_val in (
+            ("--unet", unet_name),
+            ("--clip", clip_name),
+            ("--clip-type", clip_type),
+            ("--vae", vae_name),
+            ("--sampler", sampler),
+            ("--scheduler", scheduler),
+        ):
+            if not flag_val or not flag_val.strip():
+                raise ComfyError(f"invalid {flag_name}: must not be empty", exit_code=2)
+        if steps < 1:
+            raise ComfyError(f"invalid --steps {steps}: must be >= 1", exit_code=2)
+        if not math.isfinite(cfg) or cfg < 0.0:
+            raise ComfyError(f"invalid --cfg {cfg}: must be >= 0.0", exit_code=2)
+        if not math.isfinite(denoise) or denoise < 0.0 or denoise > 1.0:
+            raise ComfyError(f"invalid --denoise {denoise}: must be between 0.0 and 1.0", exit_code=2)
+        if batch_size < 1:
+            raise ComfyError(f"invalid --batch {batch_size}: must be >= 1", exit_code=2)
+
+        if args.seed is not None:
+            if args.seed < 0:
+                raise ComfyError(f"invalid --seed {args.seed}: must be >= 0", exit_code=2)
+            seed = args.seed
+        else:
+            seed = secrets.randbelow(MAX_SEED) + 1
+
+        graph = build_anima_graph(
+            prompt_text=prompt_text,
+            negative_text=negative_text,
+            unet=unet_name,
+            clip=clip_name,
+            clip_type=clip_type,
+            vae=vae_name,
+            width=width,
+            height=height,
+            batch_size=batch_size,
+            seed=seed,
+            steps=steps,
+            cfg=cfg,
+            sampler=sampler,
+            scheduler=scheduler,
+            denoise=denoise,
+            prefix=prefix,
+        )
+        payload = {"prompt": graph, "client_id": client_id}
+        eprint(
+            f"comfy-gen: model={model_name} unet={unet_name} "
+            f"size={width}x{height} steps={steps} cfg={cfg} seed={seed}"
+        )
+
+    if args.dry_run:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    poll_interval = get_poll_interval()
+    opener = build_opener(base_url)
+    start = time.monotonic()
+    deadline = start + args.timeout
+
+    prompt_id = submit_prompt(opener, base_url, payload, timeout=args.timeout)
+    eprint(f"comfy-gen: queued prompt_id={prompt_id} on {base_url}")
+
+    if args.no_wait:
+        elapsed = round(time.monotonic() - start, 3)
+        if args.json_output:
+            print(
+                json.dumps(
+                    {
+                        "prompt_id": prompt_id,
+                        "seed": seed,
+                        "model": model_name,
+                        "unet": unet_name,
+                        "elapsed_s": elapsed,
+                        "images": [],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(prompt_id)
+        return 0
+
+    images = wait_for_completion(opener, base_url, prompt_id, deadline, poll_interval)
+    if args.output is not None:
+        resolved_outputs = download_images(opener, base_url, images, args.output, deadline)
+    else:
+        resolved_outputs = resolve_outputs_without_download(base_url, images, default_output_dir())
+
+    elapsed = round(time.monotonic() - start, 3)
+    eprint(f"comfy-gen: done in {elapsed:.2f}s ({len(resolved_outputs)} image(s))")
+
+    if args.json_output:
+        print(
+            json.dumps(
+                {
+                    "prompt_id": prompt_id,
+                    "seed": seed,
+                    "model": model_name,
+                    "unet": unet_name,
+                    "elapsed_s": elapsed,
+                    "images": resolved_outputs,
+                },
+                indent=2,
+            )
+        )
+    else:
+        for out_path in resolved_outputs:
+            print(out_path)
+    return 0
+
+
+def main() -> None:
+    try:
+        sys.exit(run())
+    except ComfyError as exc:
+        eprint(f"comfy-gen: error: {exc}")
+        sys.exit(exc.exit_code)
+    except KeyboardInterrupt:
+        eprint("comfy-gen: interrupted")
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

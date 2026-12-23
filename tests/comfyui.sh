@@ -2,7 +2,7 @@
 # Cases for containerized ComfyUI (rootless Podman + ROCm gfx1151) landing on
 # fujiwara and nowhere else:
 #
-#   * fujiwara ships `podman` and `comfyui-build` in `home.packages`.
+#   * fujiwara ships `podman`, `comfyui-build`, and `comfy-gen` in `home.packages`.
 #   * fujiwara manages `~/.config/containers/{policy.json,registries.conf,
 #     storage.conf}` for rootless Podman without requiring `/etc/containers`.
 #   * fujiwara defines `systemd.user.services.comfyui` enabled in
@@ -23,13 +23,20 @@
 #         input,user}` paths from `~/.local/share/comfyui/*`,
 #       - launches with `--listen 0.0.0.0 --port 8188 --gpu-only
 #         --disable-smart-memory --bf16-vae`.
+#   * `comfy-gen` CLI:
+#       - packaged declaratively via writePython3Bin with pinned Nix Python 3
+#         (zero ambient PATH/pip dependencies),
+#       - passes its mock-server unit test suite (`tests/comfy_gen_test.py`)
+#         exercising the built Nix binary directly.
 #   * `containers/comfyui/Containerfile` targets AMD gfx1151 ROCm 7.x wheels,
 #     listens on `0.0.0.0:8188` inside the container, runs as non-root UID 1000,
 #     and declares all 5 `/opt/comfyui/*` persistent mount points.
 #   * Every other host in `homeConfigurations` (including Darwin `mari`) has
-#     none of podman, comfyui-build, containers/* configs, or comfyui.service.
+#     none of podman, comfyui-build, comfy-gen, containers/* configs, or
+#     comfyui.service.
 #
-# Evaluation only (--max-jobs 0): this never builds a derivation.
+# Host/service checks are evaluation-only (--max-jobs 0); `comfy-gen` is built
+# to run its stdlib unit test suite against the wrapped Nix binary.
 #
 #   ./tests/comfyui.sh
 #   ./tests/comfyui.sh /path/to/flake
@@ -54,10 +61,15 @@ hosts=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations" \
 
 # ── Case 1: fujiwara packages ────────────────────────────────────────────────
 pkg_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.home.packages" \
-  --apply 'ps: {
-    hasPodman = builtins.any (p: (p.pname or "") == "podman" && (p.meta.mainProgram or "") == "podman") ps;
-    hasBuilder = builtins.any (p: (p.name or "") == "comfyui-build" && (p.meta.mainProgram or "") == "comfyui-build") ps;
-  }' 2>/dev/null) \
+  --apply 'ps:
+    let
+      gen = builtins.filter (p: (p.name or "") == "comfy-gen" && (p.meta.mainProgram or "") == "comfy-gen") ps;
+    in {
+      hasPodman = builtins.any (p: (p.pname or "") == "podman" && (p.meta.mainProgram or "") == "podman") ps;
+      hasBuilder = builtins.any (p: (p.name or "") == "comfyui-build" && (p.meta.mainProgram or "") == "comfyui-build") ps;
+      hasComfyGen = gen != [];
+      comfyGenDrv = if gen == [] then "" else (builtins.head gen).drvPath;
+    }' 2>/dev/null) \
   || { echo "could not evaluate fujiwara home.packages" >&2; exit 1; }
 
 if [ "$(jq -r '.hasPodman' <<<"$pkg_json")" = "true" ]; then
@@ -71,6 +83,13 @@ if [ "$(jq -r '.hasBuilder' <<<"$pkg_json")" = "true" ]; then
 else
   bad "fujiwara home.packages missing comfyui-build"
 fi
+
+if [ "$(jq -r '.hasComfyGen' <<<"$pkg_json")" = "true" ]; then
+  ok "fujiwara home.packages includes comfy-gen"
+else
+  bad "fujiwara home.packages missing comfy-gen"
+fi
+comfy_gen_drv=$(jq -r '.comfyGenDrv' <<<"$pkg_json")
 
 # ── Case 2: fujiwara rootless containers config ──────────────────────────────
 xdg_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.xdg" \
@@ -320,6 +339,7 @@ for h in $hosts; do
     --apply 'c: {
       hasPodman = builtins.any (p: (p.pname or "") == "podman") c.home.packages;
       hasBuilder = builtins.any (p: (p.name or "") == "comfyui-build") c.home.packages;
+      hasComfyGen = builtins.any (p: (p.name or "") == "comfy-gen") c.home.packages;
       hasPolicy = (c.xdg.configFile ? "containers/policy.json")
                   && (c.xdg.configFile."containers/policy.json".enable or false);
       hasReg = (c.xdg.configFile ? "containers/registries.conf")
@@ -333,17 +353,39 @@ for h in $hosts; do
   leaks=$(jq -r '[
     (if .hasPodman then "podman" else empty end),
     (if .hasBuilder then "comfyui-build" else empty end),
+    (if .hasComfyGen then "comfy-gen" else empty end),
     (if .hasPolicy then "policy.json" else empty end),
     (if .hasReg then "registries.conf" else empty end),
     (if .hasStorage then "storage.conf" else empty end),
     (if .hasSvc then "comfyui.service" else empty end)
   ] | join(", ")' <<<"$leak_json")
   if [ -z "$leaks" ]; then
-    ok "$h has no podman, comfyui-build, containers config, or comfyui service"
+    ok "$h has no podman, comfyui-build, comfy-gen, containers config, or comfyui service"
   else
     bad "$h leaked comfyui artifacts: $leaks"
   fi
 done
+
+# ── Case 7: build comfy-gen Nix package and run Python unit tests ────────────
+if [ -n "$comfy_gen_drv" ] && comfy_gen_out=$(nix build --no-link --print-out-paths "${comfy_gen_drv}^out" 2>/dev/null); then
+  comfy_gen_bin="$comfy_gen_out/bin/comfy-gen"
+  shebang_python=$(sed -n '1s/^#![[:space:]]*//p' "$comfy_gen_bin")
+  if [ -x "$comfy_gen_bin" ] && [[ "$shebang_python" == /nix/store/*/bin/python3* ]] \
+    && env -i PATH="" "$comfy_gen_bin" --help >/dev/null 2>&1; then
+    ok "comfy-gen builds via Nix with pinned Python interpreter and runs with empty PATH"
+  else
+    bad "comfy-gen Nix binary check failed (bin=$comfy_gen_bin, shebang=$shebang_python)"
+  fi
+
+  if COMFY_GEN_BIN="$comfy_gen_bin" "$shebang_python" "$FLAKE/tests/comfy_gen_test.py" >/dev/null 2>"$tmp_dir/comfy_gen_test.log"; then
+    ok "comfy-gen unit test suite passes against built Nix binary"
+  else
+    cat "$tmp_dir/comfy_gen_test.log" >&2
+    bad "comfy-gen unit test suite failed"
+  fi
+else
+  bad "failed to build comfy-gen derivation (${comfy_gen_drv:-<none>})"
+fi
 
 echo "$((n-fails))/$n passed"
 [ "$fails" -eq 0 ]

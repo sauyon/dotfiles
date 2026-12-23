@@ -474,6 +474,11 @@ let
   # JetKVM CLI & MCP server (binary: jetkvm; nix/jetkvm-cli.nix): screenshots,
   # keyboard/mouse input, and power control over local JetKVM devices.
   jetkvm-cli-pkg = import ./nix/jetkvm-cli.nix { inherit pkgs; };
+  # Onshape MCP server (binary: onshape-mcp; nix/onshape-mcp.nix): AI-assisted
+  # access to Onshape CAD documents. API keys stay out-of-band in
+  # ~/.config/onshape-mcp/config.toml (mode 0600, never in Nix/git). Only
+  # referenced under the fujiwara gate below.
+  onshape-mcp-pkg = import ./nix/onshape-mcp.nix { inherit pkgs; };
   # ko-auth JIT credential broker CLI (binary: ko-auth; nix/ko-auth.nix):
   # phone-approved, short-lived OIDC JWTs for GCP WIF and Kubernetes.
   ko-auth-pkg = import ./nix/ko-auth.nix { inherit pkgs kube; };
@@ -3838,6 +3843,7 @@ in
   ]
   ++ lib.optionals (hostname == "fujiwara") [
     clawpatrol
+    onshape-mcp-pkg
   ] ++ lib.optionals (hostname == "shiori") [
     # `framework_tool`, Framework's own utility for talking to the embedded
     # controller. It is the only way to read EC state (fan duty, per-cell battery

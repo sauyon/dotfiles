@@ -313,15 +313,15 @@ def validate_dimension(name: str, value: int) -> int:
 def validate_prefix(prefix: str) -> str:
     if not prefix or not prefix.strip():
         raise ComfyError("invalid --prefix: must not be empty", exit_code=2)
-    if _has_control_chars(prefix) or "\\" in prefix:
+    if _has_control_chars(prefix) or _has_surrogates(prefix) or "\\" in prefix:
         raise ComfyError(
-            "invalid --prefix: must not contain backslashes or control characters",
+            "invalid --prefix: must not contain backslashes, surrogates, or control characters",
             exit_code=2,
         )
     posix = PurePosixPath(prefix)
     if posix.is_absolute() or any(part in ("..", ".") for part in posix.parts):
         raise ComfyError(
-            f"invalid --prefix {prefix!r}: must be a safe relative path without '..'",
+            "invalid --prefix: must be a safe relative path without '..'",
             exit_code=2,
         )
     return prefix
@@ -609,25 +609,38 @@ def _validate_workflow_json_values(root: Any) -> None:
 
 
 def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
+    if _has_surrogates(workflow_path):
+        raise ComfyError(
+            "invalid --workflow path: invalid UTF-8 / lone surrogate characters are not allowed",
+            exit_code=2,
+        )
     try:
         if workflow_path == "-":
             raw = sys.stdin.read()
         else:
             raw = Path(workflow_path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ComfyError(f"failed to read workflow {workflow_path!r}: {exc}", exit_code=2) from exc
+    except UnicodeDecodeError as exc:
+        raise ComfyError(
+            "failed to read workflow: invalid UTF-8 encoding",
+            exit_code=2,
+        ) from exc
+    except OSError as exc:
+        raise ComfyError(
+            f"failed to read workflow: {_sanitize_os_error(exc)}",
+            exit_code=2,
+        ) from exc
 
     try:
         data = json.loads(raw, parse_constant=_reject_nonfinite)
     except (ValueError, RecursionError) as exc:
         raise ComfyError(
-            f"invalid JSON in workflow {workflow_path!r}: {type(exc).__name__}",
+            f"invalid JSON in workflow: {type(exc).__name__}",
             exit_code=2,
         ) from exc
 
     if not isinstance(data, dict):
         raise ComfyError(
-            f"workflow {workflow_path!r} must be a JSON object",
+            "workflow must be a JSON object",
             exit_code=2,
         )
 
@@ -1723,6 +1736,16 @@ def _is_complete_png_stdlib(
                     return False, None
                 if chunk_type == b"bKGD" and color_type == 3 and not seen_plte:
                     return False, None
+                if chunk_type == b"gAMA" and chunk_len != 4:
+                    return False, None
+                if chunk_type == b"sRGB" and (chunk_len != 1 or chunk_payload[0] > 3):
+                    return False, None
+                if chunk_type == b"cHRM" and chunk_len != 32:
+                    return False, None
+                if chunk_type == b"pHYs" and (chunk_len != 9 or chunk_payload[8] > 1):
+                    return False, None
+                if chunk_type == b"tIME" and chunk_len != 7:
+                    return False, None
                 seen_ancillary.add(chunk_type)
             if idat_chunks:
                 idat_finished = True
@@ -1792,6 +1815,31 @@ def _decode_with_pillow(
         return False
 
 
+def _parse_vp8_dimensions(payload: bytes) -> tuple[int, int] | None:
+    if len(payload) < 10:
+        return None
+    if (payload[0] & 0x01) != 0:
+        return None
+    if payload[3:6] != b"\x9d\x01\x2a":
+        return None
+    w = struct.unpack("<H", payload[6:8])[0] & 0x3FFF
+    h = struct.unpack("<H", payload[8:10])[0] & 0x3FFF
+    if w <= 0 or h <= 0:
+        return None
+    return w, h
+
+
+def _parse_vp8l_dimensions(payload: bytes) -> tuple[int, int] | None:
+    if len(payload) < 5 or payload[0] != 0x2F:
+        return None
+    bits = struct.unpack("<I", payload[1:5])[0]
+    if ((bits >> 29) & 0x07) != 0:
+        return None
+    w = (bits & 0x3FFF) + 1
+    h = ((bits >> 14) & 0x3FFF) + 1
+    return w, h
+
+
 def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None) -> bool:
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return False
@@ -1813,6 +1861,7 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
     xmp_count = 0
     anim_count = 0
     anmf_count = 0
+    total_anmf_pixels = 0
     first_chunk = True
 
     while pos < len(data):
@@ -1841,12 +1890,26 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
                 return False
             canvas_w = int.from_bytes(data[payload_start + 4:payload_start + 7], "little") + 1
             canvas_h = int.from_bytes(data[payload_start + 7:payload_start + 10], "little") + 1
+            if canvas_w * canvas_h > MAX_IMAGE_PIXELS:
+                return False
         elif fourcc == b"VP8 ":
-            if chunk_size == 0:
+            dims = _parse_vp8_dimensions(data[payload_start:payload_end])
+            if dims is None:
+                return False
+            w, h = dims
+            if w * h > MAX_IMAGE_PIXELS:
+                return False
+            if vp8x_count == 1 and (w > canvas_w or h > canvas_h):
                 return False
             vp8_count += 1
         elif fourcc == b"VP8L":
-            if chunk_size == 0:
+            dims = _parse_vp8l_dimensions(data[payload_start:payload_end])
+            if dims is None:
+                return False
+            w, h = dims
+            if w * h > MAX_IMAGE_PIXELS:
+                return False
+            if vp8x_count == 1 and (w > canvas_w or h > canvas_h):
                 return False
             vp8l_count += 1
         elif fourcc == b"ALPH":
@@ -1854,7 +1917,16 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
                 return False
             alph_count += 1
         elif fourcc == b"ICCP":
-            if chunk_size == 0 or iccp_count > 0:
+            if (
+                chunk_size == 0
+                or iccp_count > 0
+                or vp8x_count != 1
+                or vp8_count > 0
+                or vp8l_count > 0
+                or alph_count > 0
+                or anim_count > 0
+                or anmf_count > 0
+            ):
                 return False
             iccp_count += 1
         elif fourcc == b"EXIF":
@@ -1872,18 +1944,28 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
         elif fourcc == b"ANMF":
             if chunk_size < 16 or vp8x_count != 1:
                 return False
+            anmf_count += 1
+            if anmf_count > MAX_IMAGE_FRAMES:
+                return False
             frame_x = int.from_bytes(data[payload_start:payload_start + 3], "little") * 2
             frame_y = int.from_bytes(data[payload_start + 3:payload_start + 6], "little") * 2
             frame_w = int.from_bytes(data[payload_start + 6:payload_start + 9], "little") + 1
             frame_h = int.from_bytes(data[payload_start + 9:payload_start + 12], "little") + 1
             if frame_x + frame_w > canvas_w or frame_y + frame_h > canvas_h:
                 return False
-            anmf_count += 1
+            frame_pixels = frame_w * frame_h
+            if frame_pixels > MAX_IMAGE_PIXELS:
+                return False
+            total_anmf_pixels += max(frame_pixels, canvas_w * canvas_h)
+            if total_anmf_pixels > MAX_IMAGE_PIXELS:
+                return False
             sub_pos = payload_start + 16
             sub_vp8 = 0
             sub_vp8l = 0
             sub_alph = 0
             while sub_pos < payload_end:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("deadline exceeded")
                 if sub_pos + 8 > payload_end:
                     return False
                 sub_fourcc = data[sub_pos:sub_pos + 4]
@@ -1896,8 +1978,14 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
                 if sub_pad and data[sub_end] != 0:
                     return False
                 if sub_fourcc == b"VP8 ":
+                    sub_dims = _parse_vp8_dimensions(data[sub_pos + 8:sub_end])
+                    if sub_dims is None or sub_dims[0] > frame_w or sub_dims[1] > frame_h:
+                        return False
                     sub_vp8 += 1
                 elif sub_fourcc == b"VP8L":
+                    sub_dims = _parse_vp8l_dimensions(data[sub_pos + 8:sub_end])
+                    if sub_dims is None or sub_dims[0] > frame_w or sub_dims[1] > frame_h:
+                        return False
                     sub_vp8l += 1
                 elif sub_fourcc == b"ALPH":
                     sub_alph += 1
@@ -2426,16 +2514,24 @@ def resolve_prompt_text(args: argparse.Namespace) -> str:
             exit_code=2,
         )
     raw = args.prompt_pos if args.prompt_pos is not None else args.prompt_opt
-    if raw == "-":
-        raw = sys.stdin.read()
-    elif raw is None:
-        if not sys.stdin.isatty():
+    try:
+        if raw == "-":
             raw = sys.stdin.read()
-        else:
-            raise ComfyError(
-                "missing prompt: provide PROMPT, -p/--prompt, piped stdin, or --workflow",
-                exit_code=2,
-            )
+        elif raw is None:
+            if not sys.stdin.isatty():
+                raw = sys.stdin.read()
+            else:
+                raise ComfyError(
+                    "missing prompt: provide PROMPT, -p/--prompt, piped stdin, or --workflow",
+                    exit_code=2,
+                )
+    except UnicodeDecodeError as exc:
+        raise ComfyError("invalid UTF-8 in prompt input", exit_code=2) from exc
+    if _has_surrogates(raw):
+        raise ComfyError(
+            "invalid prompt: invalid UTF-8 / lone surrogate characters are not allowed",
+            exit_code=2,
+        )
     prompt = raw.strip()
     if not prompt:
         raise ComfyError("prompt must not be empty", exit_code=2)
@@ -2486,6 +2582,12 @@ def run(argv: list[str] | None = None) -> int:
     unet_name: str | None = None
     seed: int | None = None
 
+    if args.output is not None and _has_surrogates(args.output):
+        raise ComfyError(
+            "invalid --output: invalid UTF-8 / lone surrogate characters are not allowed",
+            exit_code=2,
+        )
+
     if args.workflow is not None:
         check_workflow_conflicts(args)
         payload = load_workflow_payload(args.workflow, client_id)
@@ -2507,6 +2609,12 @@ def run(argv: list[str] | None = None) -> int:
         batch_size = args.batch if args.batch is not None else DEFAULT_BATCH
         prefix = validate_prefix(args.prefix if args.prefix is not None else DEFAULT_PREFIX)
 
+        if _has_surrogates(negative_text):
+            raise ComfyError(
+                "invalid -n/--negative: invalid UTF-8 / lone surrogate characters are not allowed",
+                exit_code=2,
+            )
+
         width, height = parse_size(args.size if args.size is not None else DEFAULT_SIZE)
         if args.width is not None:
             width = args.width
@@ -2525,6 +2633,11 @@ def run(argv: list[str] | None = None) -> int:
         ):
             if not flag_val or not flag_val.strip():
                 raise ComfyError(f"invalid {flag_name}: must not be empty", exit_code=2)
+            if _has_surrogates(flag_val):
+                raise ComfyError(
+                    f"invalid {flag_name}: invalid UTF-8 / lone surrogate characters are not allowed",
+                    exit_code=2,
+                )
         if steps < 1:
             raise ComfyError(f"invalid --steps {steps}: must be >= 1", exit_code=2)
         if not math.isfinite(cfg) or cfg < 0.0:

@@ -11,6 +11,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -173,7 +174,8 @@ def make_synth_webp_anmf_exceeds_canvas() -> bytes:
     # Synthetic animated WebP: 8x8 VP8X canvas with ANMF claiming width=136.
     vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x02, 0, 0, 0, 7, 0, 0, 7, 0, 0])
     anim = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6
-    sub_vp8 = b"VP8 " + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
+    sub_vp8_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 8, 8)
+    sub_vp8 = b"VP8 " + struct.pack("<I", len(sub_vp8_payload)) + sub_vp8_payload
     anmf_hdr = (
         (0).to_bytes(3, "little")
         + (0).to_bytes(3, "little")
@@ -185,6 +187,21 @@ def make_synth_webp_anmf_exceeds_canvas() -> bytes:
     anmf_payload = anmf_hdr + sub_vp8
     anmf = b"ANMF" + struct.pack("<I", len(anmf_payload)) + anmf_payload
     body = b"WEBP" + vp8x + anim + anmf
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def make_synth_vp8_webp(width: int = 2, height: int = 1) -> bytes:
+    vp8_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height)
+    vp8_chunk = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+    return b"RIFF" + struct.pack("<I", 4 + len(vp8_chunk)) + b"WEBP" + vp8_chunk
+
+
+def make_synth_webp_iccp_after_image() -> bytes:
+    vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x20, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+    vp8_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 2, 1)
+    vp8 = b"VP8 " + struct.pack("<I", len(vp8_payload)) + vp8_payload
+    iccp = b"ICCP" + struct.pack("<I", 4) + b"iccp"
+    body = b"WEBP" + vp8x + vp8 + iccp
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
@@ -648,6 +665,21 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotIn("POLL_ENV_SECRET", r_poll.stderr)
         self.assertNotIn("\x1b", r_poll.stderr)
 
+        # Raw invalid UTF-8 bytes in prompt argv (surrogateescape) must exit 2 cleanly without traceback
+        cmd_bytes: list[bytes] = [
+            os.fsencode(str(COMFY_GEN_BIN))
+            if COMFY_GEN_BIN != (REPO_ROOT / "home/scripts/comfy-gen")
+            else os.fsencode(sys.executable),
+        ]
+        if COMFY_GEN_BIN == (REPO_ROOT / "home/scripts/comfy-gen"):
+            cmd_bytes.append(os.fsencode(str(COMFY_GEN_BIN)))
+        cmd_bytes.extend([b"--dry-run", b"hello\xffworld"])
+        r_raw_utf8 = subprocess.run(cmd_bytes, capture_output=True, timeout=30)
+        stderr_txt = r_raw_utf8.stderr.decode("utf-8", errors="replace")
+        self.assertEqual(r_raw_utf8.returncode, 2, stderr_txt)
+        self.assertIn("surrogate", stderr_txt.lower())
+        self.assertNotIn("traceback", stderr_txt.lower())
+
     def test_no_wait_plain_and_json(self) -> None:
         self.state.prompt_response = {"prompt_id": "pid-nowait-99", "number": 1, "node_errors": {}}
         res = self.run_cli(["--url", self.base_url, "--no-wait", "--seed", "777", "quick test"])
@@ -727,6 +759,13 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("surrogate", r_surr.stderr.lower())
         self.assertNotIn("traceback", r_surr.stderr.lower())
         self.assertEqual(self.state.prompt_requests, [])
+
+        # --workflow error messages must never echo raw path or ANSI/Bearer secrets
+        r_wf_secret = self.run_cli(["--dry-run", "--workflow", "Bearer\x1b[0m WF_PATH_SECRET.json"])
+        self.assertEqual(r_wf_secret.returncode, 2)
+        self.assertIn("failed to read workflow", r_wf_secret.stderr.lower())
+        self.assertNotIn("WF_PATH_SECRET", r_wf_secret.stderr)
+        self.assertNotIn("\x1b", r_wf_secret.stderr)
 
         # --workflow - reads raw API JSON from stdin and works end-to-end with --json
         pid = "pid-wf-stdin"
@@ -1120,15 +1159,26 @@ class ComfyGenTest(unittest.TestCase):
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonalpha_chunk_png()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_rgba_png_with_dup_trns()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_dup_srgb_png()))
+            # Fixed-length PNG ancillary chunk strictness (gAMA=4, sRGB=1 in 0..3, pHYs=9, tIME=7)
+            ihdr1 = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            idat1 = _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+            iend1 = _png_chunk(b"IEND", b"")
+            for bad_anc in (
+                _png_chunk(b"gAMA", b"\x00\x00\x00"),
+                _png_chunk(b"sRGB", b"\x09"),
+                _png_chunk(b"cHRM", b"\x00" * 16),
+                _png_chunk(b"pHYs", b"\x00" * 8),
+                _png_chunk(b"tIME", b"\x00" * 6),
+            ):
+                self.assertFalse(COMFY_GEN._is_valid_image_payload(PNG_HEADER + ihdr1 + bad_anc + idat1 + iend1))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(width_only_tiff))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(fake_avif))
 
-        # Simple WebP single-chunk rule, VP8X flag-to-chunk consistency, & ANMF canvas bounds
-        synth_vp8 = b"VP8 " + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
-        synth_simple = b"RIFF" + struct.pack("<I", 4 + len(synth_vp8)) + b"WEBP" + synth_vp8
+        # Simple WebP single-chunk rule, VP8X flag-to-chunk consistency, ICCP ordering, & ANMF canvas bounds
+        synth_simple = make_synth_vp8_webp(2, 1)
         self.assertTrue(COMFY_GEN._is_valid_webp_riff_structure(synth_simple))
         self.assertFalse(
             COMFY_GEN._is_valid_webp_riff_structure(make_simple_webp_with_trailing_alph(synth_simple))
@@ -1139,6 +1189,17 @@ class ComfyGenTest(unittest.TestCase):
         self.assertFalse(
             COMFY_GEN._is_valid_webp_riff_structure(make_synth_webp_anmf_exceeds_canvas())
         )
+        self.assertFalse(
+            COMFY_GEN._is_valid_webp_riff_structure(make_synth_webp_iccp_after_image())
+        )
+        # Pixel cap enforced in WebP RIFF header check BEFORE Pillow opens the image
+        with mock.patch.object(COMFY_GEN, "MAX_IMAGE_PIXELS", 1):
+            if COMFY_GEN._PILImage is not None:
+                with mock.patch.object(COMFY_GEN._PILImage, "open") as mock_open:
+                    self.assertFalse(COMFY_GEN._is_valid_image_payload(synth_simple))
+                    mock_open.assert_not_called()
+            else:
+                self.assertFalse(COMFY_GEN._is_valid_webp_riff_structure(synth_simple))
 
         # http.client.IncompleteRead is handled cleanly as ComfyError without touching dest
         fake_opener = mock.Mock()
@@ -1241,7 +1302,23 @@ class ComfyGenTest(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), sentinel)
                 self.assertEqual(list(dest.parent.iterdir()), [dest])
 
-            # Single-frame pixel cap (DecompressionBombWarning as error) and cumulative multi-frame cap
+            # Single-frame pixel cap (before Pillow opens) and cumulative multi-frame / frame count cap
+            buf_2x1 = io.BytesIO()
+            COMFY_GEN._PILImage.new("RGB", (2, 1), (1, 2, 3)).save(buf_2x1, format="WEBP")
+            webp_2x1 = buf_2x1.getvalue()
+            with (
+                mock.patch.object(COMFY_GEN, "MAX_IMAGE_PIXELS", 1),
+                mock.patch.object(COMFY_GEN._PILImage, "open") as mock_pil_open,
+            ):
+                self.assertFalse(COMFY_GEN._is_valid_image_payload(webp_2x1))
+                mock_pil_open.assert_not_called()
+            with (
+                mock.patch.object(COMFY_GEN, "MAX_IMAGE_FRAMES", 1),
+                mock.patch.object(COMFY_GEN._PILImage, "open") as mock_pil_open2,
+            ):
+                self.assertFalse(COMFY_GEN._is_valid_image_payload(full_webp2))
+                mock_pil_open2.assert_not_called()
+
             buf_16 = io.BytesIO()
             COMFY_GEN._PILImage.new("RGB", (16, 16), (1, 2, 3)).save(buf_16, format="PNG")
             png_16x16 = buf_16.getvalue()
@@ -2283,6 +2360,26 @@ class ComfyGenTest(unittest.TestCase):
             elapsed_std = time.monotonic() - t_std
             self.assertIn("timed out", str(cm_std_dl.exception).lower())
             self.assertLess(elapsed_std, 0.2)
+
+        # 14) Monotonic deadline enforced inside WebP RIFF / ANMF subchunk loop
+        anmf_vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x02, 0, 0, 0, 7, 0, 0, 7, 0, 0])
+        anmf_anim = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6
+        anmf_sub = b"VP8 " + struct.pack("<I", 10) + b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 8, 8)
+        anmf_hdr = (
+            (0).to_bytes(3, "little")
+            + (0).to_bytes(3, "little")
+            + (8 - 1).to_bytes(3, "little")
+            + (8 - 1).to_bytes(3, "little")
+            + (100).to_bytes(3, "little")
+            + b"\x00"
+        )
+        anmf_chunk = b"ANMF" + struct.pack("<I", len(anmf_hdr) + len(anmf_sub)) + anmf_hdr + anmf_sub
+        valid_anim_riff = b"RIFF" + struct.pack("<I", 4 + len(anmf_vp8x) + len(anmf_anim) + len(anmf_chunk)) + b"WEBP" + anmf_vp8x + anmf_anim + anmf_chunk
+        self.assertTrue(COMFY_GEN._is_valid_webp_riff_structure(valid_anim_riff))
+        ticks = iter([10.0, 10.0, 10.0, 200.0])  # expires on ANMF subchunk loop
+        with mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=lambda: next(ticks, 200.0)):
+            with self.assertRaises(TimeoutError):
+                COMFY_GEN._is_valid_webp_riff_structure(valid_anim_riff, deadline=100.0)
 
 
 if __name__ == "__main__":

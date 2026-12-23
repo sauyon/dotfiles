@@ -1150,6 +1150,61 @@ class ComfyGenTest(unittest.TestCase):
                 "valid image",
                 None,
             ),
+            # Out-of-range tRNS samples on grayscale (color_type 0) and truecolor RGB (color_type 2)
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+                + _png_chunk(b"tRNS", struct.pack(">H", 256))
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"tRNS", struct.pack(">HHH", 256, 0, 0))
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
+            # gAMA / sBIT appearing after PLTE, and sRGB + iCCP together
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+                + _png_chunk(b"PLTE", b"\x10\x20\x30")
+                + _png_chunk(b"gAMA", struct.pack(">I", 45455))
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+                + _png_chunk(b"PLTE", b"\x10\x20\x30")
+                + _png_chunk(b"sBIT", b"\x08\x08\x08")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"sRGB", b"\x00")
+                + _png_chunk(b"iCCP", b"icc\x00\x00" + zlib.compress(b"prof"))
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -1586,6 +1641,13 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotEqual(res_mkdir.returncode, 0)
         self.assertIn("output directory", res_mkdir.stderr.lower())
         self.assertNotIn("traceback", res_mkdir.stderr.lower())
+
+        # Unknown ~user in -o path must fail cleanly without RuntimeError traceback
+        self.state.history_poll_count = 0
+        res_tilde = self.run_cli(["--url", self.base_url, "-o", "~nonexistentuser_comfy_gen_xyz/out.png", "test"])
+        self.assertEqual(res_tilde.returncode, 2)
+        self.assertIn("expand", res_tilde.stderr.lower())
+        self.assertNotIn("traceback", res_tilde.stderr.lower())
 
     def test_url_rejects_credentials_query_and_fragment(self) -> None:
         r_cred = self.run_cli(["--dry-run", "--url", "http://alice:supersecret@127.0.0.1:8188", "hi"])

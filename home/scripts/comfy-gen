@@ -97,7 +97,11 @@ def _has_control_chars(value: str) -> bool:
 
 
 def _has_surrogates(value: str) -> bool:
-    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+    try:
+        value.encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
 
 
 def _strip_terminal_controls(text: str) -> str:
@@ -251,13 +255,23 @@ def is_local_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _safe_expanduser(raw_path: str) -> Path:
+    try:
+        return Path(raw_path).expanduser()
+    except RuntimeError as exc:
+        raise ComfyError(
+            "invalid path: unable to expand user home directory",
+            exit_code=2,
+        ) from exc
+
+
 def default_output_dir() -> Path:
     override = os.environ.get("COMFYUI_OUTPUT_DIR")
     if override:
-        return Path(override).expanduser()
+        return _safe_expanduser(override)
     xdg_data = os.environ.get("XDG_DATA_HOME")
     if xdg_data:
-        return Path(xdg_data).expanduser() / "comfyui" / "output"
+        return _safe_expanduser(xdg_data) / "comfyui" / "output"
     return Path.home() / ".local" / "share" / "comfyui" / "output"
 
 
@@ -1709,6 +1723,13 @@ def _is_complete_png_stdlib(
         b"pHYs",
         b"tIME",
     )
+    before_plte_ancillary = (
+        b"cHRM",
+        b"gAMA",
+        b"iCCP",
+        b"sBIT",
+        b"sRGB",
+    )
     before_idat_ancillary = (
         b"cHRM",
         b"gAMA",
@@ -1775,11 +1796,12 @@ def _is_complete_png_stdlib(
         elif chunk_type == b"tRNS":
             if seen_trns or idat_chunks or color_type in (4, 6):
                 return False, None
+            max_sample = (1 << bit_depth) - 1
             if color_type == 0:
-                if chunk_len != 2:
+                if chunk_len != 2 or struct.unpack(">H", chunk_payload)[0] > max_sample:
                     return False, None
             elif color_type == 2:
-                if chunk_len != 6:
+                if chunk_len != 6 or any(v > max_sample for v in struct.unpack(">HHH", chunk_payload)):
                     return False, None
             elif color_type == 3:
                 if not seen_plte or chunk_len == 0 or chunk_len > plte_entries:
@@ -1816,7 +1838,13 @@ def _is_complete_png_stdlib(
             if chunk_type in single_ancillary:
                 if chunk_type in seen_ancillary:
                     return False, None
+                if chunk_type in before_plte_ancillary and seen_plte:
+                    return False, None
                 if chunk_type in before_idat_ancillary and idat_chunks:
+                    return False, None
+                if (chunk_type == b"sRGB" and b"iCCP" in seen_ancillary) or (
+                    chunk_type == b"iCCP" and b"sRGB" in seen_ancillary
+                ):
                     return False, None
                 if chunk_type == b"hIST" and (not seen_plte or chunk_len != 2 * plte_entries):
                     return False, None
@@ -2407,7 +2435,7 @@ def download_images(
     output_arg: str,
     deadline: float,
 ) -> list[str]:
-    target = Path(output_arg).expanduser()
+    target = _safe_expanduser(output_arg)
     is_dir_target = (
         output_arg.endswith("/")
         or (os.sep != "/" and output_arg.endswith(os.sep))

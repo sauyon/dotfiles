@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -46,7 +47,11 @@ DEFAULT_TIMEOUT = 600.0
 DEFAULT_POLL_INTERVAL = 0.5
 READ_CHUNK_SIZE = 65536
 SEND_CHUNK_SIZE = 16384
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_IMAGE_BYTES = 128 * 1024 * 1024
+MAX_ERROR_BYTES = 8192
 MAX_IMAGE_PIXELS = 89_478_485
+MAX_IMAGE_FRAMES = 2048
 MAX_SEED = (1 << 53) - 1
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -811,6 +816,7 @@ def _read_response_with_deadline(
     deadline: float | None,
     max_per_read: float,
     max_bytes: int | None = None,
+    raise_on_exceed: bool = False,
 ) -> bytes:
     stream = resp.fp if isinstance(resp, urllib.error.HTTPError) and getattr(resp, "fp", None) is not None else resp
     chunks: list[bytes] = []
@@ -824,7 +830,10 @@ def _read_response_with_deadline(
             _set_response_socket_timeout(resp, min(remaining, max_per_read))
         to_read = READ_CHUNK_SIZE
         if max_bytes is not None:
-            to_read = min(to_read, max_bytes - total)
+            if raise_on_exceed:
+                to_read = min(to_read, (max_bytes + 1) - total)
+            else:
+                to_read = min(to_read, max_bytes - total)
             if to_read <= 0:
                 break
         chunk = reader(to_read)
@@ -832,6 +841,8 @@ def _read_response_with_deadline(
             break
         chunks.append(chunk)
         total += len(chunk)
+        if max_bytes is not None and raise_on_exceed and total > max_bytes:
+            raise ComfyError(f"HTTP response exceeded maximum size limit of {max_bytes} bytes")
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("deadline exceeded")
     return b"".join(chunks)
@@ -873,6 +884,7 @@ def http_request(
     deadline: float | None = None,
     timeout: float = 30.0,
     base_url: str = "",
+    max_bytes: int | None = MAX_JSON_BYTES,
 ) -> tuple[bytes, dict[str, str]]:
     data: bytes | None = None
     headers: dict[str, str] = {}
@@ -900,11 +912,18 @@ def http_request(
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("deadline exceeded")
             expected_len = _parse_content_length(resp.headers)
+            if max_bytes is not None and expected_len is not None and expected_len > max_bytes:
+                raise ComfyError(
+                    f"HTTP response on {method} {safe_url} exceeds maximum size limit "
+                    f"({expected_len} > {max_bytes} bytes)"
+                )
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             body = _read_response_with_deadline(
                 resp,
                 deadline=deadline,
                 max_per_read=timeout,
+                max_bytes=max_bytes,
+                raise_on_exceed=True,
             )
             if expected_len is not None and len(body) != expected_len:
                 raise ComfyError(
@@ -921,7 +940,8 @@ def http_request(
                 exc,
                 deadline=deadline,
                 max_per_read=5.0,
-                max_bytes=8192,
+                max_bytes=MAX_ERROR_BYTES,
+                raise_on_exceed=False,
             )
         except TimeoutError:
             raise
@@ -1024,17 +1044,40 @@ def extract_execution_error(status: dict[str, Any]) -> str | None:
             kind, info = entry[0], entry[1]
             if kind == "execution_error":
                 if isinstance(info, dict):
-                    node_id = info.get("node_id", "?")
-                    node_type = info.get("node_type", "unknown")
-                    exc_type = info.get("exception_type")
-                    exc_msg = info.get("exception_message") or str(info)
-                    prefix = f"node {node_id} ({node_type})"
+                    raw_node_id = info.get("node_id")
+                    node_id = (
+                        str(raw_node_id).strip()
+                        if isinstance(raw_node_id, (str, int)) and not isinstance(raw_node_id, bool)
+                        else ""
+                    )
+                    raw_node_type = info.get("node_type")
+                    node_type = raw_node_type.strip() if isinstance(raw_node_type, str) else ""
+                    raw_exc_type = info.get("exception_type")
+                    exc_type = raw_exc_type.strip() if isinstance(raw_exc_type, str) else ""
+                    raw_exc_msg = info.get("exception_message")
+                    exc_msg = raw_exc_msg.strip() if isinstance(raw_exc_msg, str) else ""
+
+                    header_parts: list[str] = []
+                    if node_id and node_type:
+                        header_parts.append(f"node {node_id} ({node_type})")
+                    elif node_id:
+                        header_parts.append(f"node {node_id}")
+                    elif node_type:
+                        header_parts.append(f"node ({node_type})")
                     if exc_type:
-                        error_details.append(f"{prefix} {exc_type}: {exc_msg.strip()}")
+                        header_parts.append(exc_type)
+                    header = " ".join(header_parts)
+
+                    if header and exc_msg:
+                        error_details.append(f"{header}: {exc_msg}")
+                    elif header:
+                        error_details.append(header)
+                    elif exc_msg:
+                        error_details.append(exc_msg)
                     else:
-                        error_details.append(f"{prefix}: {exc_msg.strip()}")
+                        error_details.append("ComfyUI execution_error")
                 else:
-                    error_details.append(str(info))
+                    error_details.append("ComfyUI execution_error")
             elif kind == "execution_interrupted":
                 error_details.append("execution interrupted")
 
@@ -1191,6 +1234,39 @@ def _png_scanline_passes(width: int, height: int, bits_per_pixel: int, interlace
     return passes
 
 
+def _verify_png_zlib_frame(
+    chunks: list[bytes],
+    width: int,
+    height: int,
+    channels: int,
+    bit_depth: int,
+    interlace: int,
+) -> bool:
+    if not chunks or width <= 0 or height <= 0:
+        return False
+    passes = _png_scanline_passes(width, height, channels * bit_depth, interlace)
+    expected_len = sum(rows * stride for rows, stride in passes)
+    if expected_len <= 0:
+        return False
+    decomp = zlib.decompressobj()
+    try:
+        raw = decomp.decompress(b"".join(chunks), expected_len + 1)
+        if len(raw) > expected_len or decomp.unconsumed_tail:
+            return False
+        raw += decomp.flush(expected_len - len(raw) + 1)
+    except zlib.error:
+        return False
+    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
+        return False
+    offset = 0
+    for rows, stride in passes:
+        for _ in range(rows):
+            if raw[offset] > 4:
+                return False
+            offset += stride
+    return offset == expected_len
+
+
 def _is_complete_png_stdlib(data: bytes) -> bool:
     if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
         return False
@@ -1203,6 +1279,13 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
     bit_depth = 0
     color_type = 0
     interlace = 0
+
+    actl_num_frames: int | None = None
+    expected_seq = 0
+    apng_frames: list[tuple[int, int, list[bytes]]] = []
+    current_fctl: tuple[int, int] | None = None
+    current_fdat_chunks: list[bytes] = []
+    idat_has_fctl = False
 
     while pos + 12 <= len(data):
         chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
@@ -1231,6 +1314,43 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
             if chunk_len == 0 or chunk_len % 3 != 0:
                 return False
             seen_plte = True
+        elif chunk_type == b"acTL":
+            if chunk_len != 8 or actl_num_frames is not None:
+                return False
+            num_frames, _num_plays = struct.unpack(">II", chunk_payload)
+            if num_frames == 0 or num_frames > MAX_IMAGE_FRAMES:
+                return False
+            actl_num_frames = num_frames
+        elif chunk_type == b"fcTL":
+            if chunk_len != 26:
+                return False
+            seq, fw, fh, x_off, y_off, _dn, _dd, _disp, _blend = struct.unpack(">IIIIIHHBB", chunk_payload)
+            if seq != expected_seq:
+                return False
+            expected_seq += 1
+            if fw == 0 or fh == 0 or x_off + fw > width or y_off + fh > height:
+                return False
+            if current_fctl is not None:
+                if not current_fdat_chunks:
+                    return False
+                apng_frames.append((current_fctl[0], current_fctl[1], current_fdat_chunks))
+                current_fdat_chunks = []
+            if not idat_chunks:
+                # fcTL before IDAT applies to the default image (IDAT)
+                if fw != width or fh != height or x_off != 0 or y_off != 0:
+                    return False
+                idat_has_fctl = True
+                current_fctl = None
+            else:
+                current_fctl = (fw, fh)
+        elif chunk_type == b"fdAT":
+            if chunk_len < 4 or current_fctl is None:
+                return False
+            seq = struct.unpack(">I", chunk_payload[:4])[0]
+            if seq != expected_seq:
+                return False
+            expected_seq += 1
+            current_fdat_chunks.append(chunk_payload[4:])
         elif chunk_type == b"IDAT":
             idat_chunks.append(chunk_payload)
         elif chunk_type == b"IEND":
@@ -1238,31 +1358,98 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
                 return False
             if color_type == 3 and not seen_plte:
                 return False
-            if width * height > MAX_IMAGE_PIXELS:
+            if current_fctl is not None:
+                if not current_fdat_chunks:
+                    return False
+                apng_frames.append((current_fctl[0], current_fctl[1], current_fdat_chunks))
+            if actl_num_frames is not None:
+                total_apng_frames = len(apng_frames) + (1 if idat_has_fctl else 0)
+                if total_apng_frames != actl_num_frames:
+                    return False
+            elif apng_frames:
+                return False
+
+            total_pixels = width * height
+            if total_pixels > MAX_IMAGE_PIXELS:
                 return False
             channels = _PNG_COLOR_CHANNELS[color_type][0]
-            passes = _png_scanline_passes(width, height, channels * bit_depth, interlace)
-            expected_len = sum(rows * stride for rows, stride in passes)
-            if expected_len <= 0:
+            if not _verify_png_zlib_frame(idat_chunks, width, height, channels, bit_depth, interlace):
                 return False
-            decomp = zlib.decompressobj()
-            try:
-                raw = decomp.decompress(b"".join(idat_chunks), expected_len + 1)
-                if len(raw) > expected_len or decomp.unconsumed_tail:
+            for fw, fh, fdat_list in apng_frames:
+                total_pixels += fw * fh
+                if total_pixels > MAX_IMAGE_PIXELS:
                     return False
-                raw += decomp.flush(expected_len - len(raw) + 1)
-            except zlib.error:
-                return False
-            if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
-                return False
-            offset = 0
-            for rows, stride in passes:
-                for _ in range(rows):
-                    if raw[offset] > 4:
-                        return False
-                    offset += stride
-            return offset == expected_len
+                if not _verify_png_zlib_frame(fdat_list, fw, fh, channels, bit_depth, interlace):
+                    return False
+            return True
         pos = chunk_end
+    return False
+
+
+def _has_non_empty_jpeg_scans(data: bytes) -> bool:
+    n = len(data)
+    if n < 16 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+        return False
+    sof_markers = {
+        0xC0, 0xC1, 0xC2, 0xC3,
+        0xC5, 0xC6, 0xC7,
+        0xC9, 0xCA, 0xCB,
+        0xCD, 0xCE, 0xCF,
+    }
+    standalone_markers = {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7}
+    pos = 2
+    seen_sof = False
+    seen_sos = False
+    while pos < n:
+        if data[pos] != 0xFF:
+            return False
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return False
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD9:
+            return seen_sof and seen_sos and pos == n
+        if marker == 0xD8 or marker == 0x00:
+            return False
+        if marker in standalone_markers:
+            continue
+        if pos + 2 > n:
+            return False
+        seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            return False
+        if marker in sof_markers:
+            if seg_len < 8:
+                return False
+            height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
+            if width == 0 or height == 0:
+                return False
+            seen_sof = True
+        elif marker == 0xDA:
+            if not seen_sof or seg_len < 6:
+                return False
+            seen_sos = True
+            pos += seg_len
+            scan_start = pos
+            while pos < n:
+                if data[pos] == 0xFF:
+                    j = pos
+                    while j < n and data[j] == 0xFF:
+                        j += 1
+                    if j >= n:
+                        return False
+                    nxt = data[j]
+                    if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                        pos = j + 1
+                        continue
+                    break
+                pos += 1
+            if pos <= scan_start or pos >= n:
+                return False
+            continue
+        pos += seg_len
     return False
 
 
@@ -1270,22 +1457,30 @@ def _decode_with_pillow(data: bytes) -> bool:
     if _PILImage is None or _PILImageFile is None:
         return False
     _PILImageFile.LOAD_TRUNCATED_IMAGES = False
-    if _PILImage.MAX_IMAGE_PIXELS is None or _PILImage.MAX_IMAGE_PIXELS > MAX_IMAGE_PIXELS:
-        _PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    _PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
-        with _PILImage.open(io.BytesIO(data)) as img:
-            img.verify()
-        with _PILImage.open(io.BytesIO(data)) as img:
-            if img.format == "GIF" and not data.endswith(b"\x3b"):
-                return False
-            n_frames = getattr(img, "n_frames", 1)
-            if not isinstance(n_frames, int) or n_frames < 1:
-                return False
-            for idx in range(n_frames):
-                img.seek(idx)
-                if img.width <= 0 or img.height <= 0:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", _PILImage.DecompressionBombWarning)
+            with _PILImage.open(io.BytesIO(data)) as img:
+                img.verify()
+            with _PILImage.open(io.BytesIO(data)) as img:
+                if img.format == "GIF" and not data.endswith(b"\x3b"):
                     return False
-                img.load()
+                n_frames = getattr(img, "n_frames", 1)
+                if not isinstance(n_frames, int) or n_frames < 1 or n_frames > MAX_IMAGE_FRAMES:
+                    return False
+                total_pixels = 0
+                for idx in range(n_frames):
+                    img.seek(idx)
+                    if img.width <= 0 or img.height <= 0:
+                        return False
+                    frame_pixels = img.width * img.height
+                    if frame_pixels > MAX_IMAGE_PIXELS:
+                        return False
+                    total_pixels += frame_pixels
+                    if total_pixels > MAX_IMAGE_PIXELS:
+                        return False
+                    img.load()
         return True
     except Exception:
         return False
@@ -1300,6 +1495,9 @@ def _is_valid_image_payload(data: bytes) -> bool:
         if _PILImage is not None:
             return _decode_with_pillow(data)
         return True
+    if data.startswith(b"\xff\xd8"):
+        if not _has_non_empty_jpeg_scans(data):
+            return False
     if _PILImage is not None:
         return _decode_with_pillow(data)
     return False
@@ -1499,6 +1697,7 @@ def download_images(
                     deadline=deadline,
                     timeout=60.0,
                     base_url=base_url,
+                    max_bytes=MAX_IMAGE_BYTES,
                 )
             except TimeoutError as exc:
                 raise ComfyError("timed out while downloading image from ComfyUI /view") from exc

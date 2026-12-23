@@ -71,6 +71,39 @@ def make_pillow_multiframe_image(fmt: str) -> bytes:
         f1.save(buf, format=fmt, save_all=True, append_images=[f2])
     return buf.getvalue()
 
+
+def make_2frame_apng(*, strip_frame2_zlib_trailer: bool = False) -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+    actl = _png_chunk(b"acTL", struct.pack(">II", 2, 0))
+    fctl0 = _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", 0, 2, 2, 0, 0, 1, 10, 0, 0))
+    frame_raw = b"\x00\x01\x02\x03\x04\x05\x06" * 2
+    idat = _png_chunk(b"IDAT", zlib.compress(frame_raw))
+    fctl1 = _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", 1, 2, 2, 0, 0, 1, 10, 0, 0))
+    z2 = zlib.compress(frame_raw)
+    if strip_frame2_zlib_trailer:
+        z2 = z2[:-4]
+    fdat1 = _png_chunk(b"fdAT", struct.pack(">I", 2) + z2)
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + actl + fctl0 + idat + fctl1 + fdat1 + iend
+
+
+def make_empty_scan_16x16_jpeg() -> bytes:
+    # Build a 16x16 JPEG with valid headers and SOS marker, but zero scan bytes before EOI.
+    if COMFY_GEN._PILImage is not None:
+        buf = io.BytesIO()
+        COMFY_GEN._PILImage.new("RGB", (16, 16), (12, 34, 56)).save(buf, format="JPEG")
+        raw = buf.getvalue()
+        sos_pos = raw.find(b"\xff\xda")
+        assert sos_pos != -1
+        sos_len = struct.unpack(">H", raw[sos_pos + 2:sos_pos + 4])[0]
+        return raw[:sos_pos + 2 + sos_len] + b"\xff\xd9"
+    # Stdlib fallback: minimal 16x16 JPEG header + SOS + immediate EOI
+    sof0_body = struct.pack(">BHHBBBB", 8, 16, 16, 1, 1, 0x11, 0)
+    sof0_seg = b"\xff\xc0" + struct.pack(">H", len(sof0_body) + 2) + sof0_body
+    sos_body = bytes([1, 1, 0x00, 0, 63, 0])
+    sos_seg = b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body
+    return b"\xff\xd8" + sof0_seg + sos_seg + b"\xff\xd9"
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMFY_GEN_BIN = Path(os.environ.get("COMFY_GEN_BIN", str(REPO_ROOT / "home/scripts/comfy-gen")))
 
@@ -775,8 +808,11 @@ class ComfyGenTest(unittest.TestCase):
             (b"", "image/png", "empty", None),
             (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8", "non-image", None),
             (b"not valid image bytes", "image/png", "valid image", None),
-            # Degenerate 4-byte JPEG (SOI + EOI only, no SOF/SOS)
+            # Degenerate 4-byte JPEG (SOI + EOI only, no SOF/SOS) and empty-scan 16x16 JPEG
             (b"\xff\xd8\xff\xd9", "image/jpeg", "valid image", None),
+            (make_empty_scan_16x16_jpeg(), "image/jpeg", "valid image", None),
+            # 2-frame APNG with missing zlib Adler-32 trailer on frame 2 (valid chunk CRC)
+            (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -844,7 +880,7 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("incomplete", str(cm.exception).lower())
         self.assertEqual(dest.read_bytes(), sentinel)
 
-        # Valid complete Adam7 PNG is accepted on both stdlib and Pillow paths
+        # Valid complete Adam7 PNG and complete 2-frame APNG are accepted on both stdlib and Pillow paths
         self.state.view_declared_lengths.clear()
         interlaced = make_interlaced_png()
         self.state.history_poll_count = 0
@@ -855,8 +891,43 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r_interlaced.returncode, 0, r_interlaced.stderr)
         self.assertEqual(out_interlaced.read_bytes(), interlaced)
 
-        # When Pillow is available (Nix-packaged comfy-gen), real JPEG/WebP/GIF/TIFF decode cleanly
-        # and truncated multi-frame GIF/TIFF are rejected without clobbering existing sentinel.
+        good_apng = make_2frame_apng(strip_frame2_zlib_trailer=False)
+        self.state.history_poll_count = 0
+        self.state.view_files[("bad.png", "", "output")] = good_apng
+        self.state.view_content_types[("bad.png", "", "output")] = "image/png"
+        out_apng = self.tmp_path / "valid_apng.png"
+        r_apng = self.run_cli(["--url", self.base_url, "-o", str(out_apng), "test"])
+        self.assertEqual(r_apng.returncode, 0, r_apng.stderr)
+        self.assertEqual(out_apng.read_bytes(), good_apng)
+
+        # HTTP response hard byte limit (upfront Content-Length and mid-stream without Content-Length)
+        opener = COMFY_GEN.build_opener(self.base_url)
+        self.state.view_files[("big.png", "", "output")] = b"x" * 1024
+        self.state.view_declared_lengths.clear()
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm_cl:
+            COMFY_GEN.http_request(
+                opener,
+                f"{self.base_url}/view?filename=big.png&subfolder=&type=output",
+                deadline=time.monotonic() + 5.0,
+                base_url=self.base_url,
+                max_bytes=512,
+            )
+        self.assertIn("maximum size limit", str(cm_cl.exception).lower())
+
+        self.state.view_declared_lengths[("big.png", "", "output")] = None
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm_stream:
+            COMFY_GEN.http_request(
+                opener,
+                f"{self.base_url}/view?filename=big.png&subfolder=&type=output",
+                deadline=time.monotonic() + 5.0,
+                base_url=self.base_url,
+                max_bytes=512,
+            )
+        self.assertIn("maximum size limit", str(cm_stream.exception).lower())
+        self.state.view_declared_lengths.clear()
+
+        # When Pillow is available (Nix-packaged comfy-gen), real JPEG/WebP/GIF/TIFF decode cleanly,
+        # truncated multi-frame GIF/TIFF are rejected, and single/cumulative pixel caps are enforced.
         if COMFY_GEN._PILImage is not None:
             for idx, (fmt, ctype) in enumerate(
                 [("JPEG", "image/jpeg"), ("WEBP", "image/webp"), ("GIF", "image/gif"), ("TIFF", "image/tiff")],
@@ -898,6 +969,21 @@ class ComfyGenTest(unittest.TestCase):
                 r_ok = self.run_cli(["--url", self.base_url, "-o", str(out_mf), "test"])
                 self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
                 self.assertEqual(out_mf.read_bytes(), good_mf)
+
+            # Single-frame pixel cap (DecompressionBombWarning as error) and cumulative multi-frame cap
+            buf_16 = io.BytesIO()
+            COMFY_GEN._PILImage.new("RGB", (16, 16), (1, 2, 3)).save(buf_16, format="JPEG")
+            jpeg_16x16 = buf_16.getvalue()
+            buf_8 = io.BytesIO()
+            COMFY_GEN._PILImage.new("RGB", (8, 8), (1, 2, 3)).save(buf_8, format="GIF")
+            gif_8x8 = buf_8.getvalue()
+            with mock.patch.object(COMFY_GEN, "MAX_IMAGE_PIXELS", 100):
+                # 16x16 = 256 > 100 -> rejected
+                self.assertFalse(COMFY_GEN._decode_with_pillow(jpeg_16x16))
+                # 2-frame 8x8 = 64 + 64 = 128 > 100 cumulative -> rejected
+                self.assertFalse(COMFY_GEN._decode_with_pillow(full_gif2))
+                # 1-frame 8x8 = 64 <= 100 -> accepted
+                self.assertTrue(COMFY_GEN._decode_with_pillow(gif_8x8))
 
     def test_path_traversal_and_symlink_escape_rejected(self) -> None:
         bad_pairs = [
@@ -1260,6 +1346,53 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("KSampler", res.stderr)
         self.assertIn("HIP out of memory", res.stderr)
         self.assertEqual(len(self.state.history_requests), 1)
+
+        # Empty exception_message must NEVER leak current_inputs or non-allowlisted fields
+        pid_secret = "pid-exec-secret"
+        self.state.history_poll_count = 0
+        self.state.prompt_response = {"prompt_id": pid_secret, "number": 1, "node_errors": {}}
+        self.state.history_sequence = [
+            {
+                pid_secret: {
+                    "outputs": {},
+                    "status": {
+                        "status_str": "error",
+                        "completed": False,
+                        "messages": [
+                            [
+                                "execution_error",
+                                {
+                                    "prompt_id": pid_secret,
+                                    "node_id": "12",
+                                    "node_type": "CustomApiNode",
+                                    "exception_type": "RuntimeError",
+                                    "exception_message": "",
+                                    "current_inputs": {"api_key": "SENTINEL_SECRET_TOKEN_999"},
+                                },
+                            ],
+                        ],
+                    },
+                }
+            }
+        ]
+        res_secret = self.run_cli(["--url", self.base_url, "--timeout", "30", "boom2"])
+        self.assertNotEqual(res_secret.returncode, 0)
+        self.assertIn("CustomApiNode", res_secret.stderr)
+        self.assertNotIn("SENTINEL_SECRET_TOKEN_999", res_secret.stderr)
+        self.assertNotIn("current_inputs", res_secret.stderr)
+
+        # All allowlisted fields empty -> generic fallback without leaking arbitrary dict contents
+        self.assertEqual(
+            COMFY_GEN.extract_execution_error(
+                {
+                    "status_str": "error",
+                    "messages": [
+                        ["execution_error", {"current_inputs": {"secret": "SENTINEL_SECRET_TOKEN_999"}}],
+                    ],
+                }
+            ),
+            "ComfyUI execution_error",
+        )
 
     def test_timeout_and_absolute_deadline_enforcement(self) -> None:
         # 1) Polling timeout on /history

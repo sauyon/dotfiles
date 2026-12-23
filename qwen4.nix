@@ -22,7 +22,7 @@
 #         (managed via sops-nix in home.nix; never stored in /nix/store).
 #       * `ExecStartPre` (`qwen4-check-api-key`) fails fast (exit 78) if the
 #         API key file is missing, unreadable, or empty/whitespace-only;
-#         `StartLimitBurst=3` / `StartLimitIntervalSec=300` bounds retries.
+#         `StartLimitBurst=3` / `StartLimitIntervalSec=600` bounds retries.
 #       * `ExecStartPost` (`qwen4-wait-ready`) requires BOTH that `$MAINPID`
 #         is alive and owns the `127.0.0.1:8080` listening socket (`ss -H -tlnp`)
 #         AND that `http://127.0.0.1:8080/health` returns exact HTTP `200` (no
@@ -30,11 +30,13 @@
 #         `TimeoutStartSec=180` and never marks `qwen4-server.service` active
 #         until Qwen4 itself is loaded and bound on port 8080.
 #       * `cloudflared-ai.service` declares `BindsTo=qwen4-server.service`,
-#         `PartOf=qwen4-server.service`, and `After=qwen4-server.service`, plus
-#         `ConditionPathExists` on both `~/.cloudflared/ai-config.yml` and its
-#         referenced credentials JSON path (out-of-store; no secrets in Nix),
-#         so `https://ai.ko.ag` is never open unless `qwen4-server` itself is
-#         healthy on port 8080.
+#         `PartOf=qwen4-server.service`, `After=qwen4-server.service`, and
+#         `Install.WantedBy = [ "default.target" "qwen4-server.service" ]`,
+#         plus `ConditionPathExists` on both `~/.cloudflared/ai-config.yml`
+#         and its referenced credentials JSON path (out-of-store; no secrets
+#         in Nix), so `https://ai.ko.ag` is never open unless `qwen4-server`
+#         itself is healthy on port 8080 and comes back automatically when
+#         `qwen4-server` recovers from an OOM restart.
 #   - OOM safety & coexistence:
 #       * Dedicated parent slice `app-qwen4.slice` carries
 #         `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=25%`,
@@ -43,10 +45,11 @@
 #         parent slice lets systemd-oomd target `qwen4-server.service` before
 #         the host 40% default in 50-aggressive.conf fires elsewhere).
 #       * `qwen4-server.service` runs in `Slice=app-qwen4.slice` with
-#         `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3` /
-#         `StartLimitIntervalSec=300`, and `RestartPreventExitStatus=SIGKILL 78`
-#         (applied to the main process per `systemd.service(5)`) so an OOM
-#         SIGKILL backs off instead of thrashing 50+ GiB.
+#         `OOMScoreAdjust=500`, `OOMPolicy=kill`, `Restart=on-failure`,
+#         `RestartSec=60`, `StartLimitBurst=3` / `StartLimitIntervalSec=600`,
+#         and `RestartPreventExitStatus=78` (no `SIGKILL`) so an OOM kill
+#         backs off 60s and recovers automatically once the burst passes
+#         without thrashing 50+ GiB.
 #       * Does NOT declare `Conflicts=comfyui.service` so the two GPU workloads
 #         stay independently controllable.
 let
@@ -205,7 +208,7 @@ in
         apiKeyFile
       ];
       StartLimitBurst = 3;
-      StartLimitIntervalSec = 300;
+      StartLimitIntervalSec = 600;
     };
     Service = {
       Type = "simple";
@@ -235,6 +238,8 @@ in
         "--temp" "1.0"
         "--top-p" "0.95"
         "--top-k" "20"
+        "--min-p" "0.0"
+        "--presence-penalty" "1.5"
         "--alias" "qwen4-35b-a3b-uncensored"
         "--api-key-file" apiKeyFile
         "--host" "127.0.0.1"
@@ -245,11 +250,11 @@ in
       TimeoutStartSec = 180;
       TimeoutStopSec = 30;
       Restart = "on-failure";
-      RestartSec = 5;
+      RestartSec = 60;
       # Applies to the main service process (ExecStart) per systemd.service(5):
-      # prevents immediate respawn after an OOM SIGKILL (or EX_CONFIG 78).
-      # ExecStartPre failures are bounded by Unit.StartLimitBurst/IntervalSec.
-      RestartPreventExitStatus = [ "SIGKILL" 78 ];
+      # keep EX_CONFIG (78) from looping, while allowing SIGKILL (OOM) to
+      # recover automatically after RestartSec=60 within Unit.StartLimitBurst/IntervalSec.
+      RestartPreventExitStatus = [ 78 ];
       # Kernel OOM yields qwen4-server (+500) before default-0 services such as
       # orca-serve.service; systemd-oomd pressure monitoring lives on app-qwen4.slice.
       OOMScoreAdjust = 500;
@@ -279,6 +284,13 @@ in
       Restart = "on-failure";
       RestartSec = 5;
     };
-    Install.WantedBy = [ "default.target" ];
+    # WantedBy=qwen4-server.service adds a Wants= edge from qwen4-server.service:
+    # BindsTo= stops cloudflared-ai when qwen4-server enters auto-restart on OOM,
+    # and PartOf= only propagates try-restart (a no-op once stopped), so this
+    # symlink brings the tunnel back up once qwen4-server finishes restarting.
+    Install.WantedBy = [
+      "default.target"
+      "qwen4-server.service"
+    ];
   };
 }

@@ -13,22 +13,26 @@
 #     `network-online.target` and `sops-nix.service`, guarded by
 #     `ConditionPathExists` for model, MTP draft, mmproj, and API key files,
 #     carrying `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3`,
-#     `StartLimitIntervalSec=300`, `RestartPreventExitStatus` containing
-#     `SIGKILL` and `78`, WITHOUT `Conflicts=comfyui.service`, with
-#     `TimeoutStartSec=180`, `Restart=on-failure`, Mesa RADV Vulkan
+#     `StartLimitIntervalSec=600`, `RestartPreventExitStatus` containing
+#     `78` (WITHOUT `SIGKILL`, enabling OOM auto-recovery), WITHOUT
+#     `Conflicts=comfyui.service`, with `TimeoutStartSec=180`,
+#     `Restart=on-failure`, `RestartSec=60`, Mesa RADV Vulkan
 #     `Environment`, `ExecStartPre` non-empty API key guard, `ExecStartPost`
 #     `/health` + `$MAINPID` readiness probe, and exact verified `ExecStart`
-#     flags (`127.0.0.1:8080`, `--api-key-file`).
+#     flags (`127.0.0.1:8080`, `--api-key-file`, `--min-p 0.0`,
+#     `--presence-penalty 1.5`).
 #   * fujiwara defines `systemd.user.services.cloudflared-ai` coupled to
-#     `qwen4-server.service` via `BindsTo`, `PartOf`, and `After`, guarded by
-#     `ConditionPathExists` on both `/home/sauyon/.cloudflared/ai-config.yml`
-#     and its referenced credentials JSON path, running
+#     `qwen4-server.service` via `BindsTo`, `PartOf`, `After`, and
+#     `Install.WantedBy` (so it comes back automatically after an OOM
+#     restart of `qwen4-server.service`), guarded by `ConditionPathExists`
+#     on both `/home/sauyon/.cloudflared/ai-config.yml` and its referenced
+#     credentials JSON path, running
 #     `cloudflared tunnel --config /home/sauyon/.cloudflared/ai-config.yml run`
 #     with `Restart=on-failure` and `RestartSec=5`.
 #   * Built `llama-server --help` confirms support for `--spec-type`,
 #     `draft-mtp`, `--spec-draft-n-max`, `--load-mode`, `--lazy-mode`,
 #     `--mmproj`, `-md`, `--api-key-file`, `-fa`, `--cache-type-k`,
-#     `--cache-type-v`, `--jinja`, `--alias`.
+#     `--cache-type-v`, `--jinja`, `--alias`, `--min-p`, `--presence-penalty`.
 #   * On a host with a readable AMD `/dev/dri/renderD*` device (vendor 0x1002),
 #     `env -i llama-server --list-devices` detects Radeon / RADV cleanly with
 #     zero Vulkan Loader errors (skipped gracefully on non-AMD / CI hosts).
@@ -167,12 +171,12 @@ else
 fi
 
 if [ "$(jq -r '.restart' <<<"$qwen_json")" = "on-failure" ] \
-  && [ "$(jq -r '.restartSec' <<<"$qwen_json")" = "5" ] \
+  && [ "$(jq -r '.restartSec' <<<"$qwen_json")" = "60" ] \
   && [ "$(jq -r '.timeoutStart' <<<"$qwen_json")" -ge 120 ] \
   && [ "$(jq -r '.startLimitBurst' <<<"$qwen_json")" = "3" ] \
-  && [ "$(jq -r '.startLimitInterval' <<<"$qwen_json")" = "300" ] \
-  && jq -e '(.restartPrevent | if type == "array" then map(tostring) else [tostring] end) | (index("SIGKILL") != null and index("78") != null)' <<<"$qwen_json" >/dev/null; then
-  ok "qwen4-server.service sets Restart=on-failure, RestartPreventExitStatus=SIGKILL/78, StartLimitBurst=3/300s, TimeoutStartSec>=120"
+  && [ "$(jq -r '.startLimitInterval' <<<"$qwen_json")" = "600" ] \
+  && jq -e '(.restartPrevent | if type == "array" then map(tostring) else [tostring] end) | (index("78") != null and index("SIGKILL") == null)' <<<"$qwen_json" >/dev/null; then
+  ok "qwen4-server.service sets Restart=on-failure, RestartSec=60, RestartPreventExitStatus=78 (OOM SIGKILL auto-recovers), StartLimitBurst=3/600s, TimeoutStartSec>=120"
 else
   bad "qwen4-server.service restart/limit settings unexpected: $(jq -c '{restart,restartSec,timeoutStart,startLimitBurst,startLimitInterval,restartPrevent}' <<<"$qwen_json")"
 fi
@@ -205,6 +209,8 @@ for frag in \
   "--temp 1.0" \
   "--top-p 0.95" \
   "--top-k 20" \
+  "--min-p 0.0" \
+  "--presence-penalty 1.5" \
   "--alias qwen4-35b-a3b-uncensored" \
   "--api-key-file /home/sauyon/.config/llama-qwen4/api-key" \
   "--host 127.0.0.1" \
@@ -445,6 +451,23 @@ else
   bad "rendered qwen4-server.service unit ConditionPathExists= count unexpected"
 fi
 
+if awk '
+  /^\[Unit\]$/ { sec = "unit"; next }
+  /^\[Service\]$/ { sec = "service"; next }
+  /^\[/ { sec = "other"; next }
+  sec == "unit" && $0 == "StartLimitBurst=3" { u_burst = 1 }
+  sec == "unit" && $0 == "StartLimitIntervalSec=600" { u_interval = 1 }
+  sec == "service" && $0 == "Restart=on-failure" { s_restart = 1 }
+  sec == "service" && $0 == "RestartSec=60" { s_restart_sec = 1 }
+  sec == "service" && $0 == "RestartPreventExitStatus=78" { s_prevent = 1 }
+  sec == "service" && /^RestartPreventExitStatus=/ && index($0, "SIGKILL") > 0 { s_sigkill = 1 }
+  END { exit !(u_burst && u_interval && s_restart && s_restart_sec && s_prevent && !s_sigkill) }
+' <<<"$unit_text"; then
+  ok "rendered qwen4-server.service places StartLimit* in [Unit] and OOM auto-restart settings in [Service]"
+else
+  bad "rendered qwen4-server.service [Unit]/[Service] restart directives unexpected"
+fi
+
 # ── Case 4: fujiwara systemd.user.services.cloudflared-ai ────────────────────
 cf_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.systemd.user.services" \
   --apply 's: if s ? "cloudflared-ai" then {
@@ -471,11 +494,20 @@ if jq -e '.bindsTo | index("qwen4-server.service") != null' <<<"$cf_json" >/dev/
   && jq -e '.after | index("network-online.target") != null' <<<"$cf_json" >/dev/null \
   && jq -e '.after | index("qwen4-server.service") != null' <<<"$cf_json" >/dev/null \
   && jq -e '.wantedBy | index("default.target") != null' <<<"$cf_json" >/dev/null \
+  && jq -e '.wantedBy | index("qwen4-server.service") != null' <<<"$cf_json" >/dev/null \
   && [ "$(jq -r '.restart' <<<"$cf_json")" = "on-failure" ] \
   && [ "$(jq -r '.restartSec' <<<"$cf_json")" = "5" ]; then
-  ok "cloudflared-ai.service couples to qwen4-server.service via BindsTo, PartOf, and After"
+  ok "cloudflared-ai.service couples to qwen4-server.service via BindsTo, PartOf, After, and WantedBy"
 else
   bad "cloudflared-ai.service coupling/unit settings unexpected: $cf_json"
+fi
+
+cf_wants_ok=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.xdg.configFile" \
+  --apply 'f: f ? "systemd/user/qwen4-server.service.wants/cloudflared-ai.service"' 2>/dev/null || echo "false")
+if [ "$cf_wants_ok" = "true" ]; then
+  ok "fujiwara emits qwen4-server.service.wants/cloudflared-ai.service symlink for OOM auto-restart recovery"
+else
+  bad "fujiwara missing systemd/user/qwen4-server.service.wants/cloudflared-ai.service symlink"
 fi
 
 if jq -e '(.conditions | if type == "array" then . else [.] end) | (index("/home/sauyon/.cloudflared/ai-config.yml") != null and any(startswith("/home/sauyon/.cloudflared/") and endswith(".json")))' <<<"$cf_json" >/dev/null; then
@@ -521,6 +553,8 @@ if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
     "--cache-type-k" \
     "--cache-type-v" \
     "--jinja" \
+    "--min-p" \
+    "--presence-penalty" \
     "--alias"; do
     if ! grep -Fq -- "$pat" <<<"$help_out"; then
       help_ok=0

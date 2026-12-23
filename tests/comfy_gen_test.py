@@ -2627,6 +2627,85 @@ class ComfyGenTest(unittest.TestCase):
         finally:
             os.close(wr_fd)
 
+        # 18) Delayed HTTP/HTTPS proxy CONNECT tunnel must enforce remaining deadline
+        # before and after _tunnel() and abort promptly without starting TLS handshake.
+        proxy_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        proxy_srv.bind(("127.0.0.1", 0))
+        proxy_port = proxy_srv.getsockname()[1]
+        proxy_srv.listen(2)
+        proxy_stop = threading.Event()
+
+        def serve_slow_proxy() -> None:
+            try:
+                for _ in range(2):
+                    proxy_srv.settimeout(2.0)
+                    try:
+                        conn, _ = proxy_srv.accept()
+                    except OSError:
+                        break
+                    try:
+                        conn.settimeout(1.0)
+                        try:
+                            conn.recv(4096)
+                        except OSError:
+                            pass
+                        proxy_stop.wait(timeout=0.6)
+                        try:
+                            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        except OSError:
+                            pass
+                    finally:
+                        conn.close()
+            finally:
+                proxy_srv.close()
+
+        proxy_thread = threading.Thread(target=serve_slow_proxy, daemon=True)
+        proxy_thread.start()
+        try:
+            for conn_cls in (COMFY_GEN._DeadlineHTTPConnection, COMFY_GEN._DeadlineHTTPSConnection):
+                cfg = COMFY_GEN._DeadlineConfig()
+                t_px = time.monotonic()
+                cfg.deadline = t_px + 0.08
+                cfg.max_timeout = 30.0
+                c = conn_cls("127.0.0.1", proxy_port, deadline_config=cfg)
+                c.set_tunnel("remote.invalid", 443)
+                with self.assertRaises(TimeoutError):
+                    c.connect()
+                self.assertLess(time.monotonic() - t_px, 0.35)
+                c.close()
+        finally:
+            proxy_stop.set()
+            proxy_thread.join(timeout=2)
+
+        # Fake-clock check: deadline expiring before or during _tunnel() closes sock and aborts
+        for expire_before in (True, False):
+            cfg2 = COMFY_GEN._DeadlineConfig()
+            cfg2.deadline = 150.0
+            cfg2.max_timeout = 30.0
+            fake_sock = mock.Mock()
+            clk = [200.0 if expire_before else 100.0]
+
+            def _fake_tunnel() -> None:
+                clk[0] = 200.0
+
+            c2 = COMFY_GEN._DeadlineHTTPSConnection("127.0.0.1", 8080, deadline_config=cfg2)
+            c2.set_tunnel("remote.invalid", 443)
+            with (
+                mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=lambda: clk[0]),
+                mock.patch.object(COMFY_GEN, "_create_connection_with_deadline", return_value=fake_sock),
+                mock.patch.object(c2, "_tunnel", side_effect=_fake_tunnel) as mock_tun,
+                mock.patch.object(c2._context, "wrap_socket") as mock_wrap,
+            ):
+                with self.assertRaises(TimeoutError):
+                    c2.connect()
+                if expire_before:
+                    mock_tun.assert_not_called()
+                else:
+                    mock_tun.assert_called_once()
+                    fake_sock.settimeout.assert_called_with(30.0)
+                mock_wrap.assert_not_called()
+                fake_sock.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

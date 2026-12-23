@@ -830,6 +830,28 @@ def _send_with_deadline(
         _send_with_deadline(conn, part, config)
 
 
+def _tunnel_with_deadline(conn: http.client.HTTPConnection, config: _DeadlineConfig) -> None:
+    if config.deadline is not None:
+        rem = config.deadline - time.monotonic()
+        if rem <= 0:
+            if conn.sock is not None:
+                conn.sock.close()
+                conn.sock = None
+            raise TimeoutError("deadline exceeded before proxy CONNECT tunnel")
+        if conn.sock is not None:
+            conn.sock.settimeout(min(rem, config.max_timeout))
+    conn._tunnel()  # type: ignore[attr-defined]
+    if config.deadline is not None:
+        rem = config.deadline - time.monotonic()
+        if rem <= 0:
+            if conn.sock is not None:
+                conn.sock.close()
+                conn.sock = None
+            raise TimeoutError("deadline exceeded during proxy CONNECT tunnel")
+        if conn.sock is not None:
+            conn.sock.settimeout(min(rem, config.max_timeout))
+
+
 class _DeadlineHTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args: Any, deadline_config: _DeadlineConfig, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -843,7 +865,7 @@ class _DeadlineHTTPConnection(http.client.HTTPConnection):
             self.source_address,
         )
         if self._tunnel_host:
-            self._tunnel()
+            _tunnel_with_deadline(self, self._deadline_config)
 
     def send(self, data: Any) -> None:
         _send_with_deadline(self, data, self._deadline_config)
@@ -865,7 +887,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
             self.source_address,
         )
         if self._tunnel_host:
-            self._tunnel()
+            _tunnel_with_deadline(self, self._deadline_config)
             server_hostname = self._tunnel_host
         else:
             server_hostname = self.host

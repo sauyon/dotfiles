@@ -107,6 +107,35 @@ def make_indexed_png(pixel_index: int, plte_entries: int = 1, *, plte_after_idat
     return PNG_HEADER + ihdr + plte + idat + iend
 
 
+def make_nonconsecutive_idat_png() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    zdata = zlib.compress(b"\x00\x01\x02\x03")
+    mid = max(1, len(zdata) // 2)
+    idat1 = _png_chunk(b"IDAT", zdata[:mid])
+    text_chunk = _png_chunk(b"tEXt", b"Comment\x00between-idat")
+    idat2 = _png_chunk(b"IDAT", zdata[mid:])
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + idat1 + text_chunk + idat2 + iend
+
+
+def make_duplicate_vp8_webp(static_webp: bytes) -> bytes:
+    # Duplicate the VP8 / VP8L chunk inside a valid still WebP and adjust the RIFF size header.
+    assert static_webp[:4] == b"RIFF" and static_webp[8:12] == b"WEBP"
+    pos = 12
+    dup_chunk = b""
+    while pos + 8 <= len(static_webp):
+        fourcc = static_webp[pos:pos + 4]
+        sz = struct.unpack("<I", static_webp[pos + 4:pos + 8])[0]
+        end = pos + 8 + sz + (sz & 1)
+        if fourcc in (b"VP8 ", b"VP8L"):
+            dup_chunk = static_webp[pos:end]
+            break
+        pos = end
+    assert dup_chunk, "expected VP8/VP8L chunk in static WebP"
+    combined = static_webp + dup_chunk
+    return b"RIFF" + struct.pack("<I", len(combined) - 8) + combined[8:]
+
+
 def make_2frame_apng(*, strip_frame2_zlib_trailer: bool = False) -> bytes:
     ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
     actl = _png_chunk(b"acTL", struct.pack(">II", 2, 0))
@@ -878,10 +907,11 @@ class ComfyGenTest(unittest.TestCase):
             (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
             (make_orphan_fctl_png(), "image/png", "valid image", None),
             (make_unknown_critical_chunk_png(), "image/png", "valid image", None),
-            # Strict PNG PLTE rules: forbidden PLTE in grayscale, PLTE after IDAT, out-of-range index 255 vs 1-entry PLTE
+            # Strict PNG PLTE and consecutive IDAT rules
             (make_grayscale_png_with_plte(), "image/png", "valid image", None),
             (make_indexed_png(0, plte_entries=1, plte_after_idat=True), "image/png", "valid image", None),
             (make_indexed_png(255, plte_entries=1), "image/png", "valid image", None),
+            (make_nonconsecutive_idat_png(), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -940,6 +970,7 @@ class ComfyGenTest(unittest.TestCase):
             self.assertTrue(COMFY_GEN._is_valid_image_payload(make_indexed_png(0, plte_entries=1)))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_grayscale_png_with_plte()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_indexed_png(255, plte_entries=1)))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonconsecutive_idat_png()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
@@ -1020,7 +1051,9 @@ class ComfyGenTest(unittest.TestCase):
 
             full_gif2 = make_pillow_multiframe_image("GIF")
             full_tiff2 = make_pillow_multiframe_image("TIFF")
+            dup_vp8_webp = make_duplicate_vp8_webp(static_webp)
             for bad_bytes, ctype, label in [
+                (dup_vp8_webp, "image/webp", "still WebP with duplicate VP8/VP8L chunk"),
                 (full_webp2[:-5], "image/webp", "truncated 2-frame WebP"),
                 (full_webp2[:-1], "image/webp", "1-byte truncated 2-frame WebP"),
                 (full_gif2, "image/gif", "unsupported GIF format"),
@@ -1110,6 +1143,11 @@ class ComfyGenTest(unittest.TestCase):
         with self.assertRaises(COMFY_GEN.ComfyError) as cm_anc:
             COMFY_GEN.resolve_safe_path(symlink_root / "nested-output", "", "pic.png")
         self.assertIn("refusing", str(cm_anc.exception).lower())
+
+        # Overly long filename (ENAMETOOLONG OSError) must raise ComfyError cleanly, not uncaught OSError
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm_long:
+            COMFY_GEN.resolve_safe_path(self.output_dir, "", "a" * 300 + ".png")
+        self.assertIn("inspect output path", str(cm_long.exception).lower())
 
         # Symlink inside -o <dir> target must also be refused without touching outside file
         pid = "pid-dir-symlink"
@@ -1235,16 +1273,26 @@ class ComfyGenTest(unittest.TestCase):
             self.assertIn("malformed hostname", r_host.stderr.lower())
             self.assertNotIn("traceback", r_host.stderr.lower())
 
-        # argparse errors must strip ESC sequences and redact URL creds, query strings, and Basic/Bearer auth
+        # argparse errors must strip ESC sequences and redact URL tokens wholesale
+        # (including IPv6 brackets, semicolons, query tokens) and Basic/Bearer auth
         r_arg_err = self.run_cli(
-            ["--unknown-flag=\x1b[31mhttp://u:supersecret@h/p?token=querysecret#frag", "Basic c2VjcmV0", "hi"]
+            [
+                "--unknown-flag=\x1b[31mhttp://u:supersecret@h/p?token=querysecret#frag",
+                "http://[::1]/?token=IPV6_SECRET",
+                "http://u:p;SEMI_SECRET@host/",
+                "Basic c2VjcmV0",
+                "hi",
+            ]
         )
         self.assertEqual(r_arg_err.returncode, 2)
         self.assertNotIn("\x1b", r_arg_err.stderr)
         self.assertNotIn("supersecret", r_arg_err.stderr)
         self.assertNotIn("querysecret", r_arg_err.stderr)
+        self.assertNotIn("IPV6_SECRET", r_arg_err.stderr)
+        self.assertNotIn("SEMI_SECRET", r_arg_err.stderr)
         self.assertNotIn("c2VjcmV0", r_arg_err.stderr)
-        self.assertIn("<redacted>", r_arg_err.stderr)
+        self.assertIn("<redacted-url>", r_arg_err.stderr)
+        self.assertIn("<redacted-auth>", r_arg_err.stderr)
 
         # Log sanitizer must strip credentials/query/fragment even if given an unvalidated URL
         self.assertEqual(
@@ -1481,6 +1529,7 @@ class ComfyGenTest(unittest.TestCase):
                 "type": "err\x1b[2J",
                 "message": (
                     "boom\x9b31m via http://alice:supersecret@host:8188/p?token=querysecret#f "
+                    "http://[::1]/?token=IPV6_SECRET http://u:p;SEMI_SECRET@host/ "
                     "Bearer SECRET_BEARER_XYZ Basic c2VjcmV0"
                 ),
             },
@@ -1491,17 +1540,28 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotIn("\x9b", r_ctrl_err.stderr)
         self.assertNotIn("supersecret", r_ctrl_err.stderr)
         self.assertNotIn("querysecret", r_ctrl_err.stderr)
+        self.assertNotIn("IPV6_SECRET", r_ctrl_err.stderr)
+        self.assertNotIn("SEMI_SECRET", r_ctrl_err.stderr)
         self.assertNotIn("SECRET_BEARER_XYZ", r_ctrl_err.stderr)
         self.assertNotIn("c2VjcmV0", r_ctrl_err.stderr)
-        self.assertIn("<redacted>", r_ctrl_err.stderr)
+        self.assertIn("<redacted-url>", r_ctrl_err.stderr)
+        self.assertIn("<redacted-auth>", r_ctrl_err.stderr)
 
-        # 40,000-char partial node error must redact in linear time (<1ms in-process, fast CLI)
-        huge_msg = ("a" * 40000) + " http://host/p?token=supersecret Basic c2VjcmV0"
+        # 40,000-char partial node error with secrets both within first 200 chars and at end
+        # must redact in linear time (<1ms in-process, fast CLI) without leaking either secret.
+        huge_msg = (
+            ("a" * 60)
+            + " http://[::1]/?token=EARLY_SECRET http://u:p;SEMI_EARLY@host/ Basic EARLY_BASIC "
+            + ("b" * 40000)
+            + " http://host/p?token=LATE_SECRET Basic c2VjcmV0"
+        )
         t_red = time.monotonic()
         sanitized_huge = COMFY_GEN._sanitize_diag_str(huge_msg)
         self.assertLess(time.monotonic() - t_red, 0.05)
-        self.assertNotIn("supersecret", sanitized_huge)
-        self.assertNotIn("c2VjcmV0", sanitized_huge)
+        for leak in ("EARLY_SECRET", "SEMI_EARLY", "EARLY_BASIC", "LATE_SECRET", "c2VjcmV0"):
+            self.assertNotIn(leak, sanitized_huge)
+        self.assertIn("<redacted-url>", sanitized_huge)
+        self.assertIn("<redacted-auth>", sanitized_huge)
 
         self.state.prompt_status = 200
         self.state.prompt_response = {
@@ -1519,8 +1579,35 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r_huge.returncode, 0, r_huge.stderr)
         self.assertLess(time.monotonic() - t_cli, 0.8)
         self.assertEqual(r_huge.stdout.strip(), "pid-huge-partial")
-        self.assertNotIn("supersecret", r_huge.stderr)
-        self.assertNotIn("c2VjcmV0", r_huge.stderr)
+        for leak in ("EARLY_SECRET", "SEMI_EARLY", "EARLY_BASIC", "LATE_SECRET", "c2VjcmV0"):
+            self.assertNotIn(leak, r_huge.stderr)
+
+        # Huge-digit integer JSON (ValueError) and deeply nested JSON (RecursionError)
+        # in /prompt 200, /prompt 400, and --workflow must fail cleanly without traceback.
+        big_int_json = (b'{"a": ' + b"9" * 5000 + b"}")
+        deep_json = (b"[" * 100000 + b"]" * 100000)
+        for bad_json_body in (big_int_json, deep_json):
+            self.state.prompt_status = 200
+            self.state.prompt_raw_body = bad_json_body
+            r_rec200 = self.run_cli(["--url", self.base_url, "test"])
+            self.assertNotEqual(r_rec200.returncode, 0)
+            self.assertIn("invalid json", r_rec200.stderr.lower())
+            self.assertNotIn("traceback", r_rec200.stderr.lower())
+
+        self.state.prompt_status = 400
+        self.state.prompt_raw_body = big_int_json
+        r_rec400 = self.run_cli(["--url", self.base_url, "test"])
+        self.assertNotEqual(r_rec400.returncode, 0)
+        self.assertIn("HTTP 400", r_rec400.stderr)
+        self.assertNotIn("traceback", r_rec400.stderr.lower())
+        self.state.prompt_raw_body = None
+
+        deep_wf = self.tmp_path / "deep.json"
+        deep_wf.write_bytes(deep_json)
+        r_rec_wf = self.run_cli(["--dry-run", "--workflow", str(deep_wf)])
+        self.assertEqual(r_rec_wf.returncode, 2)
+        self.assertIn("invalid json", r_rec_wf.stderr.lower())
+        self.assertNotIn("traceback", r_rec_wf.stderr.lower())
 
     def test_execution_error_in_history_fails_immediately(self) -> None:
         pid = "pid-exec-err"
@@ -1776,6 +1863,35 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotEqual(r_post.returncode, 0)
         self.assertIn("timed out", r_post.stderr.lower())
         self.assertLess(elapsed_post, 0.8)
+
+        # 9) Validation that finishes past the monotonic deadline must abort cleanly
+        # before publishing/replacing the destination sentinel file.
+        self.state.reset()
+        self.state.view_files[("late.png", "", "output")] = make_png(b"NEW-IMAGE")
+        late_dir = self.tmp_path / "late-validate"
+        late_dir.mkdir()
+        late_dest = late_dir / "keep.png"
+        late_dest.write_bytes(b"SENTINEL-KEEP")
+
+        real_validate = COMFY_GEN.validate_downloaded_image
+
+        def slow_validate(data: bytes, headers: dict[str, str], view_url: str) -> None:
+            real_validate(data, headers, view_url)
+            time.sleep(0.12)
+
+        opener_late = COMFY_GEN.build_opener(self.base_url)
+        with mock.patch.object(COMFY_GEN, "validate_downloaded_image", side_effect=slow_validate):
+            with self.assertRaises(COMFY_GEN.ComfyError) as cm_late:
+                COMFY_GEN.download_images(
+                    opener_late,
+                    self.base_url,
+                    [{"filename": "late.png", "subfolder": "", "type": "output"}],
+                    str(late_dest),
+                    time.monotonic() + 0.08,
+                )
+        self.assertIn("timed out", str(cm_late.exception).lower())
+        self.assertEqual(late_dest.read_bytes(), b"SENTINEL-KEEP")
+        self.assertEqual(list(late_dir.iterdir()), [late_dest])
 
 
 if __name__ == "__main__":

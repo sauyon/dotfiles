@@ -58,9 +58,9 @@ MAX_DIAG_SCAN_LEN = 512
 MAX_EPRINT_LEN = 2048
 ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP"})
 MAX_SEED = (1 << 53) - 1
-_AUTH_HEADER_RE = re.compile(r"(?i)\b((?:Bearer|Basic)[ \t]+)([^\s,;\"']+)")
+_URL_TOKEN_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,15})?://\S+")
+_AUTH_HEADER_RE = re.compile(r"(?i)\b(?:Bearer|Basic)\s+\S+")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
-_URL_STOP_CHARS = frozenset(" \t\r\n,;\"'<>()[]{}")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -103,53 +103,16 @@ def _strip_terminal_controls(text: str) -> str:
     )
 
 
-def _redact_urls_linear(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    n = len(text)
-    while pos < n:
-        sep = text.find("://", pos)
-        if sep == -1:
-            out.append(text[pos:])
-            break
-        out.append(text[pos:sep + 3])
-        e = sep + 3
-        while e < n and text[e] not in _URL_STOP_CHARS:
-            e += 1
-        rest = text[sep + 3:e]
-        q_idx = rest.find("?")
-        h_idx = rest.find("#")
-        qf_idxs = [i for i in (q_idx, h_idx) if i != -1]
-        has_qf = bool(qf_idxs)
-        qf_pos = min(qf_idxs) if has_qf else len(rest)
-        before_qf = rest[:qf_pos]
-        slash_pos = before_qf.find("/")
-        authority = before_qf if slash_pos == -1 else before_qf[:slash_pos]
-        path_part = "" if slash_pos == -1 else before_qf[slash_pos:]
-        at_pos = authority.rfind("@")
-        if at_pos != -1:
-            authority = "<redacted>@" + authority[at_pos + 1:]
-        elif not authority.startswith("["):
-            colon_pos = authority.find(":")
-            if colon_pos != -1:
-                after_colon = authority[colon_pos + 1:]
-                if not (after_colon and after_colon.isascii() and after_colon.isdigit()):
-                    authority = "<redacted>"
-        suffix = "?<redacted>" if has_qf else ""
-        out.append(authority + path_part + suffix)
-        pos = e
-    return "".join(out)
-
-
 def _redact_secrets(text: str) -> str:
-    text = _redact_urls_linear(text)
-    text = _AUTH_HEADER_RE.sub(r"\1<redacted>", text)
+    text = _URL_TOKEN_RE.sub("<redacted-url>", text)
+    text = _AUTH_HEADER_RE.sub("<redacted-auth>", text)
     return text
 
 
 def eprint(message: str) -> None:
     bounded = message[:MAX_EPRINT_LEN] + "..." if len(message) > MAX_EPRINT_LEN else message
-    print(_redact_secrets(_strip_terminal_controls(bounded)), file=sys.stderr, flush=True)
+    cleaned = _AUTH_HEADER_RE.sub("<redacted-auth>", _strip_terminal_controls(bounded))
+    print(cleaned, file=sys.stderr, flush=True)
 
 
 def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
@@ -434,6 +397,10 @@ def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
                     st = os.lstat(safe_name, dir_fd=cur_fd)
                 except FileNotFoundError:
                     st = None
+                except OSError as exc:
+                    raise ComfyError(
+                        f"refusing or unable to inspect output path inside {base_dir}: {_sanitize_os_error(exc)}"
+                    ) from exc
                 if st is not None and stat.S_ISLNK(st.st_mode):
                     raise ComfyError(f"refusing symlink output path inside {base_dir}")
         finally:
@@ -441,7 +408,13 @@ def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
 
     base_real = os.path.realpath(base_dir)
     candidate = Path(base_real) / safe_sub / safe_name if safe_sub else Path(base_real) / safe_name
-    if candidate.is_symlink():
+    try:
+        is_sym = candidate.is_symlink()
+    except OSError as exc:
+        raise ComfyError(
+            f"refusing or unable to inspect output path inside {base_dir}: {_sanitize_os_error(exc)}"
+        ) from exc
+    if is_sym:
         raise ComfyError(f"refusing symlink output path inside {base_dir}")
     candidate_real = os.path.realpath(candidate)
     try:
@@ -594,9 +567,9 @@ def load_workflow_payload(workflow_path: str, client_id: str) -> dict[str, Any]:
 
     try:
         data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ComfyError(
-            f"invalid JSON in workflow {workflow_path!r}: {exc}",
+            f"invalid JSON in workflow {workflow_path!r}: {type(exc).__name__}",
             exit_code=2,
         ) from exc
 
@@ -1120,7 +1093,7 @@ def http_request(
         if text:
             try:
                 parsed = json.loads(text)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 detail = ""
             else:
                 detail = format_comfy_api_errors(parsed)
@@ -1181,8 +1154,10 @@ def submit_prompt(
         ) from exc
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ComfyError(f"ComfyUI /prompt returned invalid JSON: {exc}") from exc
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ComfyError(
+            f"ComfyUI /prompt returned invalid JSON ({type(exc).__name__})"
+        ) from exc
 
     if not isinstance(data, dict):
         raise ComfyError("ComfyUI /prompt returned unexpected non-object JSON response")
@@ -1332,9 +1307,9 @@ def wait_for_completion(
 
         try:
             history = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise ComfyError(
-                f"ComfyUI /history/{prompt_id} returned invalid JSON: {exc}"
+                f"ComfyUI /history/{prompt_id} returned invalid JSON ({type(exc).__name__})"
             ) from exc
 
         if isinstance(history, dict) and prompt_id in history:
@@ -1526,6 +1501,7 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
     seen_plte = False
     plte_entries = 0
     idat_chunks: list[bytes] = []
+    idat_finished = False
     width = 0
     height = 0
     bit_depth = 0
@@ -1577,6 +1553,8 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
             seen_plte = True
             plte_entries = entries
         elif chunk_type == b"IDAT":
+            if idat_finished:
+                return False, None
             idat_chunks.append(chunk_payload)
         elif chunk_type == b"IEND":
             if not (seen_ihdr and idat_chunks and chunk_len == 0 and chunk_end == len(data)):
@@ -1597,6 +1575,9 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
                 indexed_plte_entries=indexed_limit,
             )
             return ok, indexed_limit
+        else:
+            if idat_chunks:
+                idat_finished = True
         pos = chunk_end
     return False, None
 
@@ -1640,6 +1621,105 @@ def _decode_with_pillow(data: bytes, *, indexed_plte_entries: int | None = None)
         return False
 
 
+def _is_valid_webp_riff_structure(data: bytes) -> bool:
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    if riff_size < 12 or len(data) != riff_size + 8:
+        return False
+
+    pos = 12
+    vp8x_count = 0
+    vp8x_flags = 0
+    vp8_count = 0
+    vp8l_count = 0
+    alph_count = 0
+    anim_count = 0
+    anmf_count = 0
+    first_chunk = True
+
+    while pos < len(data):
+        if pos + 8 > len(data):
+            return False
+        fourcc = data[pos:pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        payload_start = pos + 8
+        payload_end = payload_start + chunk_size
+        pad = chunk_size & 1
+        padded_end = payload_end + pad
+        if padded_end > len(data):
+            return False
+        if pad and data[payload_end] != 0:
+            return False
+
+        if fourcc == b"VP8X":
+            if not first_chunk or vp8x_count > 0 or chunk_size != 10:
+                return False
+            vp8x_count += 1
+            vp8x_flags = data[payload_start]
+        elif fourcc == b"VP8 ":
+            if chunk_size == 0:
+                return False
+            vp8_count += 1
+        elif fourcc == b"VP8L":
+            if chunk_size == 0:
+                return False
+            vp8l_count += 1
+        elif fourcc == b"ALPH":
+            alph_count += 1
+        elif fourcc == b"ANIM":
+            if anim_count > 0 or chunk_size != 6:
+                return False
+            anim_count += 1
+        elif fourcc == b"ANMF":
+            if chunk_size < 16:
+                return False
+            anmf_count += 1
+            sub_pos = payload_start + 16
+            sub_vp8 = 0
+            sub_vp8l = 0
+            sub_alph = 0
+            while sub_pos < payload_end:
+                if sub_pos + 8 > payload_end:
+                    return False
+                sub_fourcc = data[sub_pos:sub_pos + 4]
+                sub_size = struct.unpack("<I", data[sub_pos + 4:sub_pos + 8])[0]
+                sub_end = sub_pos + 8 + sub_size
+                sub_pad = sub_size & 1
+                sub_padded = sub_end + sub_pad
+                if sub_padded > payload_end:
+                    return False
+                if sub_pad and data[sub_end] != 0:
+                    return False
+                if sub_fourcc == b"VP8 ":
+                    sub_vp8 += 1
+                elif sub_fourcc == b"VP8L":
+                    sub_vp8l += 1
+                elif sub_fourcc == b"ALPH":
+                    sub_alph += 1
+                sub_pos = sub_padded
+            if sub_pos != payload_end or (sub_vp8 + sub_vp8l) != 1 or sub_alph > 1:
+                return False
+
+        first_chunk = False
+        pos = padded_end
+
+    if pos != len(data):
+        return False
+    is_animated = bool(vp8x_count == 1 and (vp8x_flags & 0x02))
+    if anim_count > 0 or anmf_count > 0 or is_animated:
+        return (
+            vp8x_count == 1
+            and is_animated
+            and anim_count == 1
+            and anmf_count >= 1
+            and vp8_count == 0
+            and vp8l_count == 0
+            and alph_count == 0
+        )
+    return (vp8_count + vp8l_count) == 1 and alph_count <= 1
+
+
 def _is_valid_image_payload(data: bytes) -> bool:
     if len(data) < 4:
         return False
@@ -1651,8 +1731,7 @@ def _is_valid_image_payload(data: bytes) -> bool:
             return _decode_with_pillow(data, indexed_plte_entries=indexed_limit)
         return True
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        riff_size = struct.unpack("<I", data[4:8])[0]
-        if riff_size < 12 or len(data) != riff_size + 8:
+        if not _is_valid_webp_riff_structure(data):
             return False
         if _PILImage is not None:
             return _decode_with_pillow(data)
@@ -1861,6 +1940,9 @@ def download_images(
                 raise ComfyError("timed out while downloading image from ComfyUI /view") from exc
 
             validate_downloaded_image(payload, resp_headers, view_url)
+
+            if time.monotonic() >= deadline:
+                raise ComfyError("timed out while downloading image from ComfyUI /view")
 
             try:
                 if is_dir_target:

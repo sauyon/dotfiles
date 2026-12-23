@@ -205,6 +205,37 @@ def make_synth_webp_iccp_after_image() -> bytes:
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
+def make_webp_anmf_reserved_flags(anim_webp: bytes) -> bytes:
+    buf = bytearray(anim_webp)
+    pos = 12
+    while pos + 8 <= len(buf):
+        fourcc = bytes(buf[pos:pos + 4])
+        sz = struct.unpack("<I", buf[pos + 4:pos + 8])[0]
+        if fourcc == b"ANMF":
+            buf[pos + 8 + 15] |= 0x04  # set reserved bit 2 (0xFC mask)
+            return bytes(buf)
+        pos += 8 + sz + (sz & 1)
+    raise AssertionError("expected ANMF chunk in animated WebP")
+
+
+def make_indexed_png_trns_before_plte() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+    trns = _png_chunk(b"tRNS", b"\xff")
+    plte = _png_chunk(b"PLTE", b"\x10\x20\x30")
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + trns + plte + idat + iend
+
+
+def make_indexed_png_bad_hist_len() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+    plte = _png_chunk(b"PLTE", b"\x10\x20\x30")  # 1 entry -> hIST must be 2 bytes
+    hist = _png_chunk(b"hIST", b"\x00\x01\x00\x02")  # 4 bytes != 2 * 1
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + plte + hist + idat + iend
+
+
 def make_webp_vp8x_missing_iccp(static_webp: bytes) -> bytes:
     # Wrap a real VP8/VP8L chunk inside a VP8X container with ICC flag (0x20) set
     # but NO ICCP chunk present.
@@ -1097,6 +1128,8 @@ class ComfyGenTest(unittest.TestCase):
             (make_nonalpha_chunk_png(), "image/png", "valid image", None),
             (make_rgba_png_with_dup_trns(), "image/png", "valid image", None),
             (make_dup_srgb_png(), "image/png", "valid image", None),
+            (make_indexed_png_trns_before_plte(), "image/png", "valid image", None),
+            (make_indexed_png_bad_hist_len(), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -1159,6 +1192,18 @@ class ComfyGenTest(unittest.TestCase):
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonalpha_chunk_png()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_rgba_png_with_dup_trns()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_dup_srgb_png()))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_indexed_png_trns_before_plte()))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_indexed_png_bad_hist_len()))
+            # Valid 2-byte hIST for 1-entry PLTE is accepted
+            valid_hist_png = (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+                + _png_chunk(b"PLTE", b"\x10\x20\x30")
+                + _png_chunk(b"hIST", b"\x00\x01")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+                + _png_chunk(b"IEND", b"")
+            )
+            self.assertTrue(COMFY_GEN._is_valid_image_payload(valid_hist_png))
             # Fixed-length PNG ancillary chunk strictness (gAMA=4, sRGB=1 in 0..3, pHYs=9, tIME=7)
             ihdr1 = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
             idat1 = _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
@@ -1191,6 +1236,31 @@ class ComfyGenTest(unittest.TestCase):
         )
         self.assertFalse(
             COMFY_GEN._is_valid_webp_riff_structure(make_synth_webp_iccp_after_image())
+        )
+        # WebP ANMF with reserved flag bits (0xFC) set must be rejected
+        synth_vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x02, 0, 0, 0, 7, 0, 0, 7, 0, 0])
+        synth_anim = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6
+        synth_sub_vp8 = b"VP8 " + struct.pack("<I", 10) + b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 8, 8)
+        synth_anmf_hdr = (
+            (0).to_bytes(3, "little")
+            + (0).to_bytes(3, "little")
+            + (8 - 1).to_bytes(3, "little")
+            + (8 - 1).to_bytes(3, "little")
+            + (100).to_bytes(3, "little")
+            + b"\x00"
+        )
+        synth_anmf = b"ANMF" + struct.pack("<I", len(synth_anmf_hdr) + len(synth_sub_vp8)) + synth_anmf_hdr + synth_sub_vp8
+        synth_valid_anim = (
+            b"RIFF"
+            + struct.pack("<I", 4 + len(synth_vp8x) + len(synth_anim) + len(synth_anmf))
+            + b"WEBP"
+            + synth_vp8x
+            + synth_anim
+            + synth_anmf
+        )
+        self.assertTrue(COMFY_GEN._is_valid_webp_riff_structure(synth_valid_anim))
+        self.assertFalse(
+            COMFY_GEN._is_valid_webp_riff_structure(make_webp_anmf_reserved_flags(synth_valid_anim))
         )
         # Pixel cap enforced in WebP RIFF header check BEFORE Pillow opens the image
         with mock.patch.object(COMFY_GEN, "MAX_IMAGE_PIXELS", 1):
@@ -1279,11 +1349,13 @@ class ComfyGenTest(unittest.TestCase):
             trailing_alph_webp = make_simple_webp_with_trailing_alph(static_webp)
             vp8x_missing_iccp = make_webp_vp8x_missing_iccp(static_webp)
             anmf_oob_webp = make_webp_anmf_exceeds_canvas(full_webp2)
+            anmf_bad_flags_webp = make_webp_anmf_reserved_flags(full_webp2)
             for bad_bytes, ctype, label in [
                 (dup_vp8_webp, "image/webp", "still WebP with duplicate VP8/VP8L chunk"),
                 (trailing_alph_webp, "image/webp", "simple WebP with trailing 2-byte ALPH chunk"),
                 (vp8x_missing_iccp, "image/webp", "WebP with VP8X ICC flag set but no ICCP chunk"),
                 (anmf_oob_webp, "image/webp", "WebP with ANMF width 136 exceeding 8px canvas"),
+                (anmf_bad_flags_webp, "image/webp", "WebP with ANMF reserved flag bits set"),
                 (full_webp2[:-5], "image/webp", "truncated 2-frame WebP"),
                 (full_webp2[:-1], "image/webp", "1-byte truncated 2-frame WebP"),
                 (full_gif2, "image/gif", "unsupported GIF format"),

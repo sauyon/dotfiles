@@ -1719,7 +1719,14 @@ def _is_complete_png_stdlib(
         elif chunk_type == b"PLTE":
             if color_type in (0, 4):
                 return False, None
-            if seen_plte or idat_chunks or chunk_len == 0 or chunk_len % 3 != 0:
+            if (
+                seen_plte
+                or seen_trns
+                or b"bKGD" in seen_ancillary
+                or idat_chunks
+                or chunk_len == 0
+                or chunk_len % 3 != 0
+            ):
                 return False, None
             entries = chunk_len // 3
             if entries < 1 or entries > 256:
@@ -1774,7 +1781,7 @@ def _is_complete_png_stdlib(
                     return False, None
                 if chunk_type in before_idat_ancillary and idat_chunks:
                     return False, None
-                if chunk_type == b"hIST" and not seen_plte:
+                if chunk_type == b"hIST" and (not seen_plte or chunk_len != 2 * plte_entries):
                     return False, None
                 if chunk_type == b"bKGD" and color_type == 3 and not seen_plte:
                     return False, None
@@ -2032,6 +2039,9 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
             frame_y = int.from_bytes(data[payload_start + 3:payload_start + 6], "little") * 2
             frame_w = int.from_bytes(data[payload_start + 6:payload_start + 9], "little") + 1
             frame_h = int.from_bytes(data[payload_start + 9:payload_start + 12], "little") + 1
+            anmf_flags = data[payload_start + 15]
+            if (anmf_flags & 0xFC) != 0:
+                return False
             if frame_x + frame_w > canvas_w or frame_y + frame_h > canvas_h:
                 return False
             frame_pixels = frame_w * frame_h

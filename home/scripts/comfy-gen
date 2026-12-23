@@ -1756,6 +1756,8 @@ def _is_complete_png_stdlib(
             return False, None
         if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
             return False, None
+        if (chunk_type[2] & 0x20) != 0:
+            return False, None
         if chunk_type in apng_chunks:
             return False, None
         if (chunk_type[0] & 0x20) == 0 and chunk_type not in known_critical:
@@ -2062,6 +2064,8 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
             if canvas_w * canvas_h > MAX_IMAGE_PIXELS:
                 return False
         elif fourcc == b"VP8 ":
+            if exif_count > 0 or xmp_count > 0:
+                return False
             dims = _parse_vp8_dimensions(data[payload_start:payload_end])
             if dims is None:
                 return False
@@ -2072,6 +2076,8 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
                 return False
             vp8_count += 1
         elif fourcc == b"VP8L":
+            if exif_count > 0 or xmp_count > 0:
+                return False
             dims = _parse_vp8l_dimensions(data[payload_start:payload_end])
             if dims is None:
                 return False
@@ -2082,7 +2088,7 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
                 return False
             vp8l_count += 1
         elif fourcc == b"ALPH":
-            if chunk_size == 0 or alph_count > 0:
+            if chunk_size == 0 or alph_count > 0 or exif_count > 0 or xmp_count > 0:
                 return False
             alph_count += 1
         elif fourcc == b"ICCP":
@@ -2095,23 +2101,35 @@ def _is_valid_webp_riff_structure(data: bytes, *, deadline: float | None = None)
                 or alph_count > 0
                 or anim_count > 0
                 or anmf_count > 0
+                or exif_count > 0
+                or xmp_count > 0
             ):
                 return False
             iccp_count += 1
         elif fourcc == b"EXIF":
-            if chunk_size == 0 or exif_count > 0:
+            if (
+                chunk_size == 0
+                or exif_count > 0
+                or vp8x_count != 1
+                or (vp8_count == 0 and vp8l_count == 0 and anmf_count == 0)
+            ):
                 return False
             exif_count += 1
         elif fourcc == b"XMP ":
-            if chunk_size == 0 or xmp_count > 0:
+            if (
+                chunk_size == 0
+                or xmp_count > 0
+                or vp8x_count != 1
+                or (vp8_count == 0 and vp8l_count == 0 and anmf_count == 0)
+            ):
                 return False
             xmp_count += 1
         elif fourcc == b"ANIM":
-            if anim_count > 0 or chunk_size != 6:
+            if anim_count > 0 or chunk_size != 6 or exif_count > 0 or xmp_count > 0:
                 return False
             anim_count += 1
         elif fourcc == b"ANMF":
-            if chunk_size < 16 or vp8x_count != 1:
+            if chunk_size < 16 or vp8x_count != 1 or exif_count > 0 or xmp_count > 0:
                 return False
             anmf_count += 1
             if anmf_count > MAX_IMAGE_FRAMES:

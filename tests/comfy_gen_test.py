@@ -1126,6 +1126,17 @@ class ComfyGenTest(unittest.TestCase):
             (make_indexed_png(255, plte_entries=1), "image/png", "valid image", None),
             (make_nonconsecutive_idat_png(), "image/png", "valid image", None),
             (make_nonalpha_chunk_png(), "image/png", "valid image", None),
+            # PNG chunk with reserved 3rd-byte bit set (lowercase 'x' in tExt) must be rejected
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"tExt", b"k\x00v")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
             (make_rgba_png_with_dup_trns(), "image/png", "valid image", None),
             (make_dup_srgb_png(), "image/png", "valid image", None),
             (make_indexed_png_trns_before_plte(), "image/png", "valid image", None),
@@ -1342,6 +1353,18 @@ class ComfyGenTest(unittest.TestCase):
         self.assertFalse(
             COMFY_GEN._is_valid_webp_riff_structure(make_synth_webp_iccp_after_image())
         )
+        # WebP EXIF and XMP must appear strictly AFTER image data (reject before VP8/VP8L/ANMF)
+        vp8_meta_payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", 2, 1)
+        vp8_meta_chunk = b"VP8 " + struct.pack("<I", len(vp8_meta_payload)) + vp8_meta_payload
+        for flag_bit, fourcc_meta in ((0x08, b"EXIF"), (0x04, b"XMP ")):
+            vp8x_m = b"VP8X" + struct.pack("<I", 10) + bytes([flag_bit, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+            meta_chunk = fourcc_meta + struct.pack("<I", 4) + b"meta"
+            bad_before = b"WEBP" + vp8x_m + meta_chunk + vp8_meta_chunk
+            bad_before_riff = b"RIFF" + struct.pack("<I", len(bad_before)) + bad_before
+            self.assertFalse(COMFY_GEN._is_valid_webp_riff_structure(bad_before_riff))
+            good_after = b"WEBP" + vp8x_m + vp8_meta_chunk + meta_chunk
+            good_after_riff = b"RIFF" + struct.pack("<I", len(good_after)) + good_after
+            self.assertTrue(COMFY_GEN._is_valid_webp_riff_structure(good_after_riff))
         # WebP ANMF with reserved flag bits (0xFC) set must be rejected
         synth_vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x02, 0, 0, 0, 7, 0, 0, 7, 0, 0])
         synth_anim = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6

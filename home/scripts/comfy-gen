@@ -1576,11 +1576,34 @@ def _verify_png_zlib_frame(
     if expected_len <= 0:
         return False
     decomp = zlib.decompressobj()
+    retain_raw = indexed_plte_entries is not None and check_indexed_pixels
     out_parts: list[bytes] = []
     out_len = 0
     max_allowed = expected_len + 1
     zlib_chunk_size = 32768
     zlib_step_out = 1024 * 1024
+    pass_idx = 0
+    row_in_pass = 0
+    next_filter_pos = 0
+
+    def _consume_piece(piece: bytes) -> bool:
+        nonlocal out_len, pass_idx, row_in_pass, next_filter_pos
+        piece_start = out_len
+        out_len += len(piece)
+        if out_len > expected_len:
+            return False
+        while pass_idx < len(passes) and next_filter_pos < out_len:
+            if piece[next_filter_pos - piece_start] > 4:
+                return False
+            next_filter_pos += passes[pass_idx][2]
+            row_in_pass += 1
+            if row_in_pass == passes[pass_idx][1]:
+                pass_idx += 1
+                row_in_pass = 0
+        if retain_raw:
+            out_parts.append(piece)
+        return True
+
     try:
         for idat in chunks:
             view = memoryview(idat)
@@ -1595,40 +1618,32 @@ def _verify_png_zlib_frame(
                     if budget <= 0:
                         return False
                     piece = decomp.decompress(pending, min(budget, zlib_step_out))
-                    if piece:
-                        out_parts.append(piece)
-                        out_len += len(piece)
-                        if out_len > expected_len:
-                            return False
+                    if piece and not _consume_piece(piece):
+                        return False
                     pending = decomp.unconsumed_tail
                     if pending and not piece:
                         return False
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("deadline exceeded")
         tail = decomp.flush(max_allowed - out_len)
-        if tail:
-            out_parts.append(tail)
-            out_len += len(tail)
+        if tail and not _consume_piece(tail):
+            return False
     except zlib.error:
         return False
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("deadline exceeded")
-    if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or out_len != expected_len:
+    if (
+        not decomp.eof
+        or decomp.unconsumed_tail
+        or decomp.unused_data
+        or out_len != expected_len
+        or next_filter_pos != expected_len
+        or pass_idx != len(passes)
+    ):
         return False
-    raw = b"".join(out_parts)
-    offset = 0
-    for _pw, rows, stride in passes:
-        for row_idx in range(rows):
-            if deadline is not None and (row_idx & 63) == 0 and time.monotonic() >= deadline:
-                raise TimeoutError("deadline exceeded")
-            if raw[offset] > 4:
-                return False
-            offset += stride
-    if offset != expected_len:
-        return False
-    if indexed_plte_entries is not None and check_indexed_pixels:
+    if retain_raw and indexed_plte_entries is not None:
         return _check_indexed_png_indices(
-            raw,
+            b"".join(out_parts),
             passes,
             bit_depth,
             indexed_plte_entries,
@@ -1783,8 +1798,24 @@ def _is_complete_png_stdlib(
                     return False, None
                 if chunk_type == b"hIST" and (not seen_plte or chunk_len != 2 * plte_entries):
                     return False, None
-                if chunk_type == b"bKGD" and color_type == 3 and not seen_plte:
-                    return False, None
+                if chunk_type == b"sBIT":
+                    sbit_len = {0: 1, 2: 3, 3: 3, 4: 2, 6: 4}.get(color_type, 0)
+                    max_sbit = 8 if color_type == 3 else bit_depth
+                    if chunk_len != sbit_len or not all(1 <= b <= max_sbit for b in chunk_payload):
+                        return False, None
+                if chunk_type == b"bKGD":
+                    max_sample = (1 << bit_depth) - 1
+                    if color_type == 3:
+                        if not seen_plte or chunk_len != 1 or chunk_payload[0] >= plte_entries:
+                            return False, None
+                    elif color_type in (0, 4):
+                        if chunk_len != 2 or struct.unpack(">H", chunk_payload)[0] > max_sample:
+                            return False, None
+                    elif color_type in (2, 6):
+                        if chunk_len != 6 or any(v > max_sample for v in struct.unpack(">HHH", chunk_payload)):
+                            return False, None
+                    else:
+                        return False, None
                 if chunk_type == b"gAMA" and chunk_len != 4:
                     return False, None
                 if chunk_type == b"sRGB" and (chunk_len != 1 or chunk_payload[0] > 3):

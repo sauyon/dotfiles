@@ -1130,6 +1130,26 @@ class ComfyGenTest(unittest.TestCase):
             (make_dup_srgb_png(), "image/png", "valid image", None),
             (make_indexed_png_trns_before_plte(), "image/png", "valid image", None),
             (make_indexed_png_bad_hist_len(), "image/png", "valid image", None),
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"sBIT", b"")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
+            (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                + _png_chunk(b"bKGD", b"")
+                + _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+                + _png_chunk(b"IEND", b""),
+                "image/png",
+                "valid image",
+                None,
+            ),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -1214,8 +1234,38 @@ class ComfyGenTest(unittest.TestCase):
                 _png_chunk(b"cHRM", b"\x00" * 16),
                 _png_chunk(b"pHYs", b"\x00" * 8),
                 _png_chunk(b"tIME", b"\x00" * 6),
+                _png_chunk(b"sBIT", b""),
+                _png_chunk(b"sBIT", b"\x00\x08\x08"),
+                _png_chunk(b"sBIT", b"\x09\x08\x08"),
+                _png_chunk(b"bKGD", b""),
+                _png_chunk(b"bKGD", struct.pack(">HHH", 256, 0, 0)),
             ):
                 self.assertFalse(COMFY_GEN._is_valid_image_payload(PNG_HEADER + ihdr1 + bad_anc + idat1 + iend1))
+            # Valid sBIT and bKGD on truecolor 8-bit PNG are accepted
+            self.assertTrue(
+                COMFY_GEN._is_valid_image_payload(
+                    PNG_HEADER
+                    + ihdr1
+                    + _png_chunk(b"sBIT", b"\x08\x08\x08")
+                    + _png_chunk(b"bKGD", struct.pack(">HHH", 255, 128, 0))
+                    + idat1
+                    + iend1
+                )
+            )
+            # Indexed PNG bKGD out-of-range index vs PLTE entries is rejected
+            ihdr_idx = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+            plte_idx = _png_chunk(b"PLTE", b"\x10\x20\x30")
+            idat_idx = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+            self.assertFalse(
+                COMFY_GEN._is_valid_image_payload(
+                    PNG_HEADER + ihdr_idx + plte_idx + _png_chunk(b"bKGD", b"\x01") + idat_idx + iend1
+                )
+            )
+            self.assertTrue(
+                COMFY_GEN._is_valid_image_payload(
+                    PNG_HEADER + ihdr_idx + plte_idx + _png_chunk(b"bKGD", b"\x00") + idat_idx + iend1
+                )
+            )
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))

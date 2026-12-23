@@ -1491,6 +1491,7 @@ def _check_indexed_png_indices(
     deadline: float | None = None,
 ) -> bool:
     mask = (1 << bit_depth) - 1
+    slice_size = 4096
     offset = 0
     for pw, rows, stride in passes:
         row_len = stride - 1
@@ -1501,43 +1502,55 @@ def _check_indexed_png_indices(
             flt = raw[offset]
             scan = raw[offset + 1:offset + stride]
             offset += stride
-            recon = bytearray(row_len)
             if flt == 0:
-                recon[:] = scan
-            elif flt == 1:
-                for i in range(row_len):
-                    a = recon[i - 1] if i > 0 else 0
-                    recon[i] = (scan[i] + a) & 0xFF
-            elif flt == 2:
-                for i in range(row_len):
-                    recon[i] = (scan[i] + prev[i]) & 0xFF
-            elif flt == 3:
-                for i in range(row_len):
-                    a = recon[i - 1] if i > 0 else 0
-                    recon[i] = (scan[i] + ((a + prev[i]) >> 1)) & 0xFF
-            elif flt == 4:
-                for i in range(row_len):
-                    a = recon[i - 1] if i > 0 else 0
-                    b = prev[i]
-                    c = prev[i - 1] if i > 0 else 0
-                    recon[i] = (scan[i] + _paeth_predictor(a, b, c)) & 0xFF
+                recon = bytearray(scan)
+            elif flt in (1, 2, 3, 4):
+                recon = bytearray(row_len)
+                for start in range(0, row_len, slice_size):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("deadline exceeded")
+                    end = min(start + slice_size, row_len)
+                    if flt == 1:
+                        for i in range(start, end):
+                            a = recon[i - 1] if i > 0 else 0
+                            recon[i] = (scan[i] + a) & 0xFF
+                    elif flt == 2:
+                        for i in range(start, end):
+                            recon[i] = (scan[i] + prev[i]) & 0xFF
+                    elif flt == 3:
+                        for i in range(start, end):
+                            a = recon[i - 1] if i > 0 else 0
+                            recon[i] = (scan[i] + ((a + prev[i]) >> 1)) & 0xFF
+                    else:
+                        for i in range(start, end):
+                            a = recon[i - 1] if i > 0 else 0
+                            b = prev[i]
+                            c = prev[i - 1] if i > 0 else 0
+                            recon[i] = (scan[i] + _paeth_predictor(a, b, c)) & 0xFF
             else:
                 return False
             if bit_depth == 8:
-                for idx_val in recon:
-                    if idx_val >= plte_entries:
+                for start in range(0, row_len, slice_size):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("deadline exceeded")
+                    end = min(start + slice_size, row_len)
+                    if max(recon[start:end]) >= plte_entries:
                         return False
             else:
                 per_byte = 8 // bit_depth
                 remaining_px = pw
-                for byte_val in recon:
-                    count = min(per_byte, remaining_px)
-                    for shift_idx in range(count):
-                        shift = 8 - bit_depth * (shift_idx + 1)
-                        idx_val = (byte_val >> shift) & mask
-                        if idx_val >= plte_entries:
-                            return False
-                    remaining_px -= count
+                for start in range(0, row_len, slice_size):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("deadline exceeded")
+                    end = min(start + slice_size, row_len)
+                    for byte_val in recon[start:end]:
+                        count = min(per_byte, remaining_px)
+                        for shift_idx in range(count):
+                            shift = 8 - bit_depth * (shift_idx + 1)
+                            idx_val = (byte_val >> shift) & mask
+                            if idx_val >= plte_entries:
+                                return False
+                        remaining_px -= count
             prev = recon
     return True
 

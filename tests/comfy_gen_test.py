@@ -2361,6 +2361,21 @@ class ComfyGenTest(unittest.TestCase):
             self.assertIn("timed out", str(cm_std_dl.exception).lower())
             self.assertLess(elapsed_std, 0.2)
 
+            # Wide single-row indexed PNG (2,000,000x1) must also abort promptly inside the
+            # per-slice unfilter / palette-index loop under a short 10ms deadline.
+            wide_idx_png = make_large_indexed_png(2_000_000, 1)
+            t_wide = time.monotonic()
+            with self.assertRaises(COMFY_GEN.ComfyError) as cm_wide_dl:
+                COMFY_GEN.validate_downloaded_image(
+                    wide_idx_png,
+                    {"content-type": "image/png"},
+                    f"{self.base_url}/view?filename=wide.png",
+                    deadline=t_wide + 0.01,
+                )
+            elapsed_wide = time.monotonic() - t_wide
+            self.assertIn("timed out", str(cm_wide_dl.exception).lower())
+            self.assertLess(elapsed_wide, 0.1)
+
         # 14) Monotonic deadline enforced inside WebP RIFF / ANMF subchunk loop
         anmf_vp8x = b"VP8X" + struct.pack("<I", 10) + bytes([0x02, 0, 0, 0, 7, 0, 0, 7, 0, 0])
         anmf_anim = b"ANIM" + struct.pack("<I", 6) + b"\x00" * 6

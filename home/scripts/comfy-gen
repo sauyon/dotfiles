@@ -52,6 +52,7 @@ MAX_IMAGE_BYTES = 128 * 1024 * 1024
 MAX_ERROR_BYTES = 8192
 MAX_IMAGE_PIXELS = 89_478_485
 MAX_IMAGE_FRAMES = 2048
+ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP", "GIF"})
 MAX_SEED = (1 << 53) - 1
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -86,6 +87,23 @@ def eprint(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
+    if isinstance(val, bool) or val is None:
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if not isinstance(val, str):
+        return ""
+    cleaned = "".join(" " if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch for ch in val).strip()
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
 def _sanitize_url_for_log(url: str) -> str:
     try:
         parsed = urllib.parse.urlsplit(url)
@@ -102,9 +120,14 @@ def _sanitize_url_for_log(url: str) -> str:
 
 
 def normalize_url(raw_url: str) -> str:
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+    if _has_control_chars(raw_url):
         raise ComfyError(
             "invalid ComfyUI URL: control characters are not allowed in --url/COMFYUI_URL",
+            exit_code=2,
+        )
+    if not raw_url.isascii():
+        raise ComfyError(
+            "invalid ComfyUI URL: non-ASCII characters are not allowed in --url/COMFYUI_URL",
             exit_code=2,
         )
     url = raw_url.strip()
@@ -207,9 +230,9 @@ def validate_dimension(name: str, value: int) -> int:
 def validate_prefix(prefix: str) -> str:
     if not prefix or not prefix.strip():
         raise ComfyError("invalid --prefix: must not be empty", exit_code=2)
-    if "\x00" in prefix or "\\" in prefix:
+    if _has_control_chars(prefix) or "\\" in prefix:
         raise ComfyError(
-            f"invalid --prefix {prefix!r}: must not contain backslashes or NUL bytes",
+            "invalid --prefix: must not contain backslashes or control characters",
             exit_code=2,
         )
     posix = PurePosixPath(prefix)
@@ -223,30 +246,30 @@ def validate_prefix(prefix: str) -> str:
 
 def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]:
     if not isinstance(filename, str) or not filename:
-        raise ComfyError(f"invalid output filename from ComfyUI: {filename!r}")
+        raise ComfyError("invalid output filename from ComfyUI")
     if (
         "/" in filename
         or "\\" in filename
-        or "\x00" in filename
+        or _has_control_chars(filename)
         or filename in (".", "..")
     ):
-        raise ComfyError(f"unsafe output filename from ComfyUI: {filename!r}")
+        raise ComfyError("unsafe output filename from ComfyUI")
 
     if subfolder is None:
         sub = ""
     elif isinstance(subfolder, str):
         sub = subfolder
     else:
-        raise ComfyError(f"invalid output subfolder from ComfyUI: {subfolder!r}")
+        raise ComfyError("invalid output subfolder from ComfyUI")
 
-    if "\x00" in sub or "\\" in sub:
-        raise ComfyError(f"unsafe output subfolder from ComfyUI: {sub!r}")
+    if _has_control_chars(sub) or "\\" in sub:
+        raise ComfyError("unsafe output subfolder from ComfyUI")
     if sub:
         if sub.startswith("/"):
-            raise ComfyError(f"unsafe absolute subfolder from ComfyUI: {sub!r}")
+            raise ComfyError("unsafe absolute subfolder from ComfyUI")
         parts = [p for p in sub.split("/") if p != ""]
         if any(part in (".", "..") or ":" in part for part in parts):
-            raise ComfyError(f"unsafe output subfolder from ComfyUI: {sub!r}")
+            raise ComfyError("unsafe output subfolder from ComfyUI")
         sub = "/".join(parts)
 
     return filename, sub
@@ -254,12 +277,14 @@ def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]
 
 def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
     safe_name, safe_sub = validate_output_components(filename, subfolder)
+    if base_dir.is_symlink():
+        raise ComfyError(f"refusing symlink output directory {base_dir}")
     if base_dir.exists():
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            cur_fd = os.open(str(base_dir), os.O_RDONLY | os.O_DIRECTORY)
+            cur_fd = os.open(str(base_dir), dir_flags)
         except OSError as exc:
-            raise ComfyError(f"unable to open output directory {base_dir}: {exc}") from exc
+            raise ComfyError(f"refusing or unable to open output directory {base_dir}: {exc}") from exc
         try:
             sub_exists = True
             if safe_sub:
@@ -767,37 +792,53 @@ def build_opener(url: str) -> urllib.request.OpenerDirector:
 
 def format_comfy_api_errors(body: Any) -> str:
     parts: list[str] = []
-    if isinstance(body, dict):
-        err = body.get("error")
-        if isinstance(err, dict):
-            msg = err.get("message") or err.get("type") or str(err)
-            details = err.get("details")
-            if details:
-                parts.append(f"{msg} ({details})")
-            else:
-                parts.append(str(msg))
-        elif isinstance(err, str) and err:
-            parts.append(err)
+    if not isinstance(body, dict):
+        return ""
 
-        node_errors = body.get("node_errors")
-        if isinstance(node_errors, dict) and node_errors:
-            for node_id, info in node_errors.items():
-                if not isinstance(info, dict):
-                    parts.append(f"node {node_id}: {info}")
-                    continue
-                class_type = info.get("class_type", "unknown")
-                errs = info.get("errors")
-                if isinstance(errs, list) and errs:
-                    for item in errs:
-                        if isinstance(item, dict):
-                            m = item.get("message") or item.get("type") or str(item)
-                            d = item.get("details")
-                            detail_str = f": {d}" if d else ""
-                            parts.append(f"node {node_id} ({class_type}): {m}{detail_str}")
-                        else:
-                            parts.append(f"node {node_id} ({class_type}): {item}")
-                else:
-                    parts.append(f"node {node_id} ({class_type}): {info}")
+    err = body.get("error")
+    if isinstance(err, dict):
+        err_type = _sanitize_diag_str(err.get("type"), 80)
+        err_msg = _sanitize_diag_str(err.get("message"), 240)
+        if err_type and err_msg:
+            parts.append(f"{err_type}: {err_msg}")
+        elif err_msg:
+            parts.append(err_msg)
+        elif err_type:
+            parts.append(err_type)
+        elif err:
+            parts.append("API error")
+    elif isinstance(err, str):
+        clean_err = _sanitize_diag_str(err, 240)
+        if clean_err:
+            parts.append(clean_err)
+
+    node_errors = body.get("node_errors")
+    if isinstance(node_errors, dict) and node_errors:
+        for raw_node_id, info in node_errors.items():
+            node_id = _sanitize_diag_str(raw_node_id, 64) or "?"
+            if not isinstance(info, dict):
+                parts.append(f"node {node_id}: validation error")
+                continue
+            class_type = _sanitize_diag_str(info.get("class_type"), 80) or "unknown"
+            errs = info.get("errors")
+            added = False
+            if isinstance(errs, list):
+                for item in errs:
+                    if not isinstance(item, dict):
+                        continue
+                    item_type = _sanitize_diag_str(item.get("type"), 80)
+                    item_msg = _sanitize_diag_str(item.get("message"), 240)
+                    if item_type and item_msg:
+                        parts.append(f"node {node_id} ({class_type}) {item_type}: {item_msg}")
+                        added = True
+                    elif item_msg:
+                        parts.append(f"node {node_id} ({class_type}): {item_msg}")
+                        added = True
+                    elif item_type:
+                        parts.append(f"node {node_id} ({class_type}): {item_type}")
+                        added = True
+            if not added:
+                parts.append(f"node {node_id} ({class_type}): validation error")
     return "; ".join(parts)
 
 
@@ -953,10 +994,12 @@ def http_request(
             try:
                 parsed = json.loads(text)
             except json.JSONDecodeError:
-                detail = text[:500]
+                detail = ""
             else:
-                detail = format_comfy_api_errors(parsed) or text[:500]
-        msg = f"ComfyUI HTTP {exc.code} on {method} {safe_url}"
+                detail = format_comfy_api_errors(parsed)
+        reason = _sanitize_diag_str(getattr(exc, "reason", ""), 80)
+        status_label = f"{exc.code} {reason}".strip()
+        msg = f"ComfyUI HTTP {status_label} on {method} {safe_url}"
         if 300 <= exc.code < 400:
             msg += ": HTTP redirects are not allowed"
         if detail:
@@ -1016,11 +1059,18 @@ def submit_prompt(
         raise ComfyError(f"ComfyUI /prompt returned invalid JSON: {exc}") from exc
 
     if not isinstance(data, dict):
-        raise ComfyError(f"ComfyUI /prompt returned unexpected response: {data!r}")
+        raise ComfyError("ComfyUI /prompt returned unexpected non-object JSON response")
 
     err_msg = format_comfy_api_errors(data)
     prompt_id = data.get("prompt_id")
     if isinstance(prompt_id, str) and prompt_id:
+        if (
+            _has_control_chars(prompt_id)
+            or any(ch.isspace() for ch in prompt_id)
+            or "/" in prompt_id
+            or "\\" in prompt_id
+        ):
+            raise ComfyError("ComfyUI /prompt returned unsafe prompt_id")
         if err_msg:
             eprint(
                 f"comfy-gen: warning: prompt {prompt_id} queued with partial node errors: {err_msg}"
@@ -1029,7 +1079,7 @@ def submit_prompt(
 
     if err_msg:
         raise ComfyError(f"ComfyUI rejected prompt: {err_msg}")
-    raise ComfyError(f"ComfyUI /prompt response missing prompt_id: {data!r}")
+    raise ComfyError("ComfyUI /prompt response missing prompt_id")
 
 
 def extract_execution_error(status: dict[str, Any]) -> str | None:
@@ -1044,18 +1094,10 @@ def extract_execution_error(status: dict[str, Any]) -> str | None:
             kind, info = entry[0], entry[1]
             if kind == "execution_error":
                 if isinstance(info, dict):
-                    raw_node_id = info.get("node_id")
-                    node_id = (
-                        str(raw_node_id).strip()
-                        if isinstance(raw_node_id, (str, int)) and not isinstance(raw_node_id, bool)
-                        else ""
-                    )
-                    raw_node_type = info.get("node_type")
-                    node_type = raw_node_type.strip() if isinstance(raw_node_type, str) else ""
-                    raw_exc_type = info.get("exception_type")
-                    exc_type = raw_exc_type.strip() if isinstance(raw_exc_type, str) else ""
-                    raw_exc_msg = info.get("exception_message")
-                    exc_msg = raw_exc_msg.strip() if isinstance(raw_exc_msg, str) else ""
+                    node_id = _sanitize_diag_str(info.get("node_id"), 64)
+                    node_type = _sanitize_diag_str(info.get("node_type"), 80)
+                    exc_type = _sanitize_diag_str(info.get("exception_type"), 80)
+                    exc_msg = _sanitize_diag_str(info.get("exception_message"), 240)
 
                     header_parts: list[str] = []
                     if node_id and node_type:
@@ -1386,73 +1428,6 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
     return False
 
 
-def _has_non_empty_jpeg_scans(data: bytes) -> bool:
-    n = len(data)
-    if n < 16 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
-        return False
-    sof_markers = {
-        0xC0, 0xC1, 0xC2, 0xC3,
-        0xC5, 0xC6, 0xC7,
-        0xC9, 0xCA, 0xCB,
-        0xCD, 0xCE, 0xCF,
-    }
-    standalone_markers = {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7}
-    pos = 2
-    seen_sof = False
-    seen_sos = False
-    while pos < n:
-        if data[pos] != 0xFF:
-            return False
-        while pos < n and data[pos] == 0xFF:
-            pos += 1
-        if pos >= n:
-            return False
-        marker = data[pos]
-        pos += 1
-        if marker == 0xD9:
-            return seen_sof and seen_sos and pos == n
-        if marker == 0xD8 or marker == 0x00:
-            return False
-        if marker in standalone_markers:
-            continue
-        if pos + 2 > n:
-            return False
-        seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
-        if seg_len < 2 or pos + seg_len > n:
-            return False
-        if marker in sof_markers:
-            if seg_len < 8:
-                return False
-            height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
-            if width == 0 or height == 0:
-                return False
-            seen_sof = True
-        elif marker == 0xDA:
-            if not seen_sof or seg_len < 6:
-                return False
-            seen_sos = True
-            pos += seg_len
-            scan_start = pos
-            while pos < n:
-                if data[pos] == 0xFF:
-                    j = pos
-                    while j < n and data[j] == 0xFF:
-                        j += 1
-                    if j >= n:
-                        return False
-                    nxt = data[j]
-                    if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
-                        pos = j + 1
-                        continue
-                    break
-                pos += 1
-            if pos <= scan_start or pos >= n:
-                return False
-            continue
-        pos += seg_len
-    return False
-
-
 def _decode_with_pillow(data: bytes) -> bool:
     if _PILImage is None or _PILImageFile is None:
         return False
@@ -1462,8 +1437,12 @@ def _decode_with_pillow(data: bytes) -> bool:
         with warnings.catch_warnings():
             warnings.simplefilter("error", _PILImage.DecompressionBombWarning)
             with _PILImage.open(io.BytesIO(data)) as img:
+                if img.format not in ALLOWED_PILLOW_FORMATS:
+                    return False
                 img.verify()
             with _PILImage.open(io.BytesIO(data)) as img:
+                if img.format not in ALLOWED_PILLOW_FORMATS:
+                    return False
                 if img.format == "GIF" and not data.endswith(b"\x3b"):
                     return False
                 n_frames = getattr(img, "n_frames", 1)
@@ -1495,32 +1474,30 @@ def _is_valid_image_payload(data: bytes) -> bool:
         if _PILImage is not None:
             return _decode_with_pillow(data)
         return True
-    if data.startswith(b"\xff\xd8"):
-        if not _has_non_empty_jpeg_scans(data):
-            return False
     if _PILImage is not None:
         return _decode_with_pillow(data)
     return False
 
 
 def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: str) -> None:
+    safe_view = _sanitize_url_for_log(view_url)
     if not data:
-        raise ComfyError(f"ComfyUI /view returned an empty response body for {view_url}")
+        raise ComfyError(f"ComfyUI /view returned an empty response body for {safe_view}")
     expected_len = _parse_content_length(headers)
     if expected_len is not None and len(data) != expected_len:
         raise ComfyError(
-            f"ComfyUI /view returned truncated image for {view_url}: "
+            f"ComfyUI /view returned truncated image for {safe_view}: "
             f"expected {expected_len} bytes, received {len(data)}"
         )
     raw_ct = headers.get("content-type", "")
     media_type = raw_ct.split(";", 1)[0].strip().lower()
     if media_type and not (media_type.startswith("image/") or media_type == "application/octet-stream"):
         raise ComfyError(
-            f"ComfyUI /view returned non-image Content-Type {media_type!r} for {view_url}"
+            f"ComfyUI /view returned non-image Content-Type {media_type!r} for {safe_view}"
         )
     if not _is_valid_image_payload(data):
         raise ComfyError(
-            f"ComfyUI /view response did not contain complete valid image data for {view_url}"
+            f"ComfyUI /view response did not contain complete valid image data for {safe_view}"
         )
 
 

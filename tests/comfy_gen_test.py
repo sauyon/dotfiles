@@ -87,22 +87,21 @@ def make_2frame_apng(*, strip_frame2_zlib_trailer: bool = False) -> bytes:
     return PNG_HEADER + ihdr + actl + fctl0 + idat + fctl1 + fdat1 + iend
 
 
-def make_empty_scan_16x16_jpeg() -> bytes:
-    # Build a 16x16 JPEG with valid headers and SOS marker, but zero scan bytes before EOI.
+def make_1byte_scan_512x512_jpeg() -> bytes:
+    # Exact 512x512 JPEG reduced to 1 scan byte + EOI (0xFFD9), which libjpeg silently decodes.
     if COMFY_GEN._PILImage is not None:
         buf = io.BytesIO()
-        COMFY_GEN._PILImage.new("RGB", (16, 16), (12, 34, 56)).save(buf, format="JPEG")
+        COMFY_GEN._PILImage.new("RGB", (512, 512), (12, 34, 56)).save(buf, format="JPEG")
         raw = buf.getvalue()
         sos_pos = raw.find(b"\xff\xda")
         assert sos_pos != -1
         sos_len = struct.unpack(">H", raw[sos_pos + 2:sos_pos + 4])[0]
-        return raw[:sos_pos + 2 + sos_len] + b"\xff\xd9"
-    # Stdlib fallback: minimal 16x16 JPEG header + SOS + immediate EOI
-    sof0_body = struct.pack(">BHHBBBB", 8, 16, 16, 1, 1, 0x11, 0)
+        return raw[:sos_pos + 2 + sos_len] + b"\x00\xff\xd9"
+    sof0_body = struct.pack(">BHHBBBB", 8, 512, 512, 1, 1, 0x11, 0)
     sof0_seg = b"\xff\xc0" + struct.pack(">H", len(sof0_body) + 2) + sof0_body
     sos_body = bytes([1, 1, 0x00, 0, 63, 0])
     sos_seg = b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body
-    return b"\xff\xd8" + sof0_seg + sos_seg + b"\xff\xd9"
+    return b"\xff\xd8" + sof0_seg + sos_seg + b"\x00\xff\xd9"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMFY_GEN_BIN = Path(os.environ.get("COMFY_GEN_BIN", str(REPO_ROOT / "home/scripts/comfy-gen")))
@@ -144,6 +143,7 @@ class MockComfyState:
         self.prompt_delay: float = 0.0
         self.prompt_trickle: tuple[int, float] | None = None
         self.prompt_redirect: str | None = None
+        self.prompt_raw_body: bytes | None = None
         self.history_delay: float = 0.0
         self.view_trickle: tuple[int, float] | None = None
 
@@ -195,6 +195,17 @@ class MockComfyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             try:
                 self.wfile.write(body_bytes)
+            except OSError:
+                pass
+            return
+        if self.state.prompt_raw_body is not None:
+            raw = self.state.prompt_raw_body
+            self.send_response(self.state.prompt_status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            try:
+                self.wfile.write(raw)
             except OSError:
                 pass
             return
@@ -808,9 +819,9 @@ class ComfyGenTest(unittest.TestCase):
             (b"", "image/png", "empty", None),
             (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8", "non-image", None),
             (b"not valid image bytes", "image/png", "valid image", None),
-            # Degenerate 4-byte JPEG (SOI + EOI only, no SOF/SOS) and empty-scan 16x16 JPEG
+            # Degenerate 4-byte JPEG and 512x512 1-scan-byte + EOI truncated JPEG (libjpeg accepts it)
             (b"\xff\xd8\xff\xd9", "image/jpeg", "valid image", None),
-            (make_empty_scan_16x16_jpeg(), "image/jpeg", "valid image", None),
+            (make_1byte_scan_512x512_jpeg(), "image/jpeg", "valid image", None),
             # 2-frame APNG with missing zlib Adler-32 trailer on frame 2 (valid chunk CRC)
             (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
@@ -926,11 +937,12 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("maximum size limit", str(cm_stream.exception).lower())
         self.state.view_declared_lengths.clear()
 
-        # When Pillow is available (Nix-packaged comfy-gen), real JPEG/WebP/GIF/TIFF decode cleanly,
-        # truncated multi-frame GIF/TIFF are rejected, and single/cumulative pixel caps are enforced.
+        # When Pillow is available (Nix-packaged comfy-gen), allowlisted WebP/GIF decode cleanly,
+        # truncated multi-frame GIF & unsupported JPEG/TIFF are rejected, and single/cumulative
+        # pixel caps are enforced.
         if COMFY_GEN._PILImage is not None:
             for idx, (fmt, ctype) in enumerate(
-                [("JPEG", "image/jpeg"), ("WEBP", "image/webp"), ("GIF", "image/gif"), ("TIFF", "image/tiff")],
+                [("WEBP", "image/webp"), ("GIF", "image/gif")],
                 start=1,
             ):
                 img_bytes = make_pillow_image(fmt)
@@ -948,6 +960,8 @@ class ComfyGenTest(unittest.TestCase):
                 (full_gif2[:-5], "image/gif", "truncated 2-frame GIF body"),
                 (full_gif2[:-1], "image/gif", "truncated 2-frame GIF trailer"),
                 (full_tiff2[:-10], "image/tiff", "truncated 2-frame TIFF"),
+                (make_pillow_image("TIFF"), "image/tiff", "unsupported TIFF format"),
+                (make_pillow_image("JPEG"), "image/jpeg", "unsupported JPEG format"),
             ]:
                 self.state.history_poll_count = 0
                 self.state.view_files[("bad.png", "", "output")] = trunc_bytes
@@ -958,28 +972,24 @@ class ComfyGenTest(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), sentinel)
                 self.assertEqual(list(dest.parent.iterdir()), [dest])
 
-            for idx, (good_mf, ctype) in enumerate(
-                [(full_gif2, "image/gif"), (full_tiff2, "image/tiff")],
-                start=1,
-            ):
-                self.state.history_poll_count = 0
-                self.state.view_files[("bad.png", "", "output")] = good_mf
-                self.state.view_content_types[("bad.png", "", "output")] = ctype
-                out_mf = self.tmp_path / f"valid_mf_{idx}.img"
-                r_ok = self.run_cli(["--url", self.base_url, "-o", str(out_mf), "test"])
-                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-                self.assertEqual(out_mf.read_bytes(), good_mf)
+            self.state.history_poll_count = 0
+            self.state.view_files[("bad.png", "", "output")] = full_gif2
+            self.state.view_content_types[("bad.png", "", "output")] = "image/gif"
+            out_mf = self.tmp_path / "valid_mf_1.gif"
+            r_ok = self.run_cli(["--url", self.base_url, "-o", str(out_mf), "test"])
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(out_mf.read_bytes(), full_gif2)
 
             # Single-frame pixel cap (DecompressionBombWarning as error) and cumulative multi-frame cap
             buf_16 = io.BytesIO()
-            COMFY_GEN._PILImage.new("RGB", (16, 16), (1, 2, 3)).save(buf_16, format="JPEG")
-            jpeg_16x16 = buf_16.getvalue()
+            COMFY_GEN._PILImage.new("RGB", (16, 16), (1, 2, 3)).save(buf_16, format="PNG")
+            png_16x16 = buf_16.getvalue()
             buf_8 = io.BytesIO()
             COMFY_GEN._PILImage.new("RGB", (8, 8), (1, 2, 3)).save(buf_8, format="GIF")
             gif_8x8 = buf_8.getvalue()
             with mock.patch.object(COMFY_GEN, "MAX_IMAGE_PIXELS", 100):
                 # 16x16 = 256 > 100 -> rejected
-                self.assertFalse(COMFY_GEN._decode_with_pillow(jpeg_16x16))
+                self.assertFalse(COMFY_GEN._decode_with_pillow(png_16x16))
                 # 2-frame 8x8 = 64 + 64 = 128 > 100 cumulative -> rejected
                 self.assertFalse(COMFY_GEN._decode_with_pillow(full_gif2))
                 # 1-frame 8x8 = 64 <= 100 -> accepted
@@ -990,10 +1000,13 @@ class ComfyGenTest(unittest.TestCase):
             ("../secret.png", ""),
             ("sub/file.png", ""),
             ("/etc/passwd", ""),
+            ("ok\n.png", ""),
+            ("ok\r.png", ""),
             ("ok.png", "../../etc"),
             ("ok.png", "/etc"),
             ("ok.png", "a/../b"),
             ("ok.png", r"a\b"),
+            ("ok.png", "sub\x1b[31m"),
         ]
         for filename, subfolder in bad_pairs:
             pid = "pid-traversal"
@@ -1023,6 +1036,13 @@ class ComfyGenTest(unittest.TestCase):
 
         with self.assertRaises(COMFY_GEN.ComfyError):
             COMFY_GEN.resolve_safe_path(self.output_dir, "escape", "leak.png")
+
+        # Symlinked local output root directory itself must be refused cleanly
+        symlink_root = self.tmp_path / "symlink-output-root"
+        symlink_root.symlink_to(outside)
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm_root:
+            COMFY_GEN.resolve_safe_path(symlink_root, "", "leak.png")
+        self.assertIn("refusing", str(cm_root.exception).lower())
 
         # Symlink inside -o <dir> target must also be refused without touching outside file
         pid = "pid-dir-symlink"
@@ -1128,6 +1148,12 @@ class ComfyGenTest(unittest.TestCase):
         r_ws = self.run_cli(["--dry-run", "--url", "http://127.0.0.1:8188/bad path", "hi"])
         self.assertEqual(r_ws.returncode, 2)
         self.assertIn("whitespace", r_ws.stderr.lower())
+
+        # Non-ASCII URL path must fail cleanly with exit 2 (no UnicodeEncodeError traceback)
+        r_non_ascii = self.run_cli(["--url", "http://127.0.0.1:8188/caf\u00e9", "hi"])
+        self.assertEqual(r_non_ascii.returncode, 2)
+        self.assertIn("non-ascii", r_non_ascii.stderr.lower())
+        self.assertNotIn("traceback", r_non_ascii.stderr.lower())
 
         # Log sanitizer must strip credentials/query/fragment even if given an unvalidated URL
         self.assertEqual(
@@ -1238,26 +1264,44 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r_nowait.stdout.strip(), pid_partial)
         self.assertIn("warning", r_nowait.stderr.lower())
         self.assertIn("CLIPLoader", r_nowait.stderr)
-        self.assertIn("unused.safetensors", r_nowait.stderr)
+        self.assertIn("Missing file", r_nowait.stderr)
 
         r_wait = self.run_cli(["--url", self.base_url, "test"])
         self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
         self.assertEqual(r_wait.stdout.strip(), str(partial_file.resolve()))
         self.assertIn("warning", r_wait.stderr.lower())
 
-        # HTTP 200 with node_errors and NO prompt_id must fail immediately
+        # prompt_id containing control characters / newlines must be rejected
+        self.state.prompt_response = {"prompt_id": "pid-bad\nINJECTED", "number": 1, "node_errors": {}}
+        r_bad_pid = self.run_cli(["--url", self.base_url, "--no-wait", "test"])
+        self.assertNotEqual(r_bad_pid.returncode, 0)
+        self.assertIn("prompt_id", r_bad_pid.stderr.lower())
+        self.assertNotIn("INJECTED", r_bad_pid.stderr)
+
+        # HTTP 200 with node_errors and NO prompt_id must fail immediately without leaking non-allowlisted fields
         self.state.prompt_response = {
+            "secret_blob": "SENTINEL_PROMPT_SECRET",
             "node_errors": {
                 "2": {
                     "class_type": "CLIPLoader",
-                    "errors": [{"message": "Missing file", "details": "bad.safetensors"}],
+                    "errors": [
+                        {
+                            "type": "missing_file",
+                            "message": "Missing file",
+                            "details": "SENTINEL_DETAILS_SECRET",
+                            "extra_info": {"received_value": "SENTINEL_EXTRA_INFO_SECRET"},
+                        }
+                    ],
                 }
-            }
+            },
         }
         r_missing_pid = self.run_cli(["--url", self.base_url, "test"])
         self.assertNotEqual(r_missing_pid.returncode, 0)
         self.assertIn("CLIPLoader", r_missing_pid.stderr)
-        self.assertIn("bad.safetensors", r_missing_pid.stderr)
+        self.assertIn("Missing file", r_missing_pid.stderr)
+        self.assertNotIn("SENTINEL_PROMPT_SECRET", r_missing_pid.stderr)
+        self.assertNotIn("SENTINEL_DETAILS_SECRET", r_missing_pid.stderr)
+        self.assertNotIn("SENTINEL_EXTRA_INFO_SECRET", r_missing_pid.stderr)
 
         pid = "pid-interrupted"
         self.state.history_poll_count = 0
@@ -1293,7 +1337,8 @@ class ComfyGenTest(unittest.TestCase):
             "error": {
                 "type": "prompt_outputs_failed_validation",
                 "message": "Prompt outputs failed validation",
-                "details": "",
+                "details": "SENTINEL_ERR_DETAILS",
+                "extra_info": {"token": "SENTINEL_ERR_EXTRA"},
             },
             "node_errors": {
                 "1": {
@@ -1302,7 +1347,8 @@ class ComfyGenTest(unittest.TestCase):
                         {
                             "type": "value_not_in_list",
                             "message": "Value not in list",
-                            "details": "unet_name: 'missing.safetensors'",
+                            "details": "SENTINEL_NODE_DETAILS",
+                            "extra_info": {"received_value": "SENTINEL_NODE_EXTRA"},
                         }
                     ],
                 }
@@ -1312,7 +1358,21 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("HTTP 400", res.stderr)
         self.assertIn("UNETLoader", res.stderr)
-        self.assertIn("missing.safetensors", res.stderr)
+        self.assertIn("Value not in list", res.stderr)
+        self.assertNotIn("SENTINEL_ERR_DETAILS", res.stderr)
+        self.assertNotIn("SENTINEL_ERR_EXTRA", res.stderr)
+        self.assertNotIn("SENTINEL_NODE_DETAILS", res.stderr)
+        self.assertNotIn("SENTINEL_NODE_EXTRA", res.stderr)
+
+        # Raw non-JSON HTTP 400 and HTTP 500 error bodies must NEVER be echoed to stderr
+        for status_code in (400, 500):
+            self.state.prompt_status = status_code
+            self.state.prompt_raw_body = b"<html>Internal secret: SENTINEL_RAW_HTTP_BODY</html>"
+            r_raw = self.run_cli(["--url", self.base_url, "test"])
+            self.assertNotEqual(r_raw.returncode, 0)
+            self.assertIn(f"HTTP {status_code}", r_raw.stderr)
+            self.assertNotIn("SENTINEL_RAW_HTTP_BODY", r_raw.stderr)
+        self.state.prompt_raw_body = None
 
     def test_execution_error_in_history_fails_immediately(self) -> None:
         pid = "pid-exec-err"

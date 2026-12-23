@@ -118,6 +118,21 @@ def make_nonconsecutive_idat_png() -> bytes:
     return PNG_HEADER + ihdr + idat1 + text_chunk + idat2 + iend
 
 
+def make_nonalpha_chunk_png() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    bad_chunk = _png_chunk(b"a123", b"x")
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + bad_chunk + idat + iend
+
+
+def make_simple_webp_with_trailing_alph(static_webp: bytes) -> bytes:
+    assert static_webp[:4] == b"RIFF" and static_webp[8:12] == b"WEBP"
+    trailing_alph = b"ALPH" + struct.pack("<I", 2) + b"\x00\x00"
+    combined = static_webp + trailing_alph
+    return b"RIFF" + struct.pack("<I", len(combined) - 8) + combined[8:]
+
+
 def make_duplicate_vp8_webp(static_webp: bytes) -> bytes:
     # Duplicate the VP8 / VP8L chunk inside a valid still WebP and adjust the RIFF size header.
     assert static_webp[:4] == b"RIFF" and static_webp[8:12] == b"WEBP"
@@ -527,6 +542,13 @@ class ComfyGenTest(unittest.TestCase):
             self.assertEqual(res.returncode, 2, f"args={args} stdout={res.stdout} stderr={res.stderr}")
             self.assertIn(expected, res.stderr)
 
+        # --size must never echo user input / credentials in stderr
+        r_size_secret = self.run_cli(["--dry-run", "--size", "http://user:SIZE_SECRET@localhost/", "hi"])
+        self.assertEqual(r_size_secret.returncode, 2)
+        self.assertIn("invalid --size: expected WxH", r_size_secret.stderr)
+        self.assertNotIn("SIZE_SECRET", r_size_secret.stderr)
+        self.assertNotIn("localhost", r_size_secret.stderr)
+
     def test_no_wait_plain_and_json(self) -> None:
         self.state.prompt_response = {"prompt_id": "pid-nowait-99", "number": 1, "node_errors": {}}
         res = self.run_cli(["--url", self.base_url, "--no-wait", "--seed", "777", "quick test"])
@@ -657,16 +679,18 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(data["images"], [str(expected_file.resolve())])
         self.assertEqual(len(self.state.history_requests), 3)
 
-        # Non-ASCII digit node ID like "²" must not crash _node_sort_key / extract_output_images
+        # Non-ASCII digit node ID ("²") and 5000-digit numeric key must not crash _node_sort_key
+        huge_key = "9" * 5000
         imgs = COMFY_GEN.extract_output_images(
             {
                 "outputs": {
                     "\u00b2": {"images": [{"filename": "sup.png", "subfolder": "", "type": "output"}]},
+                    huge_key: {"images": [{"filename": "huge.png", "subfolder": "", "type": "output"}]},
                     "9": {"images": [{"filename": "nine.png", "subfolder": "", "type": "output"}]},
                 }
             }
         )
-        self.assertEqual([img["filename"] for img in imgs], ["nine.png", "sup.png"])
+        self.assertEqual([img["filename"] for img in imgs], ["nine.png", "huge.png", "sup.png"])
 
     def test_output_single_file_directory_and_batch_via_view(self) -> None:
         pid = "pid-view-1"
@@ -907,11 +931,12 @@ class ComfyGenTest(unittest.TestCase):
             (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
             (make_orphan_fctl_png(), "image/png", "valid image", None),
             (make_unknown_critical_chunk_png(), "image/png", "valid image", None),
-            # Strict PNG PLTE and consecutive IDAT rules
+            # Strict PNG PLTE, consecutive IDAT, and ASCII-letter chunk type rules
             (make_grayscale_png_with_plte(), "image/png", "valid image", None),
             (make_indexed_png(0, plte_entries=1, plte_after_idat=True), "image/png", "valid image", None),
             (make_indexed_png(255, plte_entries=1), "image/png", "valid image", None),
             (make_nonconsecutive_idat_png(), "image/png", "valid image", None),
+            (make_nonalpha_chunk_png(), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -971,11 +996,20 @@ class ComfyGenTest(unittest.TestCase):
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_grayscale_png_with_plte()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_indexed_png(255, plte_entries=1)))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonconsecutive_idat_png()))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonalpha_chunk_png()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(width_only_tiff))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(fake_avif))
+
+        # Simple WebP single-chunk rule: synthetic VP8 + trailing 2-byte ALPH must be rejected
+        synth_vp8 = b"VP8 " + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
+        synth_simple = b"RIFF" + struct.pack("<I", 4 + len(synth_vp8)) + b"WEBP" + synth_vp8
+        self.assertTrue(COMFY_GEN._is_valid_webp_riff_structure(synth_simple))
+        self.assertFalse(
+            COMFY_GEN._is_valid_webp_riff_structure(make_simple_webp_with_trailing_alph(synth_simple))
+        )
 
         # http.client.IncompleteRead is handled cleanly as ComfyError without touching dest
         fake_opener = mock.Mock()
@@ -1052,8 +1086,10 @@ class ComfyGenTest(unittest.TestCase):
             full_gif2 = make_pillow_multiframe_image("GIF")
             full_tiff2 = make_pillow_multiframe_image("TIFF")
             dup_vp8_webp = make_duplicate_vp8_webp(static_webp)
+            trailing_alph_webp = make_simple_webp_with_trailing_alph(static_webp)
             for bad_bytes, ctype, label in [
                 (dup_vp8_webp, "image/webp", "still WebP with duplicate VP8/VP8L chunk"),
+                (trailing_alph_webp, "image/webp", "simple WebP with trailing 2-byte ALPH chunk"),
                 (full_webp2[:-5], "image/webp", "truncated 2-frame WebP"),
                 (full_webp2[:-1], "image/webp", "1-byte truncated 2-frame WebP"),
                 (full_gif2, "image/gif", "unsupported GIF format"),
@@ -1530,6 +1566,9 @@ class ComfyGenTest(unittest.TestCase):
                 "message": (
                     "boom\x9b31m via http://alice:supersecret@host:8188/p?token=querysecret#f "
                     "http://[::1]/?token=IPV6_SECRET http://u:p;SEMI_SECRET@host/ "
+                    "http://user:\x1b[31mANSI_URL_SECRET@host/ "
+                    "http://user:\x1b]0;title\x07OSC_URL_SECRET@host/ "
+                    "Bearer tok\x1b[31mANSI_BEARER_SECRET Basic \x1b[31mANSI_BASIC_SECRET "
                     "Bearer SECRET_BEARER_XYZ Basic c2VjcmV0"
                 ),
             },
@@ -1538,12 +1577,19 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotEqual(r_ctrl_err.returncode, 0)
         self.assertNotIn("\x1b", r_ctrl_err.stderr)
         self.assertNotIn("\x9b", r_ctrl_err.stderr)
-        self.assertNotIn("supersecret", r_ctrl_err.stderr)
-        self.assertNotIn("querysecret", r_ctrl_err.stderr)
-        self.assertNotIn("IPV6_SECRET", r_ctrl_err.stderr)
-        self.assertNotIn("SEMI_SECRET", r_ctrl_err.stderr)
-        self.assertNotIn("SECRET_BEARER_XYZ", r_ctrl_err.stderr)
-        self.assertNotIn("c2VjcmV0", r_ctrl_err.stderr)
+        for leak in (
+            "supersecret",
+            "querysecret",
+            "IPV6_SECRET",
+            "SEMI_SECRET",
+            "ANSI_URL_SECRET",
+            "OSC_URL_SECRET",
+            "ANSI_BEARER_SECRET",
+            "ANSI_BASIC_SECRET",
+            "SECRET_BEARER_XYZ",
+            "c2VjcmV0",
+        ):
+            self.assertNotIn(leak, r_ctrl_err.stderr)
         self.assertIn("<redacted-url>", r_ctrl_err.stderr)
         self.assertIn("<redacted-auth>", r_ctrl_err.stderr)
 
@@ -1892,6 +1938,68 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("timed out", str(cm_late.exception).lower())
         self.assertEqual(late_dest.read_bytes(), b"SENTINEL-KEEP")
         self.assertEqual(list(late_dir.iterdir()), [late_dest])
+
+        # 10) Fake-clock test: time advancing past deadline during temp write or os.link
+        # retry must abort cleanly without replacing/publishing and clean up temp files.
+        clk_dir = self.tmp_path / "clock-publish"
+        clk_dir.mkdir()
+        clk_dest = clk_dir / "target.png"
+        clk_dest.write_bytes(b"SENTINEL-CLOCK")
+        clk_fd = COMFY_GEN._mkdir_and_open_dir_fd(clk_dir)
+        try:
+            now = [100.0]
+
+            def fake_mono() -> float:
+                return now[0]
+
+            real_create_tmp = COMFY_GEN._create_temp_in_dir_fd
+
+            def slow_create_tmp(dir_fd: int, prefix: str, data: bytes) -> str:
+                tmp_name = real_create_tmp(dir_fd, prefix, data)
+                now[0] = 200.0
+                return tmp_name
+
+            with (
+                mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=fake_mono),
+                mock.patch.object(COMFY_GEN, "_create_temp_in_dir_fd", side_effect=slow_create_tmp),
+            ):
+                with self.assertRaises(COMFY_GEN.ComfyError) as cm_rep:
+                    COMFY_GEN._replace_in_dir(
+                        clk_fd, clk_dir, clk_dest.name, make_png(b"LATE"), deadline=150.0
+                    )
+                self.assertIn("timed out", str(cm_rep.exception).lower())
+                self.assertEqual(clk_dest.read_bytes(), b"SENTINEL-CLOCK")
+                self.assertEqual(list(clk_dir.iterdir()), [clk_dest])
+
+                now[0] = 100.0
+                with self.assertRaises(COMFY_GEN.ComfyError) as cm_pub:
+                    COMFY_GEN._publish_no_clobber_in_dir(
+                        clk_fd, clk_dir, "new.png", make_png(b"LATE"), deadline=150.0
+                    )
+                self.assertIn("timed out", str(cm_pub.exception).lower())
+                self.assertEqual(list(clk_dir.iterdir()), [clk_dest])
+
+            # Advance clock during os.link FileExistsError collision retry
+            now[0] = 100.0
+            real_link = os.link
+
+            def colliding_link(src: str, dst: str, **kwargs: Any) -> None:
+                now[0] = 200.0
+                raise FileExistsError(dst)
+
+            with (
+                mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=fake_mono),
+                mock.patch.object(COMFY_GEN.os, "link", side_effect=colliding_link),
+            ):
+                with self.assertRaises(COMFY_GEN.ComfyError) as cm_retry:
+                    COMFY_GEN._publish_no_clobber_in_dir(
+                        clk_fd, clk_dir, "retry.png", make_png(b"LATE"), deadline=150.0
+                    )
+                self.assertIn("timed out", str(cm_retry.exception).lower())
+                self.assertEqual(list(clk_dir.iterdir()), [clk_dest])
+            _ = real_link
+        finally:
+            os.close(clk_fd)
 
 
 if __name__ == "__main__":

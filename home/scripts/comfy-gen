@@ -59,7 +59,8 @@ MAX_EPRINT_LEN = 2048
 ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP"})
 MAX_SEED = (1 << 53) - 1
 _URL_TOKEN_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,15})?://\S+")
-_AUTH_HEADER_RE = re.compile(r"(?i)\b(?:Bearer|Basic)\s+\S+")
+_AUTH_HEADER_RE = re.compile(r"(?i)(?:Bearer|Basic)\s+\S+")
+_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
@@ -96,11 +97,18 @@ def _has_control_chars(value: str) -> bool:
 
 
 def _strip_terminal_controls(text: str) -> str:
-    text = _ANSI_CSI_RE.sub(" ", text)
-    return "".join(
-        " " if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) else ch
-        for ch in text
-    )
+    text = _ANSI_OSC_RE.sub("", text)
+    text = _ANSI_CSI_RE.sub("", text)
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch in "\t\r\n\v\f":
+            out.append(" ")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _redact_secrets(text: str) -> str:
@@ -272,7 +280,7 @@ def parse_size(size_str: str) -> tuple[int, int]:
     match = SIZE_RE.match(size_str)
     if not match:
         raise ComfyError(
-            f"invalid --size {size_str!r}: expected WxH (e.g. 1024x1024 or 832x1216)",
+            "invalid --size: expected WxH (e.g. 1024x1024 or 832x1216)",
             exit_code=2,
         )
     return int(match.group(1)), int(match.group(2))
@@ -1236,7 +1244,7 @@ def extract_execution_error(status: dict[str, Any]) -> str | None:
 
 
 def _node_sort_key(node_id: str) -> tuple[int, Any]:
-    if node_id.isascii() and node_id.isdigit():
+    if len(node_id) <= 18 and node_id.isascii() and node_id.isdigit():
         return (0, int(node_id))
     return (1, node_id)
 
@@ -1522,6 +1530,8 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
         crc_actual = zlib.crc32(data[pos + 4:pos + 8 + chunk_len]) & 0xFFFFFFFF
         if crc_actual != crc_expected:
             return False, None
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in chunk_type):
+            return False, None
         if chunk_type in apng_chunks:
             return False, None
         if (chunk_type[0] & 0x20) == 0 and chunk_type not in known_critical:
@@ -1629,6 +1639,7 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
         return False
 
     pos = 12
+    total_chunks = 0
     vp8x_count = 0
     vp8x_flags = 0
     vp8_count = 0
@@ -1641,6 +1652,7 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
     while pos < len(data):
         if pos + 8 > len(data):
             return False
+        total_chunks += 1
         fourcc = data[pos:pos + 4]
         chunk_size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
         payload_start = pos + 8
@@ -1706,18 +1718,24 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
 
     if pos != len(data):
         return False
-    is_animated = bool(vp8x_count == 1 and (vp8x_flags & 0x02))
+    if vp8x_count == 0:
+        return total_chunks == 1 and (vp8_count + vp8l_count) == 1
+    is_animated = bool(vp8x_flags & 0x02)
+    has_alpha_flag = bool(vp8x_flags & 0x10)
     if anim_count > 0 or anmf_count > 0 or is_animated:
         return (
-            vp8x_count == 1
-            and is_animated
+            is_animated
             and anim_count == 1
             and anmf_count >= 1
             and vp8_count == 0
             and vp8l_count == 0
             and alph_count == 0
         )
-    return (vp8_count + vp8l_count) == 1 and alph_count <= 1
+    if (vp8_count + vp8l_count) != 1:
+        return False
+    if alph_count > 0:
+        return alph_count == 1 and has_alpha_flag
+    return True
 
 
 def _is_valid_image_payload(data: bytes) -> bool:
@@ -1839,10 +1857,21 @@ def _check_not_symlink_in_dir(dir_fd: int, dir_path: Path, name: str) -> None:
         raise ComfyError(f"refusing symlink output path {dir_path / name}")
 
 
-def _replace_in_dir(dir_fd: int, dir_path: Path, name: str, data: bytes) -> None:
+def _replace_in_dir(
+    dir_fd: int,
+    dir_path: Path,
+    name: str,
+    data: bytes,
+    *,
+    deadline: float | None = None,
+) -> None:
     _check_not_symlink_in_dir(dir_fd, dir_path, name)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ComfyError("timed out while writing image output")
     tmp_name = _create_temp_in_dir_fd(dir_fd, name, data)
     try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ComfyError("timed out while writing image output")
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
         try:
@@ -1859,6 +1888,7 @@ def _publish_no_clobber_in_dir(
     data: bytes,
     *,
     start_counter: int | None = None,
+    deadline: float | None = None,
 ) -> Path:
     safe_name, _ = validate_output_components(base_name, "")
     parsed_name = Path(safe_name)
@@ -1866,6 +1896,8 @@ def _publish_no_clobber_in_dir(
 
     initial_name = safe_name if start_counter is None else f"{stem}_{start_counter}{suffix}"
     _check_not_symlink_in_dir(dir_fd, dir_path, initial_name)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ComfyError("timed out while writing image output")
 
     tmp_name = _create_temp_in_dir_fd(dir_fd, safe_name, data)
     try:
@@ -1873,6 +1905,8 @@ def _publish_no_clobber_in_dir(
         counter = 2 if start_counter is None else start_counter
         idx = 0
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ComfyError("timed out while writing image output")
             if idx < len(candidates):
                 cand = candidates[idx]
                 idx += 1
@@ -1952,10 +1986,11 @@ def download_images(
                         safe_name,
                         payload,
                         start_counter=None,
+                        deadline=deadline,
                     )
                     saved_paths.append(str(saved.resolve()))
                 elif len(images) == 1:
-                    _replace_in_dir(dir_fd, parent_dir, target.name, payload)
+                    _replace_in_dir(dir_fd, parent_dir, target.name, payload, deadline=deadline)
                     saved_paths.append(str(target))
                 else:
                     saved = _publish_no_clobber_in_dir(
@@ -1964,6 +1999,7 @@ def download_images(
                         target.name,
                         payload,
                         start_counter=idx,
+                        deadline=deadline,
                     )
                     saved_paths.append(str(saved))
             except OSError as exc:
@@ -2351,7 +2387,7 @@ def main() -> None:
     try:
         sys.exit(run())
     except ComfyError as exc:
-        eprint(f"comfy-gen: error: {exc}")
+        eprint(f"comfy-gen: error: {_sanitize_diag_str(str(exc), max_len=1000)}")
         sys.exit(exc.exit_code)
     except KeyboardInterrupt:
         eprint("comfy-gen: interrupted")

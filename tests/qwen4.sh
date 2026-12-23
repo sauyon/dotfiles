@@ -188,6 +188,20 @@ else
   bad "qwen4-server.service missing Nix Mesa Vulkan environment variables: $(jq -c '.env' <<<"$qwen_json")"
 fi
 
+# Probe and decode a 2x2 lossless WebP using only the service's PATH.
+service_path=$(jq -r '[.env[] | select(startswith("PATH="))] | last // "" | ltrimstr("PATH=")' <<<"$qwen_json")
+ffmpeg_out=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.fujiwara.pkgs.ffmpeg-headless.bin")
+printf '%s' 'UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ9Y/+ByKi/wEA' | base64 -d > "$tmp_dir/test.webp"
+if [[ "$ffmpeg_out" == /nix/store/* ]] \
+  && [ "$(PATH="$service_path" command -v ffprobe)" = "$ffmpeg_out/bin/ffprobe" ] \
+  && [ "$(PATH="$service_path" command -v ffmpeg)" = "$ffmpeg_out/bin/ffmpeg" ] \
+  && [ "$(PATH="$service_path" ffprobe -v error -show_entries stream=codec_name,width,height -of csv=p=0 -i pipe:0 < "$tmp_dir/test.webp")" = "webp,2,2" ] \
+  && PATH="$service_path" ffmpeg -v error -xerror -i pipe:0 -f null - < "$tmp_dir/test.webp"; then
+  ok "qwen4-server.service PATH provides Nix ffprobe and ffmpeg with WebP support"
+else
+  bad "qwen4-server.service failed to probe or decode WebP with PATH=$service_path"
+fi
+
 exec_start=$(jq -r '.execStart | if type == "array" then join("\n") else . end' <<<"$qwen_json")
 flags_ok=1
 for frag in \

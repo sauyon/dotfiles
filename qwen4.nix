@@ -214,6 +214,8 @@ in
       Type = "simple";
       Slice = "app-qwen4.slice";
       Environment = [
+        # mtmd launches ffprobe and ffmpeg by name for WebP and video inputs.
+        "PATH=${lib.makeBinPath [ pkgs.ffmpeg-headless ]}:/run/current-system/sw/bin"
         "VK_DRIVER_FILES=${mesaVulkanIcd}"
         "VK_IMPLICIT_LAYER_PATH=${mesaVulkanImplicitLayerDir}"
       ];

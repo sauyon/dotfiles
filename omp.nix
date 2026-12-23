@@ -61,7 +61,8 @@ let
     # fujiwara via llama.cpp Vulkan behind cloudflared at ai.ko.ag.
     #
     # Probed 2026-12-07 against llama-server b13042:
-    #   - contextWindow = 65536 (n_ctx_slot = 65536 across --parallel 5).
+    #   - contextWindow = 262144 (n_ctx_slot = 262144; qwen4.nix serves -c 262144
+    #     with --parallel 1).
     #   - OpenRouter `reasoning: {effort}` and top-level `enable_thinking: false`
     #     are ignored by Qwen4's chat template on llama-server; top-level
     #     `reasoning_effort` (`thinkingFormat = "openai"`) toggles thinking off
@@ -75,7 +76,7 @@ let
       models = [
         {
           id = "qwen4-35b-a3b-uncensored";
-          contextWindow = 65536;
+          contextWindow = 262144;
           reasoning = true;
           input = [ "text" "image" ];
           compat = {

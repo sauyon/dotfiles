@@ -197,8 +197,8 @@ for frag in \
   "-fa on" \
   "--load-mode mmap" \
   "--lazy-mode on" \
-  "-c 327680" \
-  "--parallel 5" \
+  "-c 262144" \
+  "--parallel 1" \
   "--cache-type-k q8_0" \
   "--cache-type-v q8_0" \
   "--jinja" \

@@ -2,6 +2,7 @@
 """Declarative CLI wrapper for submitting image generation jobs to ComfyUI."""
 
 import argparse
+import http
 import http.client
 import io
 import json
@@ -83,12 +84,19 @@ class ComfyError(Exception):
         self.exit_code = exit_code
 
 
-def eprint(message: str) -> None:
-    print(message, file=sys.stderr, flush=True)
-
-
 def _has_control_chars(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _strip_terminal_controls(text: str) -> str:
+    return "".join(
+        " " if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) else ch
+        for ch in text
+    )
+
+
+def eprint(message: str) -> None:
+    print(_strip_terminal_controls(message), file=sys.stderr, flush=True)
 
 
 def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
@@ -98,10 +106,23 @@ def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
         return str(val)
     if not isinstance(val, str):
         return ""
-    cleaned = "".join(" " if (ord(ch) < 0x20 or ord(ch) == 0x7F) else ch for ch in val).strip()
+    cleaned = _strip_terminal_controls(val).strip()
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "..."
     return cleaned
+
+
+def _canonical_http_status(code: int) -> str:
+    try:
+        return f"{code} {http.HTTPStatus(code).phrase}"
+    except ValueError:
+        return str(code)
+
+
+def _sanitize_os_error(exc: Any) -> str:
+    if isinstance(exc, OSError):
+        return _sanitize_diag_str(exc.strerror or type(exc).__name__, 160) or "OS error"
+    return _sanitize_diag_str(type(exc).__name__, 80) or "connection error"
 
 
 def _sanitize_url_for_log(url: str) -> str:
@@ -275,16 +296,48 @@ def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]
     return filename, sub
 
 
+def _open_existing_dir_no_symlinks(dir_path: Path) -> int | None:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    parts = dir_path.parts
+    if dir_path.is_absolute():
+        root = dir_path.anchor or "/"
+        try:
+            cur_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise ComfyError(f"failed to open root directory {root}: {_sanitize_os_error(exc)}") from exc
+        rel_parts = [p for p in parts[1:] if p not in ("", ".")]
+    else:
+        try:
+            cur_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+        except OSError as exc:
+            raise ComfyError(f"failed to open current directory: {_sanitize_os_error(exc)}") from exc
+        rel_parts = [p for p in parts if p not in ("", ".")]
+
+    try:
+        for part in rel_parts:
+            if part == "..":
+                next_fd = os.open("..", os.O_RDONLY | os.O_DIRECTORY, dir_fd=cur_fd)
+            else:
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except FileNotFoundError:
+                    os.close(cur_fd)
+                    return None
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except OSError as exc:
+        os.close(cur_fd)
+        raise ComfyError(
+            f"refusing or unable to open output directory {dir_path}: {_sanitize_os_error(exc)}"
+        ) from exc
+
+
 def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
     safe_name, safe_sub = validate_output_components(filename, subfolder)
-    if base_dir.is_symlink():
-        raise ComfyError(f"refusing symlink output directory {base_dir}")
-    if base_dir.exists():
+    cur_fd = _open_existing_dir_no_symlinks(base_dir)
+    if cur_fd is not None:
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            cur_fd = os.open(str(base_dir), dir_flags)
-        except OSError as exc:
-            raise ComfyError(f"refusing or unable to open output directory {base_dir}: {exc}") from exc
         try:
             sub_exists = True
             if safe_sub:
@@ -296,7 +349,7 @@ def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
                         break
                     except OSError as exc:
                         raise ComfyError(
-                            f"refusing unsafe subfolder component {part!r} under {base_dir}: {exc}"
+                            f"refusing unsafe subfolder component under {base_dir}: {_sanitize_os_error(exc)}"
                         ) from exc
                     os.close(cur_fd)
                     cur_fd = next_fd
@@ -306,29 +359,21 @@ def resolve_safe_path(base_dir: Path, subfolder: str, filename: str) -> Path:
                 except FileNotFoundError:
                     st = None
                 if st is not None and stat.S_ISLNK(st.st_mode):
-                    raise ComfyError(
-                        f"refusing symlink output path inside {base_dir}: subfolder={subfolder!r}, filename={filename!r}"
-                    )
+                    raise ComfyError(f"refusing symlink output path inside {base_dir}")
         finally:
             os.close(cur_fd)
 
     base_real = os.path.realpath(base_dir)
     candidate = Path(base_real) / safe_sub / safe_name if safe_sub else Path(base_real) / safe_name
     if candidate.is_symlink():
-        raise ComfyError(
-            f"refusing symlink output path inside {base_dir}: subfolder={subfolder!r}, filename={filename!r}"
-        )
+        raise ComfyError(f"refusing symlink output path inside {base_dir}")
     candidate_real = os.path.realpath(candidate)
     try:
         Path(candidate_real).relative_to(Path(base_real))
     except ValueError as exc:
-        raise ComfyError(
-            f"refusing output path escaping {base_dir}: subfolder={subfolder!r}, filename={filename!r}"
-        ) from exc
+        raise ComfyError(f"refusing output path escaping {base_dir}") from exc
     if candidate_real == base_real:
-        raise ComfyError(
-            f"refusing output path equal to base directory {base_dir}: filename={filename!r}"
-        )
+        raise ComfyError(f"refusing output path equal to base directory {base_dir}")
     return Path(candidate_real)
 
 
@@ -908,11 +953,11 @@ def _parse_content_length(headers: Any) -> int | None:
     parsed_values: set[int] = set()
     for raw in values:
         text = str(raw).strip()
-        if not re.fullmatch(r"\d+", text):
-            raise ComfyError(f"invalid Content-Length header from ComfyUI: {raw!r}")
+        if not text or len(text) > 20 or not text.isascii() or not text.isdigit():
+            raise ComfyError("invalid Content-Length header from ComfyUI")
         parsed_values.add(int(text))
     if len(parsed_values) != 1:
-        raise ComfyError(f"conflicting Content-Length headers from ComfyUI: {values!r}")
+        raise ComfyError("conflicting Content-Length headers from ComfyUI")
     return next(iter(parsed_values))
 
 
@@ -997,8 +1042,7 @@ def http_request(
                 detail = ""
             else:
                 detail = format_comfy_api_errors(parsed)
-        reason = _sanitize_diag_str(getattr(exc, "reason", ""), 80)
-        status_label = f"{exc.code} {reason}".strip()
+        status_label = _canonical_http_status(exc.code)
         msg = f"ComfyUI HTTP {status_label} on {method} {safe_url}"
         if 300 <= exc.code < 400:
             msg += ": HTTP redirects are not allowed"
@@ -1007,11 +1051,11 @@ def http_request(
         raise ComfyError(msg) from exc
     except http.client.IncompleteRead as exc:
         raise ComfyError(
-            f"incomplete HTTP response from ComfyUI on {method} {safe_url}: {exc}"
+            f"incomplete HTTP response from ComfyUI on {method} {safe_url}"
         ) from exc
     except http.client.HTTPException as exc:
         raise ComfyError(
-            f"HTTP protocol error from ComfyUI on {method} {safe_url}: {exc}"
+            f"HTTP protocol error from ComfyUI on {method} {safe_url} ({type(exc).__name__})"
         ) from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
@@ -1020,7 +1064,7 @@ def http_request(
         if base_url and is_local_url(base_url):
             hint = " (hint: check 'systemctl --user status comfyui.service')"
         raise ComfyError(
-            f"could not connect to ComfyUI at {safe_base}: {exc.reason}{hint}"
+            f"could not connect to ComfyUI at {safe_base}: {_sanitize_os_error(exc.reason)}{hint}"
         ) from exc
     except TimeoutError:
         raise
@@ -1029,7 +1073,7 @@ def http_request(
         if base_url and is_local_url(base_url):
             hint = " (hint: check 'systemctl --user status comfyui.service')"
         raise ComfyError(
-            f"network error talking to ComfyUI at {safe_base}: {exc}{hint}"
+            f"network error talking to ComfyUI at {safe_base}: {_sanitize_os_error(exc)}{hint}"
         ) from exc
 
 
@@ -1352,6 +1396,8 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
             if spec is None or bit_depth not in spec[1]:
                 return False
             seen_ihdr = True
+        elif chunk_type == b"IHDR":
+            return False
         elif chunk_type == b"PLTE":
             if chunk_len == 0 or chunk_len % 3 != 0:
                 return False
@@ -1465,6 +1511,65 @@ def _decode_with_pillow(data: bytes) -> bool:
         return False
 
 
+def _is_complete_gif_stdlib(data: bytes) -> bool:
+    n = len(data)
+    if n < 14 or not data.startswith((b"GIF87a", b"GIF89a")) or data[-1] != 0x3B:
+        return False
+    width, height = struct.unpack("<HH", data[6:10])
+    if width == 0 or height == 0:
+        return False
+    packed = data[10]
+    pos = 13
+    if packed & 0x80:
+        gct_size = 3 * (1 << ((packed & 0x07) + 1))
+        pos += gct_size
+    if pos >= n:
+        return False
+
+    def _skip_subblocks(idx: int) -> int:
+        while idx < n:
+            sub_len = data[idx]
+            idx += 1
+            if sub_len == 0:
+                return idx
+            idx += sub_len
+            if idx > n:
+                return -1
+        return -1
+
+    seen_image = False
+    while pos < n:
+        introducer = data[pos]
+        pos += 1
+        if introducer == 0x3B:
+            return seen_image and pos == n
+        if introducer == 0x2C:
+            if pos + 9 > n:
+                return False
+            img_packed = data[pos + 8]
+            pos += 9
+            if img_packed & 0x80:
+                lct_size = 3 * (1 << ((img_packed & 0x07) + 1))
+                pos += lct_size
+            if pos >= n:
+                return False
+            pos += 1  # LZW minimum code size
+            pos = _skip_subblocks(pos)
+            if pos < 0:
+                return False
+            seen_image = True
+        elif introducer == 0x21:
+            if pos >= n:
+                return False
+            pos += 1  # extension label
+            pos = _skip_subblocks(pos)
+            if pos < 0:
+                return False
+        else:
+            return False
+    return False
+
+
 def _is_valid_image_payload(data: bytes) -> bool:
     if len(data) < 4:
         return False
@@ -1474,6 +1579,9 @@ def _is_valid_image_payload(data: bytes) -> bool:
         if _PILImage is not None:
             return _decode_with_pillow(data)
         return True
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        if not _is_complete_gif_stdlib(data):
+            return False
     if _PILImage is not None:
         return _decode_with_pillow(data)
     return False
@@ -1493,7 +1601,7 @@ def validate_downloaded_image(data: bytes, headers: dict[str, str], view_url: st
     media_type = raw_ct.split(";", 1)[0].strip().lower()
     if media_type and not (media_type.startswith("image/") or media_type == "application/octet-stream"):
         raise ComfyError(
-            f"ComfyUI /view returned non-image Content-Type {media_type!r} for {safe_view}"
+            f"ComfyUI /view returned unexpected non-image Content-Type for {safe_view}"
         )
     if not _is_valid_image_payload(data):
         raise ComfyError(
@@ -2010,7 +2118,8 @@ def run(argv: list[str] | None = None) -> int:
         )
         payload = {"prompt": graph, "client_id": client_id}
         eprint(
-            f"comfy-gen: model={model_name} unet={unet_name} "
+            f"comfy-gen: model={_sanitize_diag_str(model_name, 64)} "
+            f"unet={_sanitize_diag_str(unet_name, 160)} "
             f"size={width}x{height} steps={steps} cfg={cfg} seed={seed}"
         )
 

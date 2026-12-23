@@ -144,6 +144,7 @@ class MockComfyState:
         self.prompt_trickle: tuple[int, float] | None = None
         self.prompt_redirect: str | None = None
         self.prompt_raw_body: bytes | None = None
+        self.prompt_reason: str | None = None
         self.history_delay: float = 0.0
         self.view_trickle: tuple[int, float] | None = None
 
@@ -200,7 +201,7 @@ class MockComfyHandler(BaseHTTPRequestHandler):
             return
         if self.state.prompt_raw_body is not None:
             raw = self.state.prompt_raw_body
-            self.send_response(self.state.prompt_status)
+            self.send_response(self.state.prompt_status, self.state.prompt_reason)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
@@ -815,10 +816,14 @@ class ComfyGenTest(unittest.TestCase):
         )
         fake_avif = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00\x00\x00\x00\x08mdat"
 
+        base_png = make_png(b"dup-ihdr")
+        dup_ihdr_png = base_png[:33] + base_png[8:]
         bad_cases = [
             (b"", "image/png", "empty", None),
-            (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8", "non-image", None),
+            (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8; SENTINEL_CT_HDR", "non-image", None),
             (b"not valid image bytes", "image/png", "valid image", None),
+            # Duplicate-IHDR PNG probe: p[:33] + p[8:]
+            (dup_ihdr_png, "image/png", "valid image", None),
             # Degenerate 4-byte JPEG and 512x512 1-scan-byte + EOI truncated JPEG (libjpeg accepts it)
             (b"\xff\xd8\xff\xd9", "image/jpeg", "valid image", None),
             (make_1byte_scan_512x512_jpeg(), "image/jpeg", "valid image", None),
@@ -859,8 +864,15 @@ class ComfyGenTest(unittest.TestCase):
             res = self.run_cli(["--url", self.base_url, "-o", str(dest), "test"])
             self.assertNotEqual(res.returncode, 0, f"expected rejection for {(len(body), content_type, length_mode)}")
             self.assertIn(expected_err, res.stderr.lower())
+            self.assertNotIn("SENTINEL_CT_HDR", res.stderr)
             self.assertEqual(dest.read_bytes(), sentinel)
             self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+        # Huge 5000-digit Content-Length header must fail cleanly without int-max-str-digits ValueError
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm_huge_cl:
+            COMFY_GEN._parse_content_length({"content-length": "9" * 5000})
+        self.assertIn("invalid content-length", str(cm_huge_cl.exception).lower())
+        self.assertNotIn("9999999999", str(cm_huge_cl.exception))
 
         # Verify stdlib-only PNG decoder path directly (non-interlaced, Adam7 interlaced, zip-bomb, and rejections)
         zip_bomb_png = (
@@ -959,6 +971,7 @@ class ComfyGenTest(unittest.TestCase):
             for trunc_bytes, ctype, label in [
                 (full_gif2[:-5], "image/gif", "truncated 2-frame GIF body"),
                 (full_gif2[:-1], "image/gif", "truncated 2-frame GIF trailer"),
+                (full_gif2[:-3] + b";", "image/gif", "truncated-subblock 2-frame GIF with trailing semicolon"),
                 (full_tiff2[:-10], "image/tiff", "truncated 2-frame TIFF"),
                 (make_pillow_image("TIFF"), "image/tiff", "unsupported TIFF format"),
                 (make_pillow_image("JPEG"), "image/jpeg", "unsupported JPEG format"),
@@ -1043,6 +1056,14 @@ class ComfyGenTest(unittest.TestCase):
         with self.assertRaises(COMFY_GEN.ComfyError) as cm_root:
             COMFY_GEN.resolve_safe_path(symlink_root, "", "leak.png")
         self.assertIn("refusing", str(cm_root.exception).lower())
+
+        # Symlinked ancestor directory above local output root must also be refused cleanly
+        real_child = outside / "nested-output"
+        real_child.mkdir()
+        (real_child / "pic.png").write_bytes(b"KEEP")
+        with self.assertRaises(COMFY_GEN.ComfyError) as cm_anc:
+            COMFY_GEN.resolve_safe_path(symlink_root / "nested-output", "", "pic.png")
+        self.assertIn("refusing", str(cm_anc.exception).lower())
 
         # Symlink inside -o <dir> target must also be refused without touching outside file
         pid = "pid-dir-symlink"
@@ -1364,15 +1385,34 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotIn("SENTINEL_NODE_DETAILS", res.stderr)
         self.assertNotIn("SENTINEL_NODE_EXTRA", res.stderr)
 
-        # Raw non-JSON HTTP 400 and HTTP 500 error bodies must NEVER be echoed to stderr
-        for status_code in (400, 500):
+        # Raw non-JSON HTTP 400 and HTTP 500 error bodies and untrusted HTTP reason phrases
+        # must NEVER be echoed to stderr, and C0/C1 control characters must be stripped everywhere.
+        for status_code, expected_phrase in ((400, "Bad Request"), (500, "Internal Server Error")):
             self.state.prompt_status = status_code
+            self.state.prompt_reason = "SENTINEL_UNTRUSTED_REASON"
             self.state.prompt_raw_body = b"<html>Internal secret: SENTINEL_RAW_HTTP_BODY</html>"
             r_raw = self.run_cli(["--url", self.base_url, "test"])
             self.assertNotEqual(r_raw.returncode, 0)
-            self.assertIn(f"HTTP {status_code}", r_raw.stderr)
+            self.assertIn(f"HTTP {status_code} {expected_phrase}", r_raw.stderr)
             self.assertNotIn("SENTINEL_RAW_HTTP_BODY", r_raw.stderr)
+            self.assertNotIn("SENTINEL_UNTRUSTED_REASON", r_raw.stderr)
         self.state.prompt_raw_body = None
+        self.state.prompt_reason = None
+
+        # C0/C1 ESC & CSI sequences in --unet or API error messages must be stripped from stderr
+        r_ctrl_unet = self.run_cli(["--dry-run", "--unet", "bad\x1b[31m\x9b31m.safetensors", "hi"])
+        self.assertEqual(r_ctrl_unet.returncode, 0)
+        self.assertNotIn("\x1b", r_ctrl_unet.stderr)
+        self.assertNotIn("\x9b", r_ctrl_unet.stderr)
+
+        self.state.prompt_status = 400
+        self.state.prompt_response = {
+            "error": {"type": "err\x1b[2J", "message": "boom\x9b31mmsg"},
+        }
+        r_ctrl_err = self.run_cli(["--url", self.base_url, "test"])
+        self.assertNotEqual(r_ctrl_err.returncode, 0)
+        self.assertNotIn("\x1b", r_ctrl_err.stderr)
+        self.assertNotIn("\x9b", r_ctrl_err.stderr)
 
     def test_execution_error_in_history_fails_immediately(self) -> None:
         pid = "pid-exec-err"

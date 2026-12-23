@@ -74,6 +74,8 @@ let
   # and implicit layer paths as defaults (--set-default), keeping backend
   # plugin `.so` files in bin/ untouched so libggml's compiled GGML_BACKEND_DIR
   # continues to dlopen libggml-vulkan.so and libggml-cpu-*.so.
+  # Prefix PATH so mtmd can launch ffprobe and ffmpeg for WebP and video
+  # without replacing the systemd user manager's or interactive shell's PATH.
   llamaCppVulkan = pkgs.symlinkJoin {
     name = "llama-cpp-vulkan-${pkgs.llama-cpp-vulkan.version}";
     paths = [ pkgs.llama-cpp-vulkan ];
@@ -95,6 +97,7 @@ let
         [ -f "$tgt" ] && [ -x "$tgt" ] || continue
         rm "$f"
         makeWrapper "$tgt" "$f" \
+          --prefix PATH : "${lib.makeBinPath [ pkgs.ffmpeg-headless ]}" \
           --set-default VK_DRIVER_FILES "${mesaVulkanIcd}" \
           --set-default VK_IMPLICIT_LAYER_PATH "${mesaVulkanImplicitLayerDir}"
       done
@@ -214,8 +217,6 @@ in
       Type = "simple";
       Slice = "app-qwen4.slice";
       Environment = [
-        # mtmd launches ffprobe and ffmpeg by name for WebP and video inputs.
-        "PATH=${lib.makeBinPath [ pkgs.ffmpeg-headless ]}:/run/current-system/sw/bin"
         "VK_DRIVER_FILES=${mesaVulkanIcd}"
         "VK_IMPLICIT_LAYER_PATH=${mesaVulkanImplicitLayerDir}"
       ];

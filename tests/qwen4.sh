@@ -188,18 +188,10 @@ else
   bad "qwen4-server.service missing Nix Mesa Vulkan environment variables: $(jq -c '.env' <<<"$qwen_json")"
 fi
 
-# Probe and decode a 2x2 lossless WebP using only the service's PATH.
-service_path=$(jq -r '[.env[] | select(startswith("PATH="))] | last // "" | ltrimstr("PATH=")' <<<"$qwen_json")
-ffmpeg_out=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.fujiwara.pkgs.ffmpeg-headless.bin")
-printf '%s' 'UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ9Y/+ByKi/wEA' | base64 -d > "$tmp_dir/test.webp"
-if [[ "$ffmpeg_out" == /nix/store/* ]] \
-  && [ "$(PATH="$service_path" command -v ffprobe)" = "$ffmpeg_out/bin/ffprobe" ] \
-  && [ "$(PATH="$service_path" command -v ffmpeg)" = "$ffmpeg_out/bin/ffmpeg" ] \
-  && [ "$(PATH="$service_path" ffprobe -v error -show_entries stream=codec_name,width,height -of csv=p=0 -i pipe:0 < "$tmp_dir/test.webp")" = "webp,2,2" ] \
-  && PATH="$service_path" ffmpeg -v error -xerror -i pipe:0 -f null - < "$tmp_dir/test.webp"; then
-  ok "qwen4-server.service PATH provides Nix ffprobe and ffmpeg with WebP support"
+if jq -e '.env | all((startswith("PATH=") or contains("/run/current-system/sw/bin")) | not)' <<<"$qwen_json" >/dev/null; then
+  ok "qwen4-server.service inherits the systemd user manager PATH"
 else
-  bad "qwen4-server.service failed to probe or decode WebP with PATH=$service_path"
+  bad "qwen4-server.service overrides PATH or references a NixOS system profile"
 fi
 
 exec_start=$(jq -r '.execStart | if type == "array" then join("\n") else . end' <<<"$qwen_json")
@@ -251,7 +243,7 @@ else
   bad "qwen4-server.service ExecStartPre unexpected: $exec_pre"
 fi
 
-if grep -Fq '/bin/qwen4-wait-ready' <<<"$exec_post" && grep -Fq '$MAINPID' <<<"$exec_post"; then
+if grep -Fq '/bin/qwen4-wait-ready' <<<"$exec_post" && grep -Fq "\$MAINPID" <<<"$exec_post"; then
   ok "qwen4-server.service ExecStartPost invokes qwen4-wait-ready with \$MAINPID"
 else
   bad "qwen4-server.service ExecStartPost unexpected: $exec_post"
@@ -551,6 +543,27 @@ fi
 
 if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
   ok "built llama-cpp-vulkan derivation ($llama_out)"
+
+  # makeBinaryWrapper embeds its invocation. Check both entry points, then
+  # exercise the recorded PATH prefix with a 2x2 lossless WebP on stdin.
+  ffmpeg_out=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.fujiwara.pkgs.ffmpeg-headless.bin" 2>/dev/null || true)
+  printf '%s' 'UklGRhwAAABXRUJQVlA4TA8AAAAvAUAAAAcQ9Y/+ByKi/wEA' | base64 -d > "$tmp_dir/test.webp"
+  if [[ "$exec_start" == "$llama_out/bin/llama-server "* ]] \
+    && [[ "$ffmpeg_out" == /nix/store/* ]] \
+    && grep -aFq -- "--prefix 'PATH' ':' '$ffmpeg_out/bin'" "$llama_out/bin/llama-server" \
+    && grep -aFq -- "--prefix 'PATH' ':' '$ffmpeg_out/bin'" "$llama_out/bin/llama-mtmd-cli" \
+    && ! grep -aFq '/run/current-system/sw/bin' "$llama_out/bin/llama-server" "$llama_out/bin/llama-mtmd-cli" \
+    && (
+      export PATH="$ffmpeg_out/bin:/usr/bin:/bin"
+      [ "$(command -v ffprobe)" = "$ffmpeg_out/bin/ffprobe" ] \
+        && [ "$(command -v ffmpeg)" = "$ffmpeg_out/bin/ffmpeg" ] \
+        && [ "$(ffprobe -v error -show_entries stream=codec_name,width,height -of csv=p=0 -i pipe:0 < "$tmp_dir/test.webp")" = "webp,2,2" ] \
+        && ffmpeg -v error -xerror -i pipe:0 -f null - < "$tmp_dir/test.webp"
+    ); then
+    ok "llama-server and llama-mtmd-cli prefix PATH with Nix ffprobe and ffmpeg supporting WebP"
+  else
+    bad "llama wrapper PATH or WebP probe/decode failed for $ffmpeg_out"
+  fi
 
   help_out=$("$llama_out/bin/llama-server" --help 2>&1 || true)
   help_ok=1

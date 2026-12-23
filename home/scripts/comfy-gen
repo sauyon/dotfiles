@@ -54,10 +54,13 @@ MAX_IMAGE_BYTES = 128 * 1024 * 1024
 MAX_ERROR_BYTES = 8192
 MAX_IMAGE_PIXELS = 89_478_485
 MAX_IMAGE_FRAMES = 2048
+MAX_DIAG_SCAN_LEN = 512
+MAX_EPRINT_LEN = 2048
 ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP"})
 MAX_SEED = (1 << 53) - 1
-_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@")
-_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([^\s,;\"']+)")
+_AUTH_HEADER_RE = re.compile(r"(?i)\b((?:Bearer|Basic)[ \t]+)([^\s,;\"']+)")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
+_URL_STOP_CHARS = frozenset(" \t\r\n,;\"'<>()[]{}")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -93,20 +96,60 @@ def _has_control_chars(value: str) -> bool:
 
 
 def _strip_terminal_controls(text: str) -> str:
+    text = _ANSI_CSI_RE.sub(" ", text)
     return "".join(
         " " if (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F) else ch
         for ch in text
     )
 
 
+def _redact_urls_linear(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        sep = text.find("://", pos)
+        if sep == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:sep + 3])
+        e = sep + 3
+        while e < n and text[e] not in _URL_STOP_CHARS:
+            e += 1
+        rest = text[sep + 3:e]
+        q_idx = rest.find("?")
+        h_idx = rest.find("#")
+        qf_idxs = [i for i in (q_idx, h_idx) if i != -1]
+        has_qf = bool(qf_idxs)
+        qf_pos = min(qf_idxs) if has_qf else len(rest)
+        before_qf = rest[:qf_pos]
+        slash_pos = before_qf.find("/")
+        authority = before_qf if slash_pos == -1 else before_qf[:slash_pos]
+        path_part = "" if slash_pos == -1 else before_qf[slash_pos:]
+        at_pos = authority.rfind("@")
+        if at_pos != -1:
+            authority = "<redacted>@" + authority[at_pos + 1:]
+        elif not authority.startswith("["):
+            colon_pos = authority.find(":")
+            if colon_pos != -1:
+                after_colon = authority[colon_pos + 1:]
+                if not (after_colon and after_colon.isascii() and after_colon.isdigit()):
+                    authority = "<redacted>"
+        suffix = "?<redacted>" if has_qf else ""
+        out.append(authority + path_part + suffix)
+        pos = e
+    return "".join(out)
+
+
 def _redact_secrets(text: str) -> str:
-    text = _URL_CRED_RE.sub(r"\1<redacted>@", text)
-    text = _BEARER_RE.sub(r"\1<redacted>", text)
+    text = _redact_urls_linear(text)
+    text = _AUTH_HEADER_RE.sub(r"\1<redacted>", text)
     return text
 
 
 def eprint(message: str) -> None:
-    print(_redact_secrets(_strip_terminal_controls(message)), file=sys.stderr, flush=True)
+    bounded = message[:MAX_EPRINT_LEN] + "..." if len(message) > MAX_EPRINT_LEN else message
+    print(_redact_secrets(_strip_terminal_controls(bounded)), file=sys.stderr, flush=True)
 
 
 def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
@@ -116,9 +159,14 @@ def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
         return str(val)
     if not isinstance(val, str):
         return ""
-    cleaned = _redact_secrets(_strip_terminal_controls(val)).strip()
+    scan_cap = min(max(max_len * 2, MAX_DIAG_SCAN_LEN), MAX_EPRINT_LEN)
+    truncated_input = len(val) > scan_cap
+    bounded = val[:scan_cap]
+    cleaned = _redact_secrets(_strip_terminal_controls(bounded)).strip()
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "..."
+    if truncated_input and cleaned:
+        return cleaned + "..."
     return cleaned
 
 
@@ -887,7 +935,11 @@ def format_comfy_api_errors(body: Any) -> str:
 
     node_errors = body.get("node_errors")
     if isinstance(node_errors, dict) and node_errors:
+        max_parts = 20
         for raw_node_id, info in node_errors.items():
+            if len(parts) >= max_parts:
+                parts.append("(+more errors omitted)")
+                break
             node_id = _sanitize_diag_str(raw_node_id, 64) or "?"
             if not isinstance(info, dict):
                 parts.append(f"node {node_id}: validation error")
@@ -897,6 +949,8 @@ def format_comfy_api_errors(body: Any) -> str:
             added = False
             if isinstance(errs, list):
                 for item in errs:
+                    if len(parts) >= max_parts:
+                        break
                     if not isinstance(item, dict):
                         continue
                     item_type = _sanitize_diag_str(item.get("type"), 80)
@@ -910,7 +964,7 @@ def format_comfy_api_errors(body: Any) -> str:
                     elif item_type:
                         parts.append(f"node {node_id} ({class_type}): {item_type}")
                         added = True
-            if not added:
+            if not added and len(parts) < max_parts:
                 parts.append(f"node {node_id} ({class_type}): validation error")
     return "; ".join(parts)
 
@@ -1123,7 +1177,7 @@ def submit_prompt(
         )
     except TimeoutError as exc:
         raise ComfyError(
-            f"timed out submitting prompt to ComfyUI at {base_url}"
+            f"timed out submitting prompt to ComfyUI at {_sanitize_url_for_log(base_url)}"
         ) from exc
     try:
         data = json.loads(raw.decode("utf-8"))
@@ -1143,6 +1197,10 @@ def submit_prompt(
             or "\\" in prompt_id
         ):
             raise ComfyError("ComfyUI /prompt returned unsafe prompt_id")
+        if time.monotonic() >= deadline:
+            raise ComfyError(
+                f"timed out submitting prompt to ComfyUI at {_sanitize_url_for_log(base_url)}"
+            )
         if err_msg:
             eprint(
                 f"comfy-gen: warning: prompt {prompt_id} queued with partial node errors: {err_msg}"
@@ -1203,7 +1261,7 @@ def extract_execution_error(status: dict[str, Any]) -> str | None:
 
 
 def _node_sort_key(node_id: str) -> tuple[int, Any]:
-    if node_id.isdigit():
+    if node_id.isascii() and node_id.isdigit():
         return (0, int(node_id))
     return (1, node_id)
 
@@ -1334,18 +1392,91 @@ _PNG_ADAM7_PASSES = (
 )
 
 
-def _png_scanline_passes(width: int, height: int, bits_per_pixel: int, interlace: int) -> list[tuple[int, int]]:
+def _png_scanline_passes(
+    width: int,
+    height: int,
+    bits_per_pixel: int,
+    interlace: int,
+) -> list[tuple[int, int, int]]:
     if interlace == 0:
         row_bytes = (width * bits_per_pixel + 7) // 8
-        return [(height, 1 + row_bytes)]
-    passes: list[tuple[int, int]] = []
+        return [(width, height, 1 + row_bytes)]
+    passes: list[tuple[int, int, int]] = []
     for x0, y0, dx, dy in _PNG_ADAM7_PASSES:
         if width > x0 and height > y0:
             pw = (width - x0 + dx - 1) // dx
             ph = (height - y0 + dy - 1) // dy
             row_bytes = (pw * bits_per_pixel + 7) // 8
-            passes.append((ph, 1 + row_bytes))
+            passes.append((pw, ph, 1 + row_bytes))
     return passes
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _check_indexed_png_indices(
+    raw: bytes,
+    passes: list[tuple[int, int, int]],
+    bit_depth: int,
+    plte_entries: int,
+) -> bool:
+    mask = (1 << bit_depth) - 1
+    offset = 0
+    for pw, rows, stride in passes:
+        row_len = stride - 1
+        prev = bytearray(row_len)
+        for _ in range(rows):
+            flt = raw[offset]
+            scan = raw[offset + 1:offset + stride]
+            offset += stride
+            recon = bytearray(row_len)
+            if flt == 0:
+                recon[:] = scan
+            elif flt == 1:
+                for i in range(row_len):
+                    a = recon[i - 1] if i > 0 else 0
+                    recon[i] = (scan[i] + a) & 0xFF
+            elif flt == 2:
+                for i in range(row_len):
+                    recon[i] = (scan[i] + prev[i]) & 0xFF
+            elif flt == 3:
+                for i in range(row_len):
+                    a = recon[i - 1] if i > 0 else 0
+                    recon[i] = (scan[i] + ((a + prev[i]) >> 1)) & 0xFF
+            elif flt == 4:
+                for i in range(row_len):
+                    a = recon[i - 1] if i > 0 else 0
+                    b = prev[i]
+                    c = prev[i - 1] if i > 0 else 0
+                    recon[i] = (scan[i] + _paeth_predictor(a, b, c)) & 0xFF
+            else:
+                return False
+            if bit_depth == 8:
+                for idx_val in recon:
+                    if idx_val >= plte_entries:
+                        return False
+            else:
+                per_byte = 8 // bit_depth
+                remaining_px = pw
+                for byte_val in recon:
+                    count = min(per_byte, remaining_px)
+                    for shift_idx in range(count):
+                        shift = 8 - bit_depth * (shift_idx + 1)
+                        idx_val = (byte_val >> shift) & mask
+                        if idx_val >= plte_entries:
+                            return False
+                    remaining_px -= count
+            prev = recon
+    return True
 
 
 def _verify_png_zlib_frame(
@@ -1355,11 +1486,13 @@ def _verify_png_zlib_frame(
     channels: int,
     bit_depth: int,
     interlace: int,
+    *,
+    indexed_plte_entries: int | None = None,
 ) -> bool:
     if not chunks or width <= 0 or height <= 0:
         return False
     passes = _png_scanline_passes(width, height, channels * bit_depth, interlace)
-    expected_len = sum(rows * stride for rows, stride in passes)
+    expected_len = sum(rows * stride for _pw, rows, stride in passes)
     if expected_len <= 0:
         return False
     decomp = zlib.decompressobj()
@@ -1373,20 +1506,25 @@ def _verify_png_zlib_frame(
     if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
         return False
     offset = 0
-    for rows, stride in passes:
+    for _pw, rows, stride in passes:
         for _ in range(rows):
             if raw[offset] > 4:
                 return False
             offset += stride
-    return offset == expected_len
-
-
-def _is_complete_png_stdlib(data: bytes) -> bool:
-    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
+    if offset != expected_len:
         return False
+    if indexed_plte_entries is not None:
+        return _check_indexed_png_indices(raw, passes, bit_depth, indexed_plte_entries)
+    return True
+
+
+def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
+        return False, None
     pos = 8
     seen_ihdr = False
     seen_plte = False
+    plte_entries = 0
     idat_chunks: list[bytes] = []
     width = 0
     height = 0
@@ -1402,50 +1540,68 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
         chunk_type = data[pos + 4:pos + 8]
         chunk_end = pos + 12 + chunk_len
         if chunk_end > len(data):
-            return False
+            return False, None
         chunk_payload = data[pos + 8:pos + 8 + chunk_len]
         crc_expected = struct.unpack(">I", data[pos + 8 + chunk_len:chunk_end])[0]
         crc_actual = zlib.crc32(data[pos + 4:pos + 8 + chunk_len]) & 0xFFFFFFFF
         if crc_actual != crc_expected:
-            return False
+            return False, None
         if chunk_type in apng_chunks:
-            return False
+            return False, None
         if (chunk_type[0] & 0x20) == 0 and chunk_type not in known_critical:
-            return False
+            return False, None
         if pos == 8:
             if chunk_type != b"IHDR" or chunk_len != 13:
-                return False
+                return False, None
             width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
                 ">IIBBBBB", chunk_payload
             )
             if width == 0 or height == 0 or compression != 0 or filter_method != 0 or interlace not in (0, 1):
-                return False
+                return False, None
             spec = _PNG_COLOR_CHANNELS.get(color_type)
             if spec is None or bit_depth not in spec[1]:
-                return False
+                return False, None
             seen_ihdr = True
         elif chunk_type == b"IHDR":
-            return False
+            return False, None
         elif chunk_type == b"PLTE":
-            if seen_plte or chunk_len == 0 or chunk_len % 3 != 0:
-                return False
+            if color_type in (0, 4):
+                return False, None
+            if seen_plte or idat_chunks or chunk_len == 0 or chunk_len % 3 != 0:
+                return False, None
+            entries = chunk_len // 3
+            if entries < 1 or entries > 256:
+                return False, None
+            if color_type == 3 and entries > (1 << bit_depth):
+                return False, None
             seen_plte = True
+            plte_entries = entries
         elif chunk_type == b"IDAT":
             idat_chunks.append(chunk_payload)
         elif chunk_type == b"IEND":
             if not (seen_ihdr and idat_chunks and chunk_len == 0 and chunk_end == len(data)):
-                return False
+                return False, None
             if color_type == 3 and not seen_plte:
-                return False
+                return False, None
             if width * height > MAX_IMAGE_PIXELS:
-                return False
+                return False, None
             channels = _PNG_COLOR_CHANNELS[color_type][0]
-            return _verify_png_zlib_frame(idat_chunks, width, height, channels, bit_depth, interlace)
+            indexed_limit = plte_entries if color_type == 3 else None
+            ok = _verify_png_zlib_frame(
+                idat_chunks,
+                width,
+                height,
+                channels,
+                bit_depth,
+                interlace,
+                indexed_plte_entries=indexed_limit,
+            )
+            return ok, indexed_limit
         pos = chunk_end
-    return False
+    return False, None
 
 
-def _decode_with_pillow(data: bytes) -> bool:
+def _decode_with_pillow(data: bytes, *, indexed_plte_entries: int | None = None) -> bool:
     if _PILImage is None or _PILImageFile is None:
         return False
     _PILImageFile.LOAD_TRUNCATED_IMAGES = False
@@ -1475,6 +1631,10 @@ def _decode_with_pillow(data: bytes) -> bool:
                     if total_pixels > MAX_IMAGE_PIXELS:
                         return False
                     img.load()
+                    if indexed_plte_entries is not None and img.mode == "P":
+                        extrema = img.getextrema()
+                        if isinstance(extrema, tuple) and len(extrema) == 2 and extrema[1] >= indexed_plte_entries:
+                            return False
         return True
     except Exception:
         return False
@@ -1484,10 +1644,11 @@ def _is_valid_image_payload(data: bytes) -> bool:
     if len(data) < 4:
         return False
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        if not _is_complete_png_stdlib(data):
+        ok, indexed_limit = _is_complete_png_stdlib(data)
+        if not ok:
             return False
         if _PILImage is not None:
-            return _decode_with_pillow(data)
+            return _decode_with_pillow(data, indexed_plte_entries=indexed_limit)
         return True
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         riff_size = struct.unpack("<I", data[4:8])[0]

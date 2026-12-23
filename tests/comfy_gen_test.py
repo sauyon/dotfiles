@@ -88,6 +88,25 @@ def make_unknown_critical_chunk_png() -> bytes:
     return PNG_HEADER + ihdr + unknown_crit + idat + iend
 
 
+def make_grayscale_png_with_plte() -> bytes:
+    # PNG spec forbids PLTE in grayscale (color_type=0) images
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+    plte = _png_chunk(b"PLTE", b"\x00\x00\x00")
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + plte + idat + iend
+
+
+def make_indexed_png(pixel_index: int, plte_entries: int = 1, *, plte_after_idat: bool = False) -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0))
+    plte = _png_chunk(b"PLTE", b"\x10\x20\x30" * plte_entries)
+    idat = _png_chunk(b"IDAT", zlib.compress(bytes([0, pixel_index])))
+    iend = _png_chunk(b"IEND", b"")
+    if plte_after_idat:
+        return PNG_HEADER + ihdr + idat + plte + iend
+    return PNG_HEADER + ihdr + plte + idat + iend
+
+
 def make_2frame_apng(*, strip_frame2_zlib_trailer: bool = False) -> bytes:
     ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
     actl = _png_chunk(b"acTL", struct.pack(">II", 2, 0))
@@ -609,6 +628,17 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(data["images"], [str(expected_file.resolve())])
         self.assertEqual(len(self.state.history_requests), 3)
 
+        # Non-ASCII digit node ID like "²" must not crash _node_sort_key / extract_output_images
+        imgs = COMFY_GEN.extract_output_images(
+            {
+                "outputs": {
+                    "\u00b2": {"images": [{"filename": "sup.png", "subfolder": "", "type": "output"}]},
+                    "9": {"images": [{"filename": "nine.png", "subfolder": "", "type": "output"}]},
+                }
+            }
+        )
+        self.assertEqual([img["filename"] for img in imgs], ["nine.png", "sup.png"])
+
     def test_output_single_file_directory_and_batch_via_view(self) -> None:
         pid = "pid-view-1"
         self.state.prompt_response = {"prompt_id": pid, "number": 1, "node_errors": {}}
@@ -848,6 +878,10 @@ class ComfyGenTest(unittest.TestCase):
             (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
             (make_orphan_fctl_png(), "image/png", "valid image", None),
             (make_unknown_critical_chunk_png(), "image/png", "valid image", None),
+            # Strict PNG PLTE rules: forbidden PLTE in grayscale, PLTE after IDAT, out-of-range index 255 vs 1-entry PLTE
+            (make_grayscale_png_with_plte(), "image/png", "valid image", None),
+            (make_indexed_png(0, plte_entries=1, plte_after_idat=True), "image/png", "valid image", None),
+            (make_indexed_png(255, plte_entries=1), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -903,6 +937,9 @@ class ComfyGenTest(unittest.TestCase):
         with mock.patch.object(COMFY_GEN, "_PILImage", None):
             self.assertTrue(COMFY_GEN._is_valid_image_payload(make_png(b"stdlib")))
             self.assertTrue(COMFY_GEN._is_valid_image_payload(make_interlaced_png()))
+            self.assertTrue(COMFY_GEN._is_valid_image_payload(make_indexed_png(0, plte_entries=1)))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_grayscale_png_with_plte()))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_indexed_png(255, plte_entries=1)))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
@@ -1198,11 +1235,15 @@ class ComfyGenTest(unittest.TestCase):
             self.assertIn("malformed hostname", r_host.stderr.lower())
             self.assertNotIn("traceback", r_host.stderr.lower())
 
-        # argparse errors must strip ESC sequences and redact embedded URL credentials
-        r_arg_err = self.run_cli(["--unknown-flag=\x1b[31mhttp://u:supersecret@h", "hi"])
+        # argparse errors must strip ESC sequences and redact URL creds, query strings, and Basic/Bearer auth
+        r_arg_err = self.run_cli(
+            ["--unknown-flag=\x1b[31mhttp://u:supersecret@h/p?token=querysecret#frag", "Basic c2VjcmV0", "hi"]
+        )
         self.assertEqual(r_arg_err.returncode, 2)
         self.assertNotIn("\x1b", r_arg_err.stderr)
         self.assertNotIn("supersecret", r_arg_err.stderr)
+        self.assertNotIn("querysecret", r_arg_err.stderr)
+        self.assertNotIn("c2VjcmV0", r_arg_err.stderr)
         self.assertIn("<redacted>", r_arg_err.stderr)
 
         # Log sanitizer must strip credentials/query/fragment even if given an unvalidated URL
@@ -1438,7 +1479,10 @@ class ComfyGenTest(unittest.TestCase):
         self.state.prompt_response = {
             "error": {
                 "type": "err\x1b[2J",
-                "message": "boom\x9b31m via http://alice:supersecret@host:8188 Bearer SECRET_BEARER_XYZ",
+                "message": (
+                    "boom\x9b31m via http://alice:supersecret@host:8188/p?token=querysecret#f "
+                    "Bearer SECRET_BEARER_XYZ Basic c2VjcmV0"
+                ),
             },
         }
         r_ctrl_err = self.run_cli(["--url", self.base_url, "test"])
@@ -1446,8 +1490,37 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotIn("\x1b", r_ctrl_err.stderr)
         self.assertNotIn("\x9b", r_ctrl_err.stderr)
         self.assertNotIn("supersecret", r_ctrl_err.stderr)
+        self.assertNotIn("querysecret", r_ctrl_err.stderr)
         self.assertNotIn("SECRET_BEARER_XYZ", r_ctrl_err.stderr)
+        self.assertNotIn("c2VjcmV0", r_ctrl_err.stderr)
         self.assertIn("<redacted>", r_ctrl_err.stderr)
+
+        # 40,000-char partial node error must redact in linear time (<1ms in-process, fast CLI)
+        huge_msg = ("a" * 40000) + " http://host/p?token=supersecret Basic c2VjcmV0"
+        t_red = time.monotonic()
+        sanitized_huge = COMFY_GEN._sanitize_diag_str(huge_msg)
+        self.assertLess(time.monotonic() - t_red, 0.05)
+        self.assertNotIn("supersecret", sanitized_huge)
+        self.assertNotIn("c2VjcmV0", sanitized_huge)
+
+        self.state.prompt_status = 200
+        self.state.prompt_response = {
+            "prompt_id": "pid-huge-partial",
+            "number": 1,
+            "node_errors": {
+                "1": {
+                    "class_type": "UNETLoader",
+                    "errors": [{"type": "huge", "message": huge_msg}],
+                }
+            },
+        }
+        t_cli = time.monotonic()
+        r_huge = self.run_cli(["--url", self.base_url, "--timeout", "1.0", "--no-wait", "test"])
+        self.assertEqual(r_huge.returncode, 0, r_huge.stderr)
+        self.assertLess(time.monotonic() - t_cli, 0.8)
+        self.assertEqual(r_huge.stdout.strip(), "pid-huge-partial")
+        self.assertNotIn("supersecret", r_huge.stderr)
+        self.assertNotIn("c2VjcmV0", r_huge.stderr)
 
     def test_execution_error_in_history_fails_immediately(self) -> None:
         pid = "pid-exec-err"

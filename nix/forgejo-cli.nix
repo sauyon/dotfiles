@@ -45,7 +45,7 @@
 { pkgs, base ? pkgs.forgejo-cli }:
 
 let
-  rev = "c421027534634ad32893a8ccb9bd3b97131106b3";
+  rev = "6ee066a8c17200311a0460b9ba0b7bb9d1ee4c99";
 in
 base.overrideAttrs (old: {
   # The fork's Cargo.toml version, not nixpkgs': nixpkgs' versionCheckHook
@@ -57,7 +57,7 @@ base.overrideAttrs (old: {
     owner = "sauyon";
     repo = "forgejo-cli";
     inherit rev;
-    hash = "sha256-dAcoCL7t7UkwpgWEA6K3CZcNqG6y3Sd1X3eWmqvhaZ4=";
+    hash = "sha256-Bk6csLijAYeDR/cAJCmZMXx6GvEYfcsJAEDboCWJNUs=";
   };
 
   # nixpkgs derives cargoDeps from its own cargoHash against v0.6.0's lockfile.

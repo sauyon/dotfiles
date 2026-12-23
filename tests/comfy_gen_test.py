@@ -65,11 +65,27 @@ def make_pillow_multiframe_image(fmt: str) -> bytes:
     f1 = COMFY_GEN._PILImage.new("RGB", (8, 8), (255, 0, 0))
     f2 = COMFY_GEN._PILImage.new("RGB", (8, 8), (0, 255, 0))
     buf = io.BytesIO()
-    if fmt == "GIF":
-        f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+    if fmt in ("GIF", "WEBP"):
+        f1.save(buf, format=fmt, save_all=True, append_images=[f2], duration=100, loop=0)
     else:
         f1.save(buf, format=fmt, save_all=True, append_images=[f2])
     return buf.getvalue()
+
+
+def make_orphan_fctl_png() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    fctl = _png_chunk(b"fcTL", struct.pack(">IIIIIHHBB", 0, 1, 1, 0, 0, 1, 10, 0, 0))
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + fctl + idat + iend
+
+
+def make_unknown_critical_chunk_png() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    unknown_crit = _png_chunk(b"XXXX", b"payload")
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + unknown_crit + idat + iend
 
 
 def make_2frame_apng(*, strip_frame2_zlib_trailer: bool = False) -> bytes:
@@ -827,8 +843,11 @@ class ComfyGenTest(unittest.TestCase):
             # Degenerate 4-byte JPEG and 512x512 1-scan-byte + EOI truncated JPEG (libjpeg accepts it)
             (b"\xff\xd8\xff\xd9", "image/jpeg", "valid image", None),
             (make_1byte_scan_512x512_jpeg(), "image/jpeg", "valid image", None),
-            # 2-frame APNG with missing zlib Adler-32 trailer on frame 2 (valid chunk CRC)
+            # APNG (both complete and corrupted), orphan fcTL PNG, and unknown critical PNG chunk (XXXX)
+            (make_2frame_apng(strip_frame2_zlib_trailer=False), "image/png", "valid image", None),
             (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
+            (make_orphan_fctl_png(), "image/png", "valid image", None),
+            (make_unknown_critical_chunk_png(), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -903,7 +922,7 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("incomplete", str(cm.exception).lower())
         self.assertEqual(dest.read_bytes(), sentinel)
 
-        # Valid complete Adam7 PNG and complete 2-frame APNG are accepted on both stdlib and Pillow paths
+        # Valid complete Adam7 PNG is accepted on both stdlib and Pillow paths
         self.state.view_declared_lengths.clear()
         interlaced = make_interlaced_png()
         self.state.history_poll_count = 0
@@ -913,15 +932,6 @@ class ComfyGenTest(unittest.TestCase):
         r_interlaced = self.run_cli(["--url", self.base_url, "-o", str(out_interlaced), "test"])
         self.assertEqual(r_interlaced.returncode, 0, r_interlaced.stderr)
         self.assertEqual(out_interlaced.read_bytes(), interlaced)
-
-        good_apng = make_2frame_apng(strip_frame2_zlib_trailer=False)
-        self.state.history_poll_count = 0
-        self.state.view_files[("bad.png", "", "output")] = good_apng
-        self.state.view_content_types[("bad.png", "", "output")] = "image/png"
-        out_apng = self.tmp_path / "valid_apng.png"
-        r_apng = self.run_cli(["--url", self.base_url, "-o", str(out_apng), "test"])
-        self.assertEqual(r_apng.returncode, 0, r_apng.stderr)
-        self.assertEqual(out_apng.read_bytes(), good_apng)
 
         # HTTP response hard byte limit (upfront Content-Length and mid-stream without Content-Length)
         opener = COMFY_GEN.build_opener(self.base_url)
@@ -949,64 +959,63 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("maximum size limit", str(cm_stream.exception).lower())
         self.state.view_declared_lengths.clear()
 
-        # When Pillow is available (Nix-packaged comfy-gen), allowlisted WebP/GIF decode cleanly,
-        # truncated multi-frame GIF & unsupported JPEG/TIFF are rejected, and single/cumulative
-        # pixel caps are enforced.
+        # When Pillow is available (Nix-packaged comfy-gen), static & animated WebP decode cleanly,
+        # truncated animated WebP and unsupported GIF/JPEG/TIFF are rejected without clobbering
+        # sentinel, and single/cumulative pixel caps are enforced.
         if COMFY_GEN._PILImage is not None:
-            for idx, (fmt, ctype) in enumerate(
-                [("WEBP", "image/webp"), ("GIF", "image/gif")],
-                start=1,
-            ):
-                img_bytes = make_pillow_image(fmt)
-                self.state.history_poll_count = 0
-                self.state.view_files[("bad.png", "", "output")] = img_bytes
-                self.state.view_content_types[("bad.png", "", "output")] = ctype
-                out_file = self.tmp_path / f"valid_{idx}.img"
-                res = self.run_cli(["--url", self.base_url, "-o", str(out_file), "test"])
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(out_file.read_bytes(), img_bytes)
+            static_webp = make_pillow_image("WEBP")
+            self.state.history_poll_count = 0
+            self.state.view_files[("bad.png", "", "output")] = static_webp
+            self.state.view_content_types[("bad.png", "", "output")] = "image/webp"
+            out_webp = self.tmp_path / "valid_static.webp"
+            res_webp = self.run_cli(["--url", self.base_url, "-o", str(out_webp), "test"])
+            self.assertEqual(res_webp.returncode, 0, res_webp.stderr)
+            self.assertEqual(out_webp.read_bytes(), static_webp)
+
+            full_webp2 = make_pillow_multiframe_image("WEBP")
+            self.state.history_poll_count = 0
+            self.state.view_files[("bad.png", "", "output")] = full_webp2
+            self.state.view_content_types[("bad.png", "", "output")] = "image/webp"
+            out_webp2 = self.tmp_path / "valid_anim.webp"
+            r_ok_webp2 = self.run_cli(["--url", self.base_url, "-o", str(out_webp2), "test"])
+            self.assertEqual(r_ok_webp2.returncode, 0, r_ok_webp2.stderr)
+            self.assertEqual(out_webp2.read_bytes(), full_webp2)
 
             full_gif2 = make_pillow_multiframe_image("GIF")
             full_tiff2 = make_pillow_multiframe_image("TIFF")
-            for trunc_bytes, ctype, label in [
-                (full_gif2[:-5], "image/gif", "truncated 2-frame GIF body"),
-                (full_gif2[:-1], "image/gif", "truncated 2-frame GIF trailer"),
-                (full_gif2[:-3] + b";", "image/gif", "truncated-subblock 2-frame GIF with trailing semicolon"),
+            for bad_bytes, ctype, label in [
+                (full_webp2[:-5], "image/webp", "truncated 2-frame WebP"),
+                (full_webp2[:-1], "image/webp", "1-byte truncated 2-frame WebP"),
+                (full_gif2, "image/gif", "unsupported GIF format"),
+                (full_gif2[:-3] + b";", "image/gif", "truncated-subblock GIF"),
+                (make_pillow_image("GIF"), "image/gif", "unsupported single-frame GIF"),
                 (full_tiff2[:-10], "image/tiff", "truncated 2-frame TIFF"),
                 (make_pillow_image("TIFF"), "image/tiff", "unsupported TIFF format"),
                 (make_pillow_image("JPEG"), "image/jpeg", "unsupported JPEG format"),
             ]:
                 self.state.history_poll_count = 0
-                self.state.view_files[("bad.png", "", "output")] = trunc_bytes
+                self.state.view_files[("bad.png", "", "output")] = bad_bytes
                 self.state.view_content_types[("bad.png", "", "output")] = ctype
-                r_mf = self.run_cli(["--url", self.base_url, "-o", str(dest), "test"])
-                self.assertNotEqual(r_mf.returncode, 0, f"expected rejection for {label}")
-                self.assertIn("valid image", r_mf.stderr.lower())
+                r_rej = self.run_cli(["--url", self.base_url, "-o", str(dest), "test"])
+                self.assertNotEqual(r_rej.returncode, 0, f"expected rejection for {label}")
+                self.assertIn("valid image", r_rej.stderr.lower())
                 self.assertEqual(dest.read_bytes(), sentinel)
                 self.assertEqual(list(dest.parent.iterdir()), [dest])
-
-            self.state.history_poll_count = 0
-            self.state.view_files[("bad.png", "", "output")] = full_gif2
-            self.state.view_content_types[("bad.png", "", "output")] = "image/gif"
-            out_mf = self.tmp_path / "valid_mf_1.gif"
-            r_ok = self.run_cli(["--url", self.base_url, "-o", str(out_mf), "test"])
-            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-            self.assertEqual(out_mf.read_bytes(), full_gif2)
 
             # Single-frame pixel cap (DecompressionBombWarning as error) and cumulative multi-frame cap
             buf_16 = io.BytesIO()
             COMFY_GEN._PILImage.new("RGB", (16, 16), (1, 2, 3)).save(buf_16, format="PNG")
             png_16x16 = buf_16.getvalue()
             buf_8 = io.BytesIO()
-            COMFY_GEN._PILImage.new("RGB", (8, 8), (1, 2, 3)).save(buf_8, format="GIF")
-            gif_8x8 = buf_8.getvalue()
+            COMFY_GEN._PILImage.new("RGB", (8, 8), (1, 2, 3)).save(buf_8, format="WEBP")
+            webp_8x8 = buf_8.getvalue()
             with mock.patch.object(COMFY_GEN, "MAX_IMAGE_PIXELS", 100):
                 # 16x16 = 256 > 100 -> rejected
                 self.assertFalse(COMFY_GEN._decode_with_pillow(png_16x16))
-                # 2-frame 8x8 = 64 + 64 = 128 > 100 cumulative -> rejected
-                self.assertFalse(COMFY_GEN._decode_with_pillow(full_gif2))
-                # 1-frame 8x8 = 64 <= 100 -> accepted
-                self.assertTrue(COMFY_GEN._decode_with_pillow(gif_8x8))
+                # 2-frame 8x8 WebP = 64 + 64 = 128 > 100 cumulative -> rejected
+                self.assertFalse(COMFY_GEN._decode_with_pillow(full_webp2))
+                # 1-frame 8x8 WebP = 64 <= 100 -> accepted
+                self.assertTrue(COMFY_GEN._decode_with_pillow(webp_8x8))
 
     def test_path_traversal_and_symlink_escape_rejected(self) -> None:
         bad_pairs = [
@@ -1175,6 +1184,26 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r_non_ascii.returncode, 2)
         self.assertIn("non-ascii", r_non_ascii.stderr.lower())
         self.assertNotIn("traceback", r_non_ascii.stderr.lower())
+
+        # Malformed hostname labels (empty label, leading/trailing dot or hyphen) fail cleanly with exit 2
+        for bad_host_url in (
+            "http://bad..host:8188",
+            "http://.bad.host:8188",
+            "http://bad.host.:8188",
+            "http://-bad.host:8188",
+            "http://bad-.host:8188",
+        ):
+            r_host = self.run_cli(["--url", bad_host_url, "hi"])
+            self.assertEqual(r_host.returncode, 2, f"expected exit 2 for {bad_host_url}")
+            self.assertIn("malformed hostname", r_host.stderr.lower())
+            self.assertNotIn("traceback", r_host.stderr.lower())
+
+        # argparse errors must strip ESC sequences and redact embedded URL credentials
+        r_arg_err = self.run_cli(["--unknown-flag=\x1b[31mhttp://u:supersecret@h", "hi"])
+        self.assertEqual(r_arg_err.returncode, 2)
+        self.assertNotIn("\x1b", r_arg_err.stderr)
+        self.assertNotIn("supersecret", r_arg_err.stderr)
+        self.assertIn("<redacted>", r_arg_err.stderr)
 
         # Log sanitizer must strip credentials/query/fragment even if given an unvalidated URL
         self.assertEqual(
@@ -1407,12 +1436,18 @@ class ComfyGenTest(unittest.TestCase):
 
         self.state.prompt_status = 400
         self.state.prompt_response = {
-            "error": {"type": "err\x1b[2J", "message": "boom\x9b31mmsg"},
+            "error": {
+                "type": "err\x1b[2J",
+                "message": "boom\x9b31m via http://alice:supersecret@host:8188 Bearer SECRET_BEARER_XYZ",
+            },
         }
         r_ctrl_err = self.run_cli(["--url", self.base_url, "test"])
         self.assertNotEqual(r_ctrl_err.returncode, 0)
         self.assertNotIn("\x1b", r_ctrl_err.stderr)
         self.assertNotIn("\x9b", r_ctrl_err.stderr)
+        self.assertNotIn("supersecret", r_ctrl_err.stderr)
+        self.assertNotIn("SECRET_BEARER_XYZ", r_ctrl_err.stderr)
+        self.assertIn("<redacted>", r_ctrl_err.stderr)
 
     def test_execution_error_in_history_fails_immediately(self) -> None:
         pid = "pid-exec-err"

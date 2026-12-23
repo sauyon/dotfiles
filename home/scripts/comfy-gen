@@ -5,6 +5,7 @@ import argparse
 import http
 import http.client
 import io
+import ipaddress
 import json
 import math
 import os
@@ -53,8 +54,11 @@ MAX_IMAGE_BYTES = 128 * 1024 * 1024
 MAX_ERROR_BYTES = 8192
 MAX_IMAGE_PIXELS = 89_478_485
 MAX_IMAGE_FRAMES = 2048
-ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP", "GIF"})
+ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP"})
 MAX_SEED = (1 << 53) - 1
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@]+)@")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([^\s,;\"']+)")
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 PRESETS: dict[str, dict[str, Any]] = {
     "turbo": {
@@ -95,8 +99,14 @@ def _strip_terminal_controls(text: str) -> str:
     )
 
 
+def _redact_secrets(text: str) -> str:
+    text = _URL_CRED_RE.sub(r"\1<redacted>@", text)
+    text = _BEARER_RE.sub(r"\1<redacted>", text)
+    return text
+
+
 def eprint(message: str) -> None:
-    print(_strip_terminal_controls(message), file=sys.stderr, flush=True)
+    print(_redact_secrets(_strip_terminal_controls(message)), file=sys.stderr, flush=True)
 
 
 def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
@@ -106,7 +116,7 @@ def _sanitize_diag_str(val: Any, max_len: int = 240) -> str:
         return str(val)
     if not isinstance(val, str):
         return ""
-    cleaned = _strip_terminal_controls(val).strip()
+    cleaned = _redact_secrets(_strip_terminal_controls(val)).strip()
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "..."
     return cleaned
@@ -138,6 +148,23 @@ def _sanitize_url_for_log(url: str) -> str:
     except ValueError:
         pass
     return "<invalid-url>"
+
+
+def _validate_hostname(hostname: str) -> None:
+    try:
+        ipaddress.ip_address(hostname)
+        return
+    except ValueError:
+        pass
+    if not hostname or len(hostname) > 253 or hostname.startswith(".") or hostname.endswith("."):
+        raise ComfyError("invalid ComfyUI URL: malformed hostname", exit_code=2)
+    labels = hostname.split(".")
+    if any(not _HOST_LABEL_RE.match(label) for label in labels):
+        raise ComfyError("invalid ComfyUI URL: malformed hostname label", exit_code=2)
+    try:
+        hostname.encode("idna")
+    except UnicodeError as exc:
+        raise ComfyError("invalid ComfyUI URL: malformed hostname", exit_code=2) from exc
 
 
 def normalize_url(raw_url: str) -> str:
@@ -189,6 +216,7 @@ def normalize_url(raw_url: str) -> str:
             "invalid ComfyUI URL: missing hostname",
             exit_code=2,
         )
+    _validate_hostname(hostname)
     return url.rstrip("/")
 
 
@@ -1366,12 +1394,8 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
     color_type = 0
     interlace = 0
 
-    actl_num_frames: int | None = None
-    expected_seq = 0
-    apng_frames: list[tuple[int, int, list[bytes]]] = []
-    current_fctl: tuple[int, int] | None = None
-    current_fdat_chunks: list[bytes] = []
-    idat_has_fctl = False
+    known_critical = (b"IHDR", b"PLTE", b"IDAT", b"IEND")
+    apng_chunks = (b"acTL", b"fcTL", b"fdAT")
 
     while pos + 12 <= len(data):
         chunk_len = struct.unpack(">I", data[pos:pos + 4])[0]
@@ -1383,6 +1407,10 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
         crc_expected = struct.unpack(">I", data[pos + 8 + chunk_len:chunk_end])[0]
         crc_actual = zlib.crc32(data[pos + 4:pos + 8 + chunk_len]) & 0xFFFFFFFF
         if crc_actual != crc_expected:
+            return False
+        if chunk_type in apng_chunks:
+            return False
+        if (chunk_type[0] & 0x20) == 0 and chunk_type not in known_critical:
             return False
         if pos == 8:
             if chunk_type != b"IHDR" or chunk_len != 13:
@@ -1399,46 +1427,9 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
         elif chunk_type == b"IHDR":
             return False
         elif chunk_type == b"PLTE":
-            if chunk_len == 0 or chunk_len % 3 != 0:
+            if seen_plte or chunk_len == 0 or chunk_len % 3 != 0:
                 return False
             seen_plte = True
-        elif chunk_type == b"acTL":
-            if chunk_len != 8 or actl_num_frames is not None:
-                return False
-            num_frames, _num_plays = struct.unpack(">II", chunk_payload)
-            if num_frames == 0 or num_frames > MAX_IMAGE_FRAMES:
-                return False
-            actl_num_frames = num_frames
-        elif chunk_type == b"fcTL":
-            if chunk_len != 26:
-                return False
-            seq, fw, fh, x_off, y_off, _dn, _dd, _disp, _blend = struct.unpack(">IIIIIHHBB", chunk_payload)
-            if seq != expected_seq:
-                return False
-            expected_seq += 1
-            if fw == 0 or fh == 0 or x_off + fw > width or y_off + fh > height:
-                return False
-            if current_fctl is not None:
-                if not current_fdat_chunks:
-                    return False
-                apng_frames.append((current_fctl[0], current_fctl[1], current_fdat_chunks))
-                current_fdat_chunks = []
-            if not idat_chunks:
-                # fcTL before IDAT applies to the default image (IDAT)
-                if fw != width or fh != height or x_off != 0 or y_off != 0:
-                    return False
-                idat_has_fctl = True
-                current_fctl = None
-            else:
-                current_fctl = (fw, fh)
-        elif chunk_type == b"fdAT":
-            if chunk_len < 4 or current_fctl is None:
-                return False
-            seq = struct.unpack(">I", chunk_payload[:4])[0]
-            if seq != expected_seq:
-                return False
-            expected_seq += 1
-            current_fdat_chunks.append(chunk_payload[4:])
         elif chunk_type == b"IDAT":
             idat_chunks.append(chunk_payload)
         elif chunk_type == b"IEND":
@@ -1446,30 +1437,10 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
                 return False
             if color_type == 3 and not seen_plte:
                 return False
-            if current_fctl is not None:
-                if not current_fdat_chunks:
-                    return False
-                apng_frames.append((current_fctl[0], current_fctl[1], current_fdat_chunks))
-            if actl_num_frames is not None:
-                total_apng_frames = len(apng_frames) + (1 if idat_has_fctl else 0)
-                if total_apng_frames != actl_num_frames:
-                    return False
-            elif apng_frames:
-                return False
-
-            total_pixels = width * height
-            if total_pixels > MAX_IMAGE_PIXELS:
+            if width * height > MAX_IMAGE_PIXELS:
                 return False
             channels = _PNG_COLOR_CHANNELS[color_type][0]
-            if not _verify_png_zlib_frame(idat_chunks, width, height, channels, bit_depth, interlace):
-                return False
-            for fw, fh, fdat_list in apng_frames:
-                total_pixels += fw * fh
-                if total_pixels > MAX_IMAGE_PIXELS:
-                    return False
-                if not _verify_png_zlib_frame(fdat_list, fw, fh, channels, bit_depth, interlace):
-                    return False
-            return True
+            return _verify_png_zlib_frame(idat_chunks, width, height, channels, bit_depth, interlace)
         pos = chunk_end
     return False
 
@@ -1488,8 +1459,6 @@ def _decode_with_pillow(data: bytes) -> bool:
                 img.verify()
             with _PILImage.open(io.BytesIO(data)) as img:
                 if img.format not in ALLOWED_PILLOW_FORMATS:
-                    return False
-                if img.format == "GIF" and not data.endswith(b"\x3b"):
                     return False
                 n_frames = getattr(img, "n_frames", 1)
                 if not isinstance(n_frames, int) or n_frames < 1 or n_frames > MAX_IMAGE_FRAMES:
@@ -1511,65 +1480,6 @@ def _decode_with_pillow(data: bytes) -> bool:
         return False
 
 
-def _is_complete_gif_stdlib(data: bytes) -> bool:
-    n = len(data)
-    if n < 14 or not data.startswith((b"GIF87a", b"GIF89a")) or data[-1] != 0x3B:
-        return False
-    width, height = struct.unpack("<HH", data[6:10])
-    if width == 0 or height == 0:
-        return False
-    packed = data[10]
-    pos = 13
-    if packed & 0x80:
-        gct_size = 3 * (1 << ((packed & 0x07) + 1))
-        pos += gct_size
-    if pos >= n:
-        return False
-
-    def _skip_subblocks(idx: int) -> int:
-        while idx < n:
-            sub_len = data[idx]
-            idx += 1
-            if sub_len == 0:
-                return idx
-            idx += sub_len
-            if idx > n:
-                return -1
-        return -1
-
-    seen_image = False
-    while pos < n:
-        introducer = data[pos]
-        pos += 1
-        if introducer == 0x3B:
-            return seen_image and pos == n
-        if introducer == 0x2C:
-            if pos + 9 > n:
-                return False
-            img_packed = data[pos + 8]
-            pos += 9
-            if img_packed & 0x80:
-                lct_size = 3 * (1 << ((img_packed & 0x07) + 1))
-                pos += lct_size
-            if pos >= n:
-                return False
-            pos += 1  # LZW minimum code size
-            pos = _skip_subblocks(pos)
-            if pos < 0:
-                return False
-            seen_image = True
-        elif introducer == 0x21:
-            if pos >= n:
-                return False
-            pos += 1  # extension label
-            pos = _skip_subblocks(pos)
-            if pos < 0:
-                return False
-        else:
-            return False
-    return False
-
-
 def _is_valid_image_payload(data: bytes) -> bool:
     if len(data) < 4:
         return False
@@ -1579,11 +1489,13 @@ def _is_valid_image_payload(data: bytes) -> bool:
         if _PILImage is not None:
             return _decode_with_pillow(data)
         return True
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        if not _is_complete_gif_stdlib(data):
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        riff_size = struct.unpack("<I", data[4:8])[0]
+        if riff_size < 12 or len(data) != riff_size + 8:
             return False
-    if _PILImage is not None:
-        return _decode_with_pillow(data)
+        if _PILImage is not None:
+            return _decode_with_pillow(data)
+        return False
     return False
 
 
@@ -1845,8 +1757,16 @@ def resolve_outputs_without_download(
     return results
 
 
+class _SanitizedArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        clean = _sanitize_diag_str(message, max_len=400)
+        eprint(f"{self.prog}: error: {clean}")
+        self.exit(2)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _SanitizedArgumentParser(
         prog="comfy-gen",
         description=(
             "Submit image generation workflows to ComfyUI (defaulting to local Anima "

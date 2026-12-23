@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -23,30 +24,67 @@ from unittest import mock
 
 PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 JPEG_HEADER = b"\xff\xd8\xff\xe0"
-WEBP_HEADER = b"RIFF\x24\x00\x00\x00WEBP"
-GIF_HEADER = b"GIF89a\x01\x00"
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
 def make_png(tag: bytes = b"test") -> bytes:
-    ihdr_data = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    ihdr = struct.pack(">I", len(ihdr_data)) + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00"
-    text = struct.pack(">I", len(tag)) + b"tEXt" + tag + b"\x00\x00\x00\x00"
-    iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
-    return PNG_HEADER + ihdr + text + iend
+    # Real 1x1 RGB PNG with valid IHDR, tEXt tag, zlib-compressed IDAT, CRC-32, and IEND.
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    text = _png_chunk(b"tEXt", b"tag\x00" + tag)
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + text + idat + iend
 
 
 def make_jpeg(tag: bytes = b"test") -> bytes:
-    return JPEG_HEADER + tag + b"\xff\xd9"
+    # Real minimal 1x1 grayscale baseline JPEG (SOI, COM, DQT, SOF0, DHT, SOS, entropy data, EOI).
+    com_seg = b"\xff\xfe" + struct.pack(">H", len(tag) + 2) + tag
+    dqt_body = bytes([0]) + bytes([16] * 64)
+    dqt_seg = b"\xff\xdb" + struct.pack(">H", len(dqt_body) + 2) + dqt_body
+    sof0_body = struct.pack(">BHHBBBB", 8, 1, 1, 1, 1, 0x11, 0)
+    sof0_seg = b"\xff\xc0" + struct.pack(">H", len(sof0_body) + 2) + sof0_body
+    # Minimal DC Huffman table (1 code of length 1 -> symbol 0) and AC table (1 code of length 1 -> EOB 0x00)
+    dht_dc = bytes([0x00, 1] + [0] * 15 + [0x00])
+    dht_ac = bytes([0x10, 1] + [0] * 15 + [0x00])
+    dht_seg = b"\xff\xc4" + struct.pack(">H", len(dht_dc) + len(dht_ac) + 2) + dht_dc + dht_ac
+    sos_body = bytes([1, 1, 0x00, 0, 63, 0])
+    sos_seg = b"\xff\xda" + struct.pack(">H", len(sos_body) + 2) + sos_body
+    # 1x1 block entropy data: DC=0 (bit 0), AC=EOB (bit 0), padded with 1s -> 0x3F
+    return b"\xff\xd8" + com_seg + dqt_seg + sof0_seg + dht_seg + sos_seg + b"\x3f" + b"\xff\xd9"
 
 
 def make_webp(tag: bytes = b"test") -> bytes:
-    body = b"WEBP" + tag
+    # Real minimal 1x1 lossless WebP (RIFF/WEBP + 1x1 VP8L bitstream chunk).
+    vp8l_payload = bytes.fromhex("2f0000000088e7100100")
+    vp8l_chunk = b"VP8L" + struct.pack("<I", len(vp8l_payload)) + vp8l_payload
+    if len(vp8l_payload) % 2:
+        vp8l_chunk += b"\x00"
+    meta_chunk = b"XMP " + struct.pack("<I", len(tag)) + tag
+    if len(tag) % 2:
+        meta_chunk += b"\x00"
+    body = b"WEBP" + vp8l_chunk + meta_chunk
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
 def make_gif(tag: bytes = b"test") -> bytes:
-    # 6-byte header + 7-byte logical screen descriptor + tag + 0x3b trailer
-    return b"GIF89a" + b"\x01\x00\x01\x00\x00\x00\x00" + tag + b"\x3b"
+    # Real minimal 1x1 GIF89a with GCT, Comment Extension, 1x1 Image Descriptor, LZW data, and trailer.
+    header_lsd = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0x80, 0, 0)
+    gct = b"\x00\x00\x00\xff\xff\xff"
+    comment = b"\x21\xfe" + bytes([len(tag)]) + tag + b"\x00"
+    img_desc = b"\x2c" + struct.pack("<HHHHB", 0, 0, 1, 1, 0)
+    lzw = b"\x02\x02\x4c\x01\x00"
+    return header_lsd + gct + comment + img_desc + lzw + b"\x3b"
+
+
+def make_tiff() -> bytes:
+    # Real minimal little-endian TIFF with 1 valid IFD entry (ImageWidth=1) and next-IFD=0.
+    header = b"II" + struct.pack("<HI", 42, 8)
+    ifd = struct.pack("<H", 1) + struct.pack("<HHII", 256, 4, 1, 1) + struct.pack("<I", 0)
+    return header + ifd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMFY_GEN_BIN = Path(os.environ.get("COMFY_GEN_BIN", str(REPO_ROOT / "home/scripts/comfy-gen")))
@@ -435,6 +473,14 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(res_conflict.returncode, 2)
         self.assertIn("--workflow cannot be combined", res_conflict.stderr)
 
+        # Invalid UTF-8 workflow file must fail cleanly without a traceback
+        bad_utf8_path = self.tmp_path / "bad-utf8.json"
+        bad_utf8_path.write_bytes(b"\xff\xfe\x00\x80invalid")
+        res_bad_utf8 = self.run_cli(["--dry-run", "--workflow", str(bad_utf8_path)])
+        self.assertEqual(res_bad_utf8.returncode, 2)
+        self.assertIn("failed to read workflow", res_bad_utf8.stderr.lower())
+        self.assertNotIn("traceback", res_bad_utf8.stderr.lower())
+
         # --workflow - reads raw API JSON from stdin and works end-to-end with --json
         pid = "pid-wf-stdin"
         expected_file = self.output_dir / "raw_00001_.png"
@@ -688,16 +734,42 @@ class ComfyGenTest(unittest.TestCase):
         sentinel = make_png(b"EXISTING-DO-NOT-CLOBBER")
         dest.write_bytes(sentinel)
 
+        bad_crc_png = bytearray(make_png(b"crc-test"))
+        bad_crc_png[-1] ^= 0xFF
+        no_idat_png = (
+            PNG_HEADER
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IEND", b"")
+        )
+        zero_dim_png = (
+            PNG_HEADER
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 0, 1, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00"))
+            + _png_chunk(b"IEND", b"")
+        )
+
         bad_cases = [
             (b"", "image/png", "empty", None),
             (b"<html><body>502 Bad Gateway</body></html>", "text/html; charset=utf-8", "non-image", None),
             (b"not valid image bytes", "image/png", "valid image", None),
+            # Degenerate 4-byte JPEG (SOI + EOI only, no SOF/SOS)
+            (b"\xff\xd8\xff\xd9", "image/jpeg", "valid image", None),
+            # Degenerate 8-byte header-only TIFF (no readable IFD)
+            (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
+            # PNG with corrupted CRC-32
+            (bytes(bad_crc_png), "image/png", "valid image", None),
+            # PNG without IDAT
+            (no_idat_png, "image/png", "valid image", None),
+            # PNG with zero width
+            (zero_dim_png, "image/png", "valid image", None),
+            # Degenerate GIF without image descriptor
+            (b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x3b", "image/gif", "valid image", None),
             # Declared Content-Length: 20000 with only 8-byte PNG signature
             (PNG_HEADER, "image/png", "incomplete", 20000),
             # No Content-Length (Connection: close), truncated PNG missing IEND
             (make_png(b"partial")[:-12], "image/png", "valid image", "close"),
             # No Content-Length (Connection: close), truncated JPEG missing FFD9
-            (JPEG_HEADER + b"truncated-jpeg", "image/jpeg", "valid image", "close"),
+            (make_jpeg(b"truncated")[:-2], "image/jpeg", "valid image", "close"),
             # No Content-Length (Connection: close), WebP RIFF declared size > actual bytes
             (b"RIFF" + struct.pack("<I", 500) + b"WEBPshort", "image/webp", "valid image", "close"),
         ]
@@ -729,10 +801,15 @@ class ComfyGenTest(unittest.TestCase):
         self.assertIn("incomplete", str(cm.exception).lower())
         self.assertEqual(dest.read_bytes(), sentinel)
 
-        # Valid complete JPEG, WebP, and GIF responses are accepted
+        # Valid complete JPEG, WebP, GIF, and TIFF responses are accepted
         self.state.view_declared_lengths.clear()
         for idx, (magic, ctype) in enumerate(
-            [(make_jpeg(b"data"), "image/jpeg"), (make_webp(b"data"), "image/webp"), (make_gif(b"data"), "image/gif")],
+            [
+                (make_jpeg(b"data"), "image/jpeg"),
+                (make_webp(b"data"), "image/webp"),
+                (make_gif(b"data"), "image/gif"),
+                (make_tiff(), "image/tiff"),
+            ],
             start=1,
         ):
             self.state.history_poll_count = 0
@@ -796,7 +873,7 @@ class ComfyGenTest(unittest.TestCase):
                 }
             }
         ]
-        self.state.view_files[("leak.png", "", "output")] = PNG_HEADER + b"OVERWRITE-ATTEMPT"
+        self.state.view_files[("leak.png", "", "output")] = make_png(b"OVERWRITE-ATTEMPT")
         sym_dir = self.tmp_path / "sym-target-dir"
         sym_dir.mkdir()
         (sym_dir / "leak.png").symlink_to(victim)
@@ -805,6 +882,24 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotEqual(res_sym.returncode, 0)
         self.assertIn("refusing", res_sym.stderr.lower())
         self.assertEqual(victim.read_bytes(), b"KEEP-ME")
+
+        # Symlinked target directory itself (-o <symlink-to-dir>) must also be refused
+        self.state.history_poll_count = 0
+        sym_parent = self.tmp_path / "symlink-dir"
+        sym_parent.symlink_to(outside)
+        res_sym_dir = self.run_cli(["--url", self.base_url, "-o", str(sym_parent), "test"])
+        self.assertNotEqual(res_sym_dir.returncode, 0)
+        self.assertIn("refusing", res_sym_dir.stderr.lower())
+        self.assertEqual(victim.read_bytes(), b"KEEP-ME")
+
+        # Uncreatable output directory (file blocks parent mkdir) fails cleanly without traceback
+        self.state.history_poll_count = 0
+        blocker = self.tmp_path / "not-a-dir"
+        blocker.write_bytes(b"file")
+        res_mkdir = self.run_cli(["--url", self.base_url, "-o", f"{blocker}/sub/", "test"])
+        self.assertNotEqual(res_mkdir.returncode, 0)
+        self.assertIn("failed to create output directory", res_mkdir.stderr.lower())
+        self.assertNotIn("traceback", res_mkdir.stderr.lower())
 
     def test_url_rejects_credentials_query_and_fragment(self) -> None:
         r_cred = self.run_cli(["--dry-run", "--url", "http://alice:supersecret@127.0.0.1:8188", "hi"])
@@ -819,6 +914,16 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r_env_cred.returncode, 2)
         self.assertIn("credentials", r_env_cred.stderr.lower())
         self.assertNotIn("topsecret", r_env_cred.stderr)
+
+        # Malformed port with fullwidth colon + userinfo must NEVER disclose credentials in stderr
+        r_fullwidth = self.run_cli(
+            ["--dry-run", "--url", "http://alice:supersecret@host\uff1a8188", "hi"],
+        )
+        self.assertEqual(r_fullwidth.returncode, 2)
+        self.assertIn("invalid comfyui url", r_fullwidth.stderr.lower())
+        self.assertNotIn("supersecret", r_fullwidth.stderr)
+        self.assertNotIn("alice", r_fullwidth.stderr)
+        self.assertNotIn("traceback", r_fullwidth.stderr.lower())
 
         r_query = self.run_cli(["--dry-run", "--url", "http://127.0.0.1:8188?token=abc", "hi"])
         self.assertEqual(r_query.returncode, 2)
@@ -845,15 +950,45 @@ class ComfyGenTest(unittest.TestCase):
 
         with mock.patch.object(COMFY_GEN.os, "replace", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
-                COMFY_GEN.write_bytes_atomic(dest, PNG_HEADER + b"NEW")
+                COMFY_GEN.write_bytes_atomic(dest, make_png(b"NEW"))
         self.assertEqual(dest.read_bytes(), b"ORIGINAL")
         self.assertEqual(list(dest.parent.iterdir()), [dest])
 
         with mock.patch.object(COMFY_GEN.os, "replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
-                COMFY_GEN.write_bytes_atomic(dest, PNG_HEADER + b"NEW")
+                COMFY_GEN.write_bytes_atomic(dest, make_png(b"NEW"))
         self.assertEqual(dest.read_bytes(), b"ORIGINAL")
         self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+        # Atomic no-clobber link cleans up temp files on KeyboardInterrupt and handles concurrent FileExistsError
+        pub_dir = self.tmp_path / "pub-atomic"
+        pub_dir.mkdir()
+        dir_fd = COMFY_GEN._open_dir_fd(pub_dir)
+        try:
+            with mock.patch.object(COMFY_GEN.os, "link", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    COMFY_GEN._publish_no_clobber_in_dir(dir_fd, pub_dir, "a.png", make_png(b"X"))
+            self.assertEqual(list(pub_dir.iterdir()), [])
+
+            # Simulate concurrent creation racing on first os.link("a.png")
+            real_link = os.link
+            calls = {"n": 0}
+
+            def racing_link(src: str, dst: str, **kwargs: Any) -> None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    (pub_dir / dst).write_bytes(b"CONCURRENT-WINNER")
+                    raise FileExistsError(dst)
+                real_link(src, dst, **kwargs)
+
+            with mock.patch.object(COMFY_GEN.os, "link", side_effect=racing_link):
+                published = COMFY_GEN._publish_no_clobber_in_dir(dir_fd, pub_dir, "a.png", make_png(b"OUR-IMG"))
+            self.assertEqual(published.name, "a_2.png")
+            self.assertEqual((pub_dir / "a.png").read_bytes(), b"CONCURRENT-WINNER")
+            self.assertEqual((pub_dir / "a_2.png").read_bytes(), make_png(b"OUR-IMG"))
+            self.assertEqual(sorted(p.name for p in pub_dir.iterdir()), ["a.png", "a_2.png"])
+        finally:
+            os.close(dir_fd)
 
     def test_non_local_url_prints_view_url(self) -> None:
         buf = io.StringIO()
@@ -1116,6 +1251,26 @@ class ComfyGenTest(unittest.TestCase):
         self.assertNotEqual(r_hdr.returncode, 0)
         self.assertIn("timed out", r_hdr.stderr.lower())
         self.assertLess(elapsed_hdr, 0.65)
+
+        # 6) Slow DNS resolution (300ms) must fail promptly at 50ms absolute deadline
+        def slow_getaddrinfo(*args: Any, **kwargs: Any) -> list[Any]:
+            time.sleep(0.3)
+            return []
+
+        opener = COMFY_GEN.build_opener("http://slow-dns.invalid:8188")
+        with mock.patch.object(COMFY_GEN.socket, "getaddrinfo", side_effect=slow_getaddrinfo):
+            t_dns = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                COMFY_GEN.http_request(
+                    opener,
+                    "http://slow-dns.invalid:8188/prompt",
+                    method="POST",
+                    json_body={"prompt": {}},
+                    deadline=t_dns + 0.05,
+                    base_url="http://slow-dns.invalid:8188",
+                )
+            elapsed_dns = time.monotonic() - t_dns
+        self.assertLess(elapsed_dns, 0.25)
 
 
 if __name__ == "__main__":

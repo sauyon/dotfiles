@@ -22,7 +22,7 @@ Pick a hostname, then in this repo:
 - In Forgejo settings, register a dedicated public OAuth application named
   `fj-<host>` with only `http://127.0.0.1:26218/` as its redirect URI and
   Confidential Client unchecked. Discard the generated secret. Add the public
-  ID to `home/forgejo-cli/client-id.nix` and extend the host list and count in
+  ID to `home/forgejo-cli/client-id.nix`. The host inventory is checked by
   `tests/forgejo-client-ids.sh`. Sharing an ID invalidates other hosts on refresh.
   When migrating, stop old fj processes before switching and run
   `fj -H forge.ko.ag auth login` after the new link is active. Verify with

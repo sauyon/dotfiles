@@ -3143,7 +3143,7 @@ in
     (
       ids=${lib.escapeShellArg config.xdg.configHome}/forgejo-cli/client_ids
       if [[ ! -L "$ids" || -w "$ids" ]] ||
-         ! ${pkgs.diffutils}/bin/cmp "$ids" ${config.xdg.configFile."forgejo-cli/client_ids".source} >/dev/null; then
+         ! ${pkgs.diffutils}/bin/cmp "$ids" "${config.xdg.configFile."forgejo-cli/client_ids".source}" >/dev/null; then
         echo "Warning: check $ids for a stale override. Expected a read-only Home Manager link for ${hostname}." >&2
       fi
     )

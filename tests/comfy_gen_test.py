@@ -59,6 +59,18 @@ def make_pillow_image(fmt: str) -> bytes:
     COMFY_GEN._PILImage.new("RGB", (1, 1), (12, 34, 56)).save(buf, format=fmt)
     return buf.getvalue()
 
+
+def make_pillow_multiframe_image(fmt: str) -> bytes:
+    assert COMFY_GEN._PILImage is not None
+    f1 = COMFY_GEN._PILImage.new("RGB", (8, 8), (255, 0, 0))
+    f2 = COMFY_GEN._PILImage.new("RGB", (8, 8), (0, 255, 0))
+    buf = io.BytesIO()
+    if fmt == "GIF":
+        f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+    else:
+        f1.save(buf, format=fmt, save_all=True, append_images=[f2])
+    return buf.getvalue()
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMFY_GEN_BIN = Path(os.environ.get("COMFY_GEN_BIN", str(REPO_ROOT / "home/scripts/comfy-gen")))
 
@@ -803,12 +815,19 @@ class ComfyGenTest(unittest.TestCase):
             self.assertEqual(dest.read_bytes(), sentinel)
             self.assertEqual(list(dest.parent.iterdir()), [dest])
 
-        # Verify stdlib-only PNG decoder path directly (non-interlaced, Adam7 interlaced, and rejections)
+        # Verify stdlib-only PNG decoder path directly (non-interlaced, Adam7 interlaced, zip-bomb, and rejections)
+        zip_bomb_png = (
+            PNG_HEADER
+            + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00" * (2 * 1024 * 1024)))
+            + _png_chunk(b"IEND", b"")
+        )
         with mock.patch.object(COMFY_GEN, "_PILImage", None):
             self.assertTrue(COMFY_GEN._is_valid_image_payload(make_png(b"stdlib")))
             self.assertTrue(COMFY_GEN._is_valid_image_payload(make_interlaced_png()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(width_only_tiff))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(fake_avif))
 
@@ -837,6 +856,7 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(out_interlaced.read_bytes(), interlaced)
 
         # When Pillow is available (Nix-packaged comfy-gen), real JPEG/WebP/GIF/TIFF decode cleanly
+        # and truncated multi-frame GIF/TIFF are rejected without clobbering existing sentinel.
         if COMFY_GEN._PILImage is not None:
             for idx, (fmt, ctype) in enumerate(
                 [("JPEG", "image/jpeg"), ("WEBP", "image/webp"), ("GIF", "image/gif"), ("TIFF", "image/tiff")],
@@ -850,6 +870,34 @@ class ComfyGenTest(unittest.TestCase):
                 res = self.run_cli(["--url", self.base_url, "-o", str(out_file), "test"])
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(out_file.read_bytes(), img_bytes)
+
+            full_gif2 = make_pillow_multiframe_image("GIF")
+            full_tiff2 = make_pillow_multiframe_image("TIFF")
+            for trunc_bytes, ctype, label in [
+                (full_gif2[:-5], "image/gif", "truncated 2-frame GIF body"),
+                (full_gif2[:-1], "image/gif", "truncated 2-frame GIF trailer"),
+                (full_tiff2[:-10], "image/tiff", "truncated 2-frame TIFF"),
+            ]:
+                self.state.history_poll_count = 0
+                self.state.view_files[("bad.png", "", "output")] = trunc_bytes
+                self.state.view_content_types[("bad.png", "", "output")] = ctype
+                r_mf = self.run_cli(["--url", self.base_url, "-o", str(dest), "test"])
+                self.assertNotEqual(r_mf.returncode, 0, f"expected rejection for {label}")
+                self.assertIn("valid image", r_mf.stderr.lower())
+                self.assertEqual(dest.read_bytes(), sentinel)
+                self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+            for idx, (good_mf, ctype) in enumerate(
+                [(full_gif2, "image/gif"), (full_tiff2, "image/tiff")],
+                start=1,
+            ):
+                self.state.history_poll_count = 0
+                self.state.view_files[("bad.png", "", "output")] = good_mf
+                self.state.view_content_types[("bad.png", "", "output")] = ctype
+                out_mf = self.tmp_path / f"valid_mf_{idx}.img"
+                r_ok = self.run_cli(["--url", self.base_url, "-o", str(out_mf), "test"])
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                self.assertEqual(out_mf.read_bytes(), good_mf)
 
     def test_path_traversal_and_symlink_escape_rejected(self) -> None:
         bad_pairs = [
@@ -980,6 +1028,30 @@ class ComfyGenTest(unittest.TestCase):
         self.assertEqual(r_env_ipv6.returncode, 2)
         self.assertIn("invalid comfyui url", r_env_ipv6.stderr.lower())
         self.assertNotIn("traceback", r_env_ipv6.stderr.lower())
+
+        # Percent-encoded userinfo, control chars, and whitespace must be rejected without leaking secrets
+        r_pct = self.run_cli(["--dry-run", "--url", "http://alice%3Asupersecret%40127.0.0.1:8188", "hi"])
+        self.assertEqual(r_pct.returncode, 2)
+        self.assertIn("percent-encoding", r_pct.stderr.lower())
+        self.assertNotIn("supersecret", r_pct.stderr)
+
+        r_ctrl = self.run_cli(["--dry-run", "--url", "http://127.0.0.1:8188\r\nX-Inject: 1", "hi"])
+        self.assertEqual(r_ctrl.returncode, 2)
+        self.assertIn("control characters", r_ctrl.stderr.lower())
+
+        r_ws = self.run_cli(["--dry-run", "--url", "http://127.0.0.1:8188/bad path", "hi"])
+        self.assertEqual(r_ws.returncode, 2)
+        self.assertIn("whitespace", r_ws.stderr.lower())
+
+        # Log sanitizer must strip credentials/query/fragment even if given an unvalidated URL
+        self.assertEqual(
+            COMFY_GEN._sanitize_url_for_log("http://alice:secret@127.0.0.1:8188/prompt?tok=1#f"),
+            "http://127.0.0.1:8188/prompt",
+        )
+        self.assertEqual(
+            COMFY_GEN._sanitize_url_for_log("http://alice:secret@host\uff1a8188"),
+            "<invalid-url>",
+        )
 
     def test_failed_and_interrupted_atomic_write_cleans_up_temp_files(self) -> None:
         dest = self.tmp_path / "atomic" / "out.png"

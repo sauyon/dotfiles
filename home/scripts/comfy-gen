@@ -46,6 +46,7 @@ DEFAULT_TIMEOUT = 600.0
 DEFAULT_POLL_INTERVAL = 0.5
 READ_CHUNK_SIZE = 65536
 SEND_CHUNK_SIZE = 16384
+MAX_IMAGE_PIXELS = 89_478_485
 MAX_SEED = (1 << 53) - 1
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -80,8 +81,33 @@ def eprint(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
+def _sanitize_url_for_log(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            host = parsed.hostname
+            if ":" in host:
+                host = f"[{host}]"
+            port_part = f":{parsed.port}" if parsed.port is not None else ""
+            path = parsed.path or ""
+            return f"{parsed.scheme}://{host}{port_part}{path}"
+    except ValueError:
+        pass
+    return "<invalid-url>"
+
+
 def normalize_url(raw_url: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+        raise ComfyError(
+            "invalid ComfyUI URL: control characters are not allowed in --url/COMFYUI_URL",
+            exit_code=2,
+        )
     url = raw_url.strip()
+    if not url or any(ch.isspace() for ch in url):
+        raise ComfyError(
+            "invalid ComfyUI URL: whitespace is not allowed in --url/COMFYUI_URL",
+            exit_code=2,
+        )
     try:
         parsed = urllib.parse.urlsplit(url)
         username = parsed.username
@@ -99,9 +125,9 @@ def normalize_url(raw_url: str) -> str:
             "invalid ComfyUI URL: expected http:// or https:// URL",
             exit_code=2,
         )
-    if username is not None or password is not None or "@" in parsed.netloc:
+    if username is not None or password is not None or "@" in parsed.netloc or "%" in parsed.netloc:
         raise ComfyError(
-            "invalid ComfyUI URL: credentials (userinfo) are not allowed in --url/COMFYUI_URL",
+            "invalid ComfyUI URL: credentials and percent-encoding are not allowed in URL authority",
             exit_code=2,
         )
     if parsed.query or parsed.fragment or "?" in url or "#" in url:
@@ -866,6 +892,8 @@ def http_request(
         deadline_cfg.deadline = deadline
         deadline_cfg.max_timeout = timeout
 
+    safe_url = _sanitize_url_for_log(url)
+    safe_base = _sanitize_url_for_log(base_url) if base_url else safe_url
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with opener.open(req, timeout=req_timeout) as resp:
@@ -880,7 +908,7 @@ def http_request(
             )
             if expected_len is not None and len(body) != expected_len:
                 raise ComfyError(
-                    f"incomplete HTTP response on {method} {url}: "
+                    f"incomplete HTTP response on {method} {safe_url}: "
                     f"expected {expected_len} bytes, received {len(body)}"
                 )
             return body, resp_headers
@@ -908,7 +936,7 @@ def http_request(
                 detail = text[:500]
             else:
                 detail = format_comfy_api_errors(parsed) or text[:500]
-        msg = f"ComfyUI HTTP {exc.code} on {method} {url}"
+        msg = f"ComfyUI HTTP {exc.code} on {method} {safe_url}"
         if 300 <= exc.code < 400:
             msg += ": HTTP redirects are not allowed"
         if detail:
@@ -916,11 +944,11 @@ def http_request(
         raise ComfyError(msg) from exc
     except http.client.IncompleteRead as exc:
         raise ComfyError(
-            f"incomplete HTTP response from ComfyUI on {method} {url}: {exc}"
+            f"incomplete HTTP response from ComfyUI on {method} {safe_url}: {exc}"
         ) from exc
     except http.client.HTTPException as exc:
         raise ComfyError(
-            f"HTTP protocol error from ComfyUI on {method} {url}: {exc}"
+            f"HTTP protocol error from ComfyUI on {method} {safe_url}: {exc}"
         ) from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
@@ -929,7 +957,7 @@ def http_request(
         if base_url and is_local_url(base_url):
             hint = " (hint: check 'systemctl --user status comfyui.service')"
         raise ComfyError(
-            f"could not connect to ComfyUI at {base_url or url}: {exc.reason}{hint}"
+            f"could not connect to ComfyUI at {safe_base}: {exc.reason}{hint}"
         ) from exc
     except TimeoutError:
         raise
@@ -938,7 +966,7 @@ def http_request(
         if base_url and is_local_url(base_url):
             hint = " (hint: check 'systemctl --user status comfyui.service')"
         raise ComfyError(
-            f"network error talking to ComfyUI at {base_url or url}: {exc}{hint}"
+            f"network error talking to ComfyUI at {safe_base}: {exc}{hint}"
         ) from exc
 
 
@@ -1210,6 +1238,8 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
                 return False
             if color_type == 3 and not seen_plte:
                 return False
+            if width * height > MAX_IMAGE_PIXELS:
+                return False
             channels = _PNG_COLOR_CHANNELS[color_type][0]
             passes = _png_scanline_passes(width, height, channels * bit_depth, interlace)
             expected_len = sum(rows * stride for rows, stride in passes)
@@ -1218,7 +1248,9 @@ def _is_complete_png_stdlib(data: bytes) -> bool:
             decomp = zlib.decompressobj()
             try:
                 raw = decomp.decompress(b"".join(idat_chunks), expected_len + 1)
-                raw += decomp.flush()
+                if len(raw) > expected_len or decomp.unconsumed_tail:
+                    return False
+                raw += decomp.flush(expected_len - len(raw) + 1)
             except zlib.error:
                 return False
             if not decomp.eof or decomp.unconsumed_tail or decomp.unused_data or len(raw) != expected_len:
@@ -1238,13 +1270,22 @@ def _decode_with_pillow(data: bytes) -> bool:
     if _PILImage is None or _PILImageFile is None:
         return False
     _PILImageFile.LOAD_TRUNCATED_IMAGES = False
+    if _PILImage.MAX_IMAGE_PIXELS is None or _PILImage.MAX_IMAGE_PIXELS > MAX_IMAGE_PIXELS:
+        _PILImage.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
         with _PILImage.open(io.BytesIO(data)) as img:
             img.verify()
         with _PILImage.open(io.BytesIO(data)) as img:
-            if img.width <= 0 or img.height <= 0:
+            if img.format == "GIF" and not data.endswith(b"\x3b"):
                 return False
-            img.load()
+            n_frames = getattr(img, "n_frames", 1)
+            if not isinstance(n_frames, int) or n_frames < 1:
+                return False
+            for idx in range(n_frames):
+                img.seek(idx)
+                if img.width <= 0 or img.height <= 0:
+                    return False
+                img.load()
         return True
     except Exception:
         return False

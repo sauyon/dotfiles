@@ -6,7 +6,7 @@
 # Design & invariants (pinned by tests/qwen4.sh):
 #   - Host scoping: enabled strictly on fujiwara (Linux, AMD Radeon 8060S
 #     gfx1151, 125 GiB unified RAM with ttm.pages_limit=25165824 / 96 GiB GTT).
-#     Zero packages or systemd user units leak onto the other 5 hosts.
+#     Zero packages, slices, or systemd user units leak onto the other 5 hosts.
 #   - Declarative Vulkan package: wraps nixpkgs' cached `pkgs.llama-cpp-vulkan`
 #     (v1.1.1 / build 12977, supporting qwen4exp, --spec-type draft-mtp,
 #     --load-mode mmap, --lazy-mode on, and qwen3vl_merger mmproj) with
@@ -16,17 +16,35 @@
 #     `vulkan-loader` cannot resolve host `/usr/share/vulkan/icd.d/radeon_icd.json`'s
 #     bare `libvulkan_radeon.so` under Nix's glibc; pinning the Nix Mesa ICD
 #     makes RADV work with zero loader errors even under `env -i`.
-#   - Security: `qwen4-server` binds strictly to `127.0.0.1:8080` (never
-#     0.0.0.0 / LAN) and requires `--api-key-file ~/.config/llama-qwen4/api-key`
-#     (managed via sops-nix in home.nix; never stored in /nix/store).
-#     `cloudflared-ai` proxies `ai.ko.ag` -> `http://127.0.0.1:8080` using the
-#     out-of-store `~/.cloudflared/ai-config.yml` and tunnel credentials.
-#   - OOM safety & coexistence: matches `comfyui.nix`'s OOM protection
-#     (`OOMScoreAdjust=500`, `OOMPolicy=kill`, `ManagedOOMSwap=kill`,
-#     `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=25%`) so
-#     `qwen4-server` yields before `orca-serve.service` and interactive
-#     sessions under memory pressure. Does NOT declare `Conflicts=comfyui.service`
-#     so the two GPU workloads stay independently controllable.
+#   - Security & tunnel coupling:
+#       * `qwen4-server` binds strictly to `127.0.0.1:8080` (never 0.0.0.0 /
+#         LAN) and requires `--api-key-file ~/.config/llama-qwen4/api-key`
+#         (managed via sops-nix in home.nix; never stored in /nix/store).
+#       * `ExecStartPre` (`qwen4-check-api-key`) fails fast (exit 78) if the
+#         API key file is missing, unreadable, or empty/whitespace-only.
+#       * `ExecStartPost` (`qwen4-wait-ready`) polls `http://127.0.0.1:8080/health`
+#         until 200 OK (aborting immediately if `$MAINPID` dies) so systemd
+#         enforces `TimeoutStartSec=180` and never marks `qwen4-server.service`
+#         active until Qwen4 is loaded and bound on port 8080.
+#       * `cloudflared-ai.service` declares `BindsTo=qwen4-server.service`,
+#         `PartOf=qwen4-server.service`, and `After=qwen4-server.service`, plus
+#         `ConditionPathExists` on both `~/.cloudflared/ai-config.yml` and its
+#         referenced credentials JSON path (out-of-store; no secrets in Nix),
+#         so `https://ai.ko.ag` is never open unless `qwen4-server` itself is
+#         healthy on port 8080.
+#   - OOM safety & coexistence:
+#       * Dedicated parent slice `app-qwen4.slice` carries
+#         `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=25%`,
+#         and `ManagedOOMSwap=kill` (per `systemd-oomd(8)`, `ManagedOOM*` acts
+#         on descendant cgroups under the monitored unit; placing it on the
+#         parent slice lets systemd-oomd target `qwen4-server.service` before
+#         the host 40% default in 50-aggressive.conf fires elsewhere).
+#       * `qwen4-server.service` runs in `Slice=app-qwen4.slice` with
+#         `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3` /
+#         `StartLimitIntervalSec=300`, and `RestartPreventExitStatus=SIGKILL 78`
+#         so an OOM kill or bad config backs off instead of thrashing 50+ GiB.
+#       * Does NOT declare `Conflicts=comfyui.service` so the two GPU workloads
+#         stay independently controllable.
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   isQwen4Host = !isDarwin && machine.hostname == "fujiwara";
@@ -38,6 +56,9 @@ let
   mmprojFile = "${modelDir}/mmproj-Qwen4-35B-A3B-BF16.gguf";
   apiKeyFile = "${homeDir}/.config/llama-qwen4/api-key";
   cloudflaredConfig = "${homeDir}/.cloudflared/ai-config.yml";
+  # Out-of-store credentials JSON referenced by ai-config.yml (UUID is the
+  # public tunnel identifier; the TunnelSecret inside the JSON never enters Nix).
+  cloudflaredCredentials = "${homeDir}/.cloudflared/e7d6d7d2-c334-4153-8081-976085c4885d.json";
 
   mesaVulkanIcd = "${pkgs.mesa}/share/vulkan/icd.d/radeon_icd.x86_64.json";
   mesaVulkanImplicitLayerDir = "${pkgs.mesa}/share/vulkan/implicit_layer.d";
@@ -72,12 +93,68 @@ let
       done
     '';
   };
+
+  # ExecStartPre guard: refuse to start llama-server without a readable,
+  # non-empty API key file (exit 78 / EX_CONFIG, in RestartPreventExitStatus).
+  qwen4CheckApiKey = pkgs.writeShellApplication {
+    name = "qwen4-check-api-key";
+    runtimeInputs = [ pkgs.gnugrep ];
+    text = ''
+      key_file="''${QWEN4_API_KEY_FILE:-${apiKeyFile}}"
+      if [ ! -f "$key_file" ] || [ ! -r "$key_file" ]; then
+        printf 'qwen4-server: API key file missing or unreadable: %s\n' "$key_file" >&2
+        exit 78
+      fi
+      if ! grep -q '[^[:space:]]' "$key_file"; then
+        printf 'qwen4-server: API key file is empty or whitespace-only: %s\n' "$key_file" >&2
+        exit 78
+      fi
+    '';
+  };
+
+  # ExecStartPost readiness probe: wait until llama-server answers 200 OK on
+  # loopback /health, failing immediately if $MAINPID exits early.
+  qwen4WaitReady = pkgs.writeShellApplication {
+    name = "qwen4-wait-ready";
+    runtimeInputs = [
+      pkgs.curl
+      pkgs.coreutils
+    ];
+    text = ''
+      main_pid="''${1:-''${MAINPID:-}}"
+      health_url="''${QWEN4_HEALTH_URL:-http://127.0.0.1:8080/health}"
+      while true; do
+        if [ -n "$main_pid" ] && ! kill -0 "$main_pid" 2>/dev/null; then
+          printf 'qwen4-server: main process %s exited before /health became ready\n' "$main_pid" >&2
+          exit 1
+        fi
+        if curl --noproxy '*' -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
+          exit 0
+        fi
+        sleep 1
+      done
+    '';
+  };
 in
 {
   home.packages = lib.optionals isQwen4Host [
     llamaCppVulkan
     pkgs.cloudflared
   ];
+
+  # Dedicated parent slice so systemd-oomd can kill qwen4-server.service
+  # (descendant cgroup) at 25% memory pressure before the host 40% default
+  # (50-aggressive.conf) impacts orca-serve.service or interactive sessions.
+  systemd.user.slices.app-qwen4 = lib.mkIf isQwen4Host {
+    Unit = {
+      Description = "Slice for Qwen4 llama-server (systemd-oomd pressure boundary)";
+    };
+    Slice = {
+      ManagedOOMSwap = "kill";
+      ManagedOOMMemoryPressure = "kill";
+      ManagedOOMMemoryPressureLimit = "25%";
+    };
+  };
 
   systemd.user.services.qwen4-server = lib.mkIf isQwen4Host {
     Unit = {
@@ -93,13 +170,17 @@ in
         mmprojFile
         apiKeyFile
       ];
+      StartLimitBurst = 3;
+      StartLimitIntervalSec = 300;
     };
     Service = {
       Type = "simple";
+      Slice = "app-qwen4.slice";
       Environment = [
         "VK_DRIVER_FILES=${mesaVulkanIcd}"
         "VK_IMPLICIT_LAYER_PATH=${mesaVulkanImplicitLayerDir}"
       ];
+      ExecStartPre = lib.getExe qwen4CheckApiKey;
       ExecStart = lib.concatStringsSep " " [
         "${llamaCppVulkan}/bin/llama-server"
         "-m" modelFile
@@ -124,19 +205,18 @@ in
         "--host" "127.0.0.1"
         "--port" "8080"
       ];
+      ExecStartPost = "${lib.getExe qwen4WaitReady} $MAINPID";
       # Loading ~50 GiB of GGUF weights + Vulkan pipeline compilation takes ~30-60s.
       TimeoutStartSec = 180;
       TimeoutStopSec = 30;
       Restart = "on-failure";
       RestartSec = 5;
-      # Yield to orca-serve.service and interactive sessions under memory pressure:
-      # kernel OOM kills +500 before default 0, and systemd-oomd kills at 25% PSI
-      # before the host's 40% threshold (50-aggressive.conf) fires elsewhere.
+      # Prevent OOM-kill thrashing (SIGKILL) and config crash-loops (78 / EX_CONFIG).
+      RestartPreventExitStatus = [ "SIGKILL" 78 ];
+      # Kernel OOM yields qwen4-server (+500) before default-0 services such as
+      # orca-serve.service; systemd-oomd pressure monitoring lives on app-qwen4.slice.
       OOMScoreAdjust = 500;
       OOMPolicy = "kill";
-      ManagedOOMSwap = "kill";
-      ManagedOOMMemoryPressure = "kill";
-      ManagedOOMMemoryPressureLimit = "25%";
     };
     Install.WantedBy = [ "default.target" ];
   };
@@ -144,9 +224,17 @@ in
   systemd.user.services.cloudflared-ai = lib.mkIf isQwen4Host {
     Unit = {
       Description = "Cloudflare Tunnel for ai.ko.ag (Qwen4 llama-server)";
-      After = [ "network-online.target" ];
+      BindsTo = [ "qwen4-server.service" ];
+      PartOf = [ "qwen4-server.service" ];
+      After = [
+        "network-online.target"
+        "qwen4-server.service"
+      ];
       Wants = [ "network-online.target" ];
-      ConditionPathExists = cloudflaredConfig;
+      ConditionPathExists = [
+        cloudflaredConfig
+        cloudflaredCredentials
+      ];
     };
     Service = {
       Type = "simple";

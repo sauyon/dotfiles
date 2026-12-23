@@ -1,33 +1,40 @@
 #!/usr/bin/env bash
-# Cases for declarative Qwen4 llama-server (Vulkan + MTP) and ai.ko.ag
-# Cloudflare Tunnel landing on fujiwara and nowhere else:
+# Cases for declarative Qwen4 llama-server (Vulkan + MTP), app-qwen4.slice,
+# and ai.ko.ag Cloudflare Tunnel landing on fujiwara and nowhere else:
 #
 #   * fujiwara ships `llama-cpp-vulkan` (wrapped with Nix Mesa RADV ICD) and
 #     `cloudflared` in `home.packages`.
-#   * fujiwara defines `systemd.user.services.qwen4-server` enabled in
-#     `default.target`, ordered after `network-online.target` and
-#     `sops-nix.service`, guarded by `ConditionPathExists` for model, MTP
-#     draft, mmproj, and API key files, carrying OOM safety settings
-#     (`OOMScoreAdjust=500`, `OOMPolicy=kill`, `ManagedOOMSwap=kill`,
-#     `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=25%`),
-#     WITHOUT `Conflicts=comfyui.service`, with `TimeoutStartSec=180`,
-#     `Restart=on-failure`, Mesa RADV Vulkan `Environment`, and exact
-#     verified `ExecStart` flags (including `127.0.0.1:8080` and
-#     `--api-key-file`).
-#   * fujiwara defines `systemd.user.services.cloudflared-ai` enabled in
-#     `default.target`, ordered after `network-online.target`, guarded by
-#     `ConditionPathExists=/home/sauyon/.cloudflared/ai-config.yml`, running
+#   * fujiwara defines `systemd.user.slices.app-qwen4` carrying
+#     `ManagedOOMMemoryPressure=kill`, `ManagedOOMMemoryPressureLimit=25%`,
+#     and `ManagedOOMSwap=kill` (parent slice so systemd-oomd can kill its
+#     descendant `qwen4-server.service`).
+#   * fujiwara defines `systemd.user.services.qwen4-server` in
+#     `Slice=app-qwen4.slice`, enabled in `default.target`, ordered after
+#     `network-online.target` and `sops-nix.service`, guarded by
+#     `ConditionPathExists` for model, MTP draft, mmproj, and API key files,
+#     carrying `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3`,
+#     `StartLimitIntervalSec=300`, `RestartPreventExitStatus` containing
+#     `SIGKILL` and `78`, WITHOUT `Conflicts=comfyui.service`, with
+#     `TimeoutStartSec=180`, `Restart=on-failure`, Mesa RADV Vulkan
+#     `Environment`, `ExecStartPre` non-empty API key guard, `ExecStartPost`
+#     `/health` + `$MAINPID` readiness probe, and exact verified `ExecStart`
+#     flags (`127.0.0.1:8080`, `--api-key-file`).
+#   * fujiwara defines `systemd.user.services.cloudflared-ai` coupled to
+#     `qwen4-server.service` via `BindsTo`, `PartOf`, and `After`, guarded by
+#     `ConditionPathExists` on both `/home/sauyon/.cloudflared/ai-config.yml`
+#     and its referenced credentials JSON path, running
 #     `cloudflared tunnel --config /home/sauyon/.cloudflared/ai-config.yml run`
 #     with `Restart=on-failure` and `RestartSec=5`.
 #   * Built `llama-server --help` confirms support for `--spec-type`,
 #     `draft-mtp`, `--spec-draft-n-max`, `--load-mode`, `--lazy-mode`,
 #     `--mmproj`, `-md`, `--api-key-file`, `-fa`, `--cache-type-k`,
 #     `--cache-type-v`, `--jinja`, `--alias`.
-#   * On a host with a readable `/dev/dri/renderD128` AMD Vulkan device,
-#     `env -i llama-server --list-devices` detects Radeon / RADV cleanly.
+#   * On a host with a readable AMD `/dev/dri/renderD*` device (vendor 0x1002),
+#     `env -i llama-server --list-devices` detects Radeon / RADV cleanly with
+#     zero Vulkan Loader errors (skipped gracefully on non-AMD / CI hosts).
 #   * Every other host in `homeConfigurations` (including Darwin `mari`) has
-#     none of llama-cpp-vulkan, cloudflared, qwen4-server.service, or
-#     cloudflared-ai.service.
+#     none of llama-cpp-vulkan, cloudflared, app-qwen4.slice,
+#     qwen4-server.service, or cloudflared-ai.service.
 #
 #   ./tests/qwen4.sh
 #   ./tests/qwen4.sh /path/to/flake
@@ -37,6 +44,9 @@ set -o pipefail
 FLAKE="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 [ -f "$FLAKE/flake.nix" ] || { echo "no flake.nix in: $FLAKE" >&2; exit 1; }
 echo "testing $FLAKE"
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
 
 fails=0; n=0
 ok()  { n=$((n+1)); printf 'ok %d - %s\n' "$n" "$1"; }
@@ -67,7 +77,26 @@ else
   bad "fujiwara home.packages missing cloudflared"
 fi
 
-# ── Case 2: fujiwara systemd.user.services.qwen4-server ──────────────────────
+# ── Case 2: fujiwara systemd.user.slices.app-qwen4 ───────────────────────────
+slice_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.systemd.user.slices" \
+  --apply 's: if s ? "app-qwen4" then {
+    present = true;
+    managedOomSwap = s.app-qwen4.Slice.ManagedOOMSwap or "";
+    managedOomPressure = s.app-qwen4.Slice.ManagedOOMMemoryPressure or "";
+    managedOomPressureLimit = s.app-qwen4.Slice.ManagedOOMMemoryPressureLimit or "";
+  } else { present = false; }' 2>/dev/null) \
+  || { echo "could not evaluate fujiwara systemd.user.slices.app-qwen4" >&2; exit 1; }
+
+if [ "$(jq -r '.present' <<<"$slice_json")" = "true" ] \
+  && [ "$(jq -r '.managedOomSwap' <<<"$slice_json")" = "kill" ] \
+  && [ "$(jq -r '.managedOomPressure' <<<"$slice_json")" = "kill" ] \
+  && [ "$(jq -r '.managedOomPressureLimit' <<<"$slice_json")" = "25%" ]; then
+  ok "fujiwara defines app-qwen4.slice with ManagedOOMMemoryPressure=kill, Limit=25%, ManagedOOMSwap=kill"
+else
+  bad "fujiwara app-qwen4.slice unexpected: $slice_json"
+fi
+
+# ── Case 3: fujiwara systemd.user.services.qwen4-server ──────────────────────
 qwen_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.systemd.user.services" \
   --apply 's: if s ? "qwen4-server" then {
     present = true;
@@ -75,19 +104,22 @@ qwen_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.con
     wants = s.qwen4-server.Unit.Wants or [];
     conflicts = s.qwen4-server.Unit.Conflicts or [];
     conditions = s.qwen4-server.Unit.ConditionPathExists or [];
+    startLimitBurst = s.qwen4-server.Unit.StartLimitBurst or null;
+    startLimitInterval = s.qwen4-server.Unit.StartLimitIntervalSec or null;
     wantedBy = s.qwen4-server.Install.WantedBy or [];
     type = s.qwen4-server.Service.Type or "";
+    slice = s.qwen4-server.Service.Slice or "";
     env = s.qwen4-server.Service.Environment or [];
+    execStartPre = s.qwen4-server.Service.ExecStartPre or "";
     execStart = s.qwen4-server.Service.ExecStart or "";
+    execStartPost = s.qwen4-server.Service.ExecStartPost or "";
     timeoutStart = s.qwen4-server.Service.TimeoutStartSec or null;
     timeoutStop = s.qwen4-server.Service.TimeoutStopSec or null;
     restart = s.qwen4-server.Service.Restart or "";
     restartSec = s.qwen4-server.Service.RestartSec or null;
+    restartPrevent = s.qwen4-server.Service.RestartPreventExitStatus or null;
     oomScoreAdjust = s.qwen4-server.Service.OOMScoreAdjust or null;
     oomPolicy = s.qwen4-server.Service.OOMPolicy or "";
-    managedOomSwap = s.qwen4-server.Service.ManagedOOMSwap or "";
-    managedOomPressure = s.qwen4-server.Service.ManagedOOMMemoryPressure or "";
-    managedOomPressureLimit = s.qwen4-server.Service.ManagedOOMMemoryPressureLimit or "";
   } else { present = false; }' 2>/dev/null) \
   || { echo "could not evaluate fujiwara systemd.user.services.qwen4-server" >&2; exit 1; }
 
@@ -126,22 +158,23 @@ if [ "$cond_ok" -eq 1 ]; then
   ok "qwen4-server.service ConditionPathExists guards model, MTP, mmproj, and API key files"
 fi
 
-if [ "$(jq -r '.oomScoreAdjust' <<<"$qwen_json")" = "500" ] \
-  && [ "$(jq -r '.oomPolicy' <<<"$qwen_json")" = "kill" ] \
-  && [ "$(jq -r '.managedOomSwap' <<<"$qwen_json")" = "kill" ] \
-  && [ "$(jq -r '.managedOomPressure' <<<"$qwen_json")" = "kill" ] \
-  && [ "$(jq -r '.managedOomPressureLimit' <<<"$qwen_json")" = "25%" ]; then
-  ok "qwen4-server.service sets OOMScoreAdjust=500, OOMPolicy=kill, and ManagedOOMMemoryPressureLimit=25%"
+if [ "$(jq -r '.slice' <<<"$qwen_json")" = "app-qwen4.slice" ] \
+  && [ "$(jq -r '.oomScoreAdjust' <<<"$qwen_json")" = "500" ] \
+  && [ "$(jq -r '.oomPolicy' <<<"$qwen_json")" = "kill" ]; then
+  ok "qwen4-server.service runs in Slice=app-qwen4.slice with OOMScoreAdjust=500 and OOMPolicy=kill"
 else
-  bad "qwen4-server.service OOM settings unexpected: $(jq -c '{oomScoreAdjust,oomPolicy,managedOomSwap,managedOomPressure,managedOomPressureLimit}' <<<"$qwen_json")"
+  bad "qwen4-server.service slice/OOM settings unexpected: $(jq -c '{slice,oomScoreAdjust,oomPolicy}' <<<"$qwen_json")"
 fi
 
 if [ "$(jq -r '.restart' <<<"$qwen_json")" = "on-failure" ] \
   && [ "$(jq -r '.restartSec' <<<"$qwen_json")" = "5" ] \
-  && [ "$(jq -r '.timeoutStart' <<<"$qwen_json")" -ge 120 ]; then
-  ok "qwen4-server.service sets Restart=on-failure, RestartSec=5, and TimeoutStartSec>=120"
+  && [ "$(jq -r '.timeoutStart' <<<"$qwen_json")" -ge 120 ] \
+  && [ "$(jq -r '.startLimitBurst' <<<"$qwen_json")" = "3" ] \
+  && [ "$(jq -r '.startLimitInterval' <<<"$qwen_json")" = "300" ] \
+  && jq -e '(.restartPrevent | if type == "array" then map(tostring) else [tostring] end) | (index("SIGKILL") != null and index("78") != null)' <<<"$qwen_json" >/dev/null; then
+  ok "qwen4-server.service sets Restart=on-failure, RestartPreventExitStatus=SIGKILL/78, StartLimitBurst=3/300s, TimeoutStartSec>=120"
 else
-  bad "qwen4-server.service restart/timeout settings unexpected: $(jq -c '{restart,restartSec,timeoutStart}' <<<"$qwen_json")"
+  bad "qwen4-server.service restart/limit settings unexpected: $(jq -c '{restart,restartSec,timeoutStart,startLimitBurst,startLimitInterval,restartPrevent}' <<<"$qwen_json")"
 fi
 
 if jq -e '.env | any(startswith("VK_DRIVER_FILES=") and endswith("/share/vulkan/icd.d/radeon_icd.x86_64.json"))' <<<"$qwen_json" >/dev/null \
@@ -189,7 +222,79 @@ if [ "$flags_ok" -eq 1 ]; then
   ok "qwen4-server.service ExecStart carries all verified Qwen4/MTP/mmproj/security flags (127.0.0.1:8080)"
 fi
 
-# Verify rendered systemd unit text actually emits multiple ConditionPathExists lines
+# Verify ExecStartPre (API key non-empty guard) & ExecStartPost (/health probe)
+exec_pre=$(jq -r '.execStartPre | if type == "array" then join("\n") else . end' <<<"$qwen_json")
+exec_post=$(jq -r '.execStartPost | if type == "array" then join("\n") else . end' <<<"$qwen_json")
+if grep -Fq '/bin/qwen4-check-api-key' <<<"$exec_pre"; then
+  ok "qwen4-server.service ExecStartPre invokes qwen4-check-api-key"
+else
+  bad "qwen4-server.service ExecStartPre unexpected: $exec_pre"
+fi
+
+if grep -Fq '/bin/qwen4-wait-ready' <<<"$exec_post" && grep -Fq '$MAINPID' <<<"$exec_post"; then
+  ok "qwen4-server.service ExecStartPost invokes qwen4-wait-ready with \$MAINPID"
+else
+  bad "qwen4-server.service ExecStartPost unexpected: $exec_post"
+fi
+
+# Behavioral checks on qwen4-check-api-key & qwen4-wait-ready scripts
+pre_drv=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.fujiwara.config.systemd.user.services.qwen4-server.Service" \
+  --apply 's:
+    let es = if builtins.isList s.ExecStartPre then builtins.head s.ExecStartPre else s.ExecStartPre;
+        drvs = builtins.attrNames (builtins.getContext es);
+    in if drvs == [] then "" else builtins.head drvs' 2>/dev/null || true)
+pre_out=$([ -n "$pre_drv" ] && nix build --no-link --print-out-paths "${pre_drv}^out" 2>/dev/null || true)
+if [ -n "$pre_out" ] && [ -x "$pre_out/bin/qwen4-check-api-key" ]; then
+  printf '   \n\t\n' > "$tmp_dir/empty-key"
+  printf 'test-secret-token\n' > "$tmp_dir/valid-key"
+  set +e
+  QWEN4_API_KEY_FILE="$tmp_dir/nonexistent" "$pre_out/bin/qwen4-check-api-key" >/dev/null 2>&1
+  rc_missing=$?
+  QWEN4_API_KEY_FILE="$tmp_dir/empty-key" "$pre_out/bin/qwen4-check-api-key" >/dev/null 2>&1
+  rc_empty=$?
+  QWEN4_API_KEY_FILE="$tmp_dir/valid-key" "$pre_out/bin/qwen4-check-api-key" >/dev/null 2>&1
+  rc_valid=$?
+  set -e
+  if [ "$rc_missing" -eq 78 ] && [ "$rc_empty" -eq 78 ] && [ "$rc_valid" -eq 0 ]; then
+    ok "qwen4-check-api-key exits 78 on missing/whitespace-only key and 0 on non-empty key"
+  else
+    bad "qwen4-check-api-key behavior unexpected (missing=$rc_missing empty=$rc_empty valid=$rc_valid)"
+  fi
+else
+  bad "failed to build qwen4-check-api-key (${pre_drv:-<none>})"
+fi
+
+post_drv=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.fujiwara.config.systemd.user.services.qwen4-server.Service" \
+  --apply 's:
+    let es = if builtins.isList s.ExecStartPost then builtins.head s.ExecStartPost else s.ExecStartPost;
+        drvs = builtins.attrNames (builtins.getContext es);
+    in if drvs == [] then "" else builtins.head drvs' 2>/dev/null || true)
+post_out=$([ -n "$post_drv" ] && nix build --no-link --print-out-paths "${post_drv}^out" 2>/dev/null || true)
+if [ -n "$post_out" ] && [ -x "$post_out/bin/qwen4-wait-ready" ]; then
+  post_src=$(cat "$post_out/bin/qwen4-wait-ready")
+  if grep -Fq 'http://127.0.0.1:8080/health' <<<"$post_src" && grep -Fq 'kill -0' <<<"$post_src"; then
+    ok "qwen4-wait-ready polls http://127.0.0.1:8080/health and checks MAINPID liveness"
+  else
+    bad "qwen4-wait-ready missing /health URL or kill -0 check"
+  fi
+  # Dead PID must fail immediately rather than hanging
+  (exit 0) &
+  dead_pid=$!
+  wait "$dead_pid"
+  set +e
+  "$post_out/bin/qwen4-wait-ready" "$dead_pid" >/dev/null 2>&1
+  rc_dead=$?
+  set -e
+  if [ "$rc_dead" -ne 0 ]; then
+    ok "qwen4-wait-ready exits non-zero immediately when MAINPID is dead"
+  else
+    bad "qwen4-wait-ready unexpectedly succeeded for dead MAINPID"
+  fi
+else
+  bad "failed to build qwen4-wait-ready (${post_drv:-<none>})"
+fi
+
+# Verify rendered systemd unit text emits all 4 ConditionPathExists= directives
 unit_drv=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.fujiwara.config.xdg.configFile" \
   --apply 'f: builtins.head (builtins.attrNames (builtins.getContext f."systemd/user/qwen4-server.service".source))' 2>/dev/null || true)
 unit_text=""
@@ -203,12 +308,14 @@ else
   bad "rendered qwen4-server.service unit ConditionPathExists= count unexpected"
 fi
 
-# ── Case 3: fujiwara systemd.user.services.cloudflared-ai ────────────────────
+# ── Case 4: fujiwara systemd.user.services.cloudflared-ai ────────────────────
 cf_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.config.systemd.user.services" \
   --apply 's: if s ? "cloudflared-ai" then {
     present = true;
+    bindsTo = s.cloudflared-ai.Unit.BindsTo or [];
+    partOf = s.cloudflared-ai.Unit.PartOf or [];
     after = s.cloudflared-ai.Unit.After or [];
-    condition = s.cloudflared-ai.Unit.ConditionPathExists or "";
+    conditions = s.cloudflared-ai.Unit.ConditionPathExists or [];
     wantedBy = s.cloudflared-ai.Install.WantedBy or [];
     restart = s.cloudflared-ai.Service.Restart or "";
     restartSec = s.cloudflared-ai.Service.RestartSec or null;
@@ -222,14 +329,22 @@ else
   bad "fujiwara missing systemd.user.services.cloudflared-ai"
 fi
 
-if jq -e '.after | index("network-online.target") != null' <<<"$cf_json" >/dev/null \
+if jq -e '.bindsTo | index("qwen4-server.service") != null' <<<"$cf_json" >/dev/null \
+  && jq -e '.partOf | index("qwen4-server.service") != null' <<<"$cf_json" >/dev/null \
+  && jq -e '.after | index("network-online.target") != null' <<<"$cf_json" >/dev/null \
+  && jq -e '.after | index("qwen4-server.service") != null' <<<"$cf_json" >/dev/null \
   && jq -e '.wantedBy | index("default.target") != null' <<<"$cf_json" >/dev/null \
-  && [ "$(jq -r '.condition' <<<"$cf_json")" = "/home/sauyon/.cloudflared/ai-config.yml" ] \
   && [ "$(jq -r '.restart' <<<"$cf_json")" = "on-failure" ] \
   && [ "$(jq -r '.restartSec' <<<"$cf_json")" = "5" ]; then
-  ok "cloudflared-ai.service sets After=network-online.target, ConditionPathExists, Restart=on-failure, RestartSec=5"
+  ok "cloudflared-ai.service couples to qwen4-server.service via BindsTo, PartOf, and After"
 else
-  bad "cloudflared-ai.service unit settings unexpected: $cf_json"
+  bad "cloudflared-ai.service coupling/unit settings unexpected: $cf_json"
+fi
+
+if jq -e '(.conditions | if type == "array" then . else [.] end) | (index("/home/sauyon/.cloudflared/ai-config.yml") != null and any(startswith("/home/sauyon/.cloudflared/") and endswith(".json")))' <<<"$cf_json" >/dev/null; then
+  ok "cloudflared-ai.service ConditionPathExists guards both ai-config.yml and its credentials JSON"
+else
+  bad "cloudflared-ai.service ConditionPathExists missing config or credentials JSON: $(jq -c '.conditions' <<<"$cf_json")"
 fi
 
 cf_exec=$(jq -r '.execStart | if type == "array" then join("\n") else . end' <<<"$cf_json")
@@ -239,7 +354,7 @@ else
   bad "cloudflared-ai.service ExecStart unexpected: $cf_exec"
 fi
 
-# ── Case 4: Built llama-server CLI flag & Vulkan device verification ─────────
+# ── Case 5: Built llama-server CLI flag & Vulkan device verification ─────────
 llama_drv=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.fujiwara.config.home.packages" \
   --apply 'ps:
     let m = builtins.filter (p: builtins.substring 0 17 (p.name or "") == "llama-cpp-vulkan-") ps;
@@ -279,8 +394,20 @@ if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
     ok "built llama-server --help confirms --spec-type, draft-mtp, --load-mode, --lazy-mode, --mmproj, -md, --api-key-file, and KV/FA flags"
   fi
 
-  # Verify clean-env Vulkan GPU detection when running on a host with an AMD GPU
-  if [ -r /dev/dri/renderD128 ]; then
+  # Verify clean-env Vulkan GPU detection only on hosts with readable AMD GPU
+  # render nodes (PCI vendor 0x1002); skip cleanly on Intel/CI hosts.
+  has_amd_gpu=0
+  for render_node in /dev/dri/renderD*; do
+    [ -r "$render_node" ] || continue
+    dev_name=$(basename "$render_node")
+    vendor_file="/sys/class/drm/${dev_name}/device/vendor"
+    if [ -r "$vendor_file" ] && [ "$(cat "$vendor_file" 2>/dev/null)" = "0x1002" ]; then
+      has_amd_gpu=1
+      break
+    fi
+  done
+
+  if [ "$has_amd_gpu" -eq 1 ]; then
     dev_out=$(env -i PATH=/usr/bin:/bin HOME="${HOME:-/tmp}" \
       VK_LOADER_DEBUG=error,warn \
       "$llama_out/bin/llama-server" --list-devices 2>&1 || true)
@@ -295,19 +422,20 @@ if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
       ok "clean-env llama-server --list-devices produces zero Vulkan Loader errors"
     fi
   else
-    ok "skipped live Vulkan GPU probe (/dev/dri/renderD128 not readable in this environment)"
+    ok "skipped live AMD Vulkan GPU probe (no readable AMD 0x1002 /dev/dri/renderD* device in this environment)"
   fi
 else
   bad "failed to build llama-cpp-vulkan binary (${llama_drv:-<none>})"
 fi
 
-# ── Case 5: no leakage onto non-fujiwara hosts (Linux or Darwin) ─────────────
+# ── Case 6: no leakage onto non-fujiwara hosts (Linux or Darwin) ─────────────
 for h in $hosts; do
   [ "$h" = "fujiwara" ] && continue
   leak_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.$h.config" \
     --apply 'c: {
       hasLlama = builtins.any (p: builtins.substring 0 17 (p.name or "") == "llama-cpp-vulkan-") c.home.packages;
       hasCloudflared = builtins.any (p: (p.pname or "") == "cloudflared") c.home.packages;
+      hasSlice = (c.systemd.user.slices or {}) ? "app-qwen4";
       hasQwenSvc = (c.systemd.user.services or {}) ? "qwen4-server";
       hasCfSvc = (c.systemd.user.services or {}) ? "cloudflared-ai";
     }' 2>/dev/null) \
@@ -316,11 +444,12 @@ for h in $hosts; do
   leaks=$(jq -r '[
     (if .hasLlama then "llama-cpp-vulkan" else empty end),
     (if .hasCloudflared then "cloudflared" else empty end),
+    (if .hasSlice then "app-qwen4.slice" else empty end),
     (if .hasQwenSvc then "qwen4-server.service" else empty end),
     (if .hasCfSvc then "cloudflared-ai.service" else empty end)
   ] | join(", ")' <<<"$leak_json")
   if [ -z "$leaks" ]; then
-    ok "$h has no llama-cpp-vulkan, cloudflared, qwen4-server, or cloudflared-ai"
+    ok "$h has no llama-cpp-vulkan, cloudflared, app-qwen4.slice, qwen4-server, or cloudflared-ai"
   else
     bad "$h leaked qwen4 artifacts: $leaks"
   fi

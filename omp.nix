@@ -1,9 +1,10 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, isWorkHost, ... }:
 
 let
   # Providers and models for omp (oh-my-pi, https://omp.sh), the interactive
   # coding agent.
   #
+  # The `modular` provider (work hosts only — see `workHosts` in home.nix):
   # Modular's own `setup-mcloud.py` is the upstream for this list, with two
   # deliberate differences:
   #   - the provider is `modular`, not `mcloud`: `mcloud` is Modular's
@@ -38,64 +39,70 @@ let
   };
 
   ompModels = {
-    providers.modular = {
-      baseUrl = "https://api.modular.com/v1";
-      api = "openai-completions";
-      # A leading `!` makes omp run the rest via /bin/sh and use its trimmed
-      # stdout as the key (verified on 18.20.1: `!echo bogus` 401s). It runs
-      # once per omp process and caches the result for that process's life, so
-      # a rotation reaches every omp started after it; running sessions keep
-      # the old key until restarted. Baking the key in at activation instead
-      # went stale: the step ran "after sops-nix" yet still read the old
-      # secret on the first switch after a rotation.
-      apiKey = "!${pkgs.coreutils}/bin/cat ${config.home.homeDirectory}/.config/modular/api-key";
-      models = [
-        (model "zai-org/glm-5.3" 1048576 false)
-        (model "minimax/minimax-m3" 1048576 true)
-        (model "google/gemma-4-31b-it" 262144 true)
-        (model "qwen/qwen3.8-27b" 262144 true)
-      ];
-    };
-
-    # Local Qwen4-35B-A3B Uncensored (dealignai Q6_K + MTP + mmproj) served on
-    # fujiwara via llama.cpp Vulkan behind cloudflared at ai.ko.ag.
-    #
-    # Probed 2026-12-07 against llama-server b13042:
-    #   - contextWindow = 262144 (n_ctx_slot = 262144; qwen4.nix serves -c 262144
-    #     with --parallel 1).
-    #   - OpenRouter `reasoning: {effort}` and top-level `enable_thinking: false`
-    #     are ignored by Qwen4's chat template on llama-server; top-level
-    #     `reasoning_effort` (`thinkingFormat = "openai"`) toggles thinking off
-    #     with `"none"` and steers depth with `"low"`, `"high"`, or `"xhigh"`.
-    #   - Sending `"minimal"`, `"medium"`, or `"max"` 400s from the template, so
-    #     `reasoningEffortMap` maps all six omp tiers onto the three accepted ones.
-    providers.ko-ag = {
-      baseUrl = "https://ai.ko.ag/v1";
-      api = "openai-completions";
-      apiKey = "!${pkgs.coreutils}/bin/cat ${config.home.homeDirectory}/.config/llama-qwen4/api-key";
-      models = [
-        {
-          id = "qwen4-35b-a3b-uncensored";
-          contextWindow = 262144;
-          reasoning = true;
-          input = [ "text" "image" ];
-          compat = {
-            thinkingFormat = "openai";
-            supportsReasoningEffort = true;
-            reasoningContentField = "reasoning_content";
-            reasoningEffortMap = {
-              minimal = "low";
-              low = "low";
-              medium = "high";
-              high = "high";
-              xhigh = "xhigh";
-              max = "xhigh";
+    providers = lib.optionalAttrs isWorkHost {
+      modular = {
+        baseUrl = "https://api.modular.com/v1";
+        api = "openai-completions";
+        # A leading `!` makes omp run the rest via /bin/sh and use its trimmed
+        # stdout as the key (verified on 18.20.1: `!echo bogus` 401s). It runs
+        # once per omp process and caches the result for that process's life, so
+        # a rotation reaches every omp started after it; running sessions keep
+        # the old key until restarted. Baking the key in at activation instead
+        # went stale: the step ran "after sops-nix" yet still read the old
+        # secret on the first switch after a rotation.
+        apiKey = "!${pkgs.coreutils}/bin/cat ${config.home.homeDirectory}/.config/modular/api-key";
+        models = [
+          (model "zai-org/glm-5.3" 1048576 false)
+          (model "minimax/minimax-m3" 1048576 true)
+          (model "google/gemma-4-31b-it" 262144 true)
+          (model "qwen/qwen3.8-27b" 262144 true)
+        ];
+      };
+    } // {
+      # Local Qwen4-35B-A3B Uncensored (dealignai Q6_K + MTP + mmproj) served on
+      # fujiwara via llama.cpp Vulkan behind cloudflared at ai.ko.ag.
+      #
+      # Probed 2026-12-07 against llama-server b13042:
+      #   - contextWindow = 262144 (n_ctx_slot = 262144; qwen4.nix serves -c 262144
+      #     with --parallel 1).
+      #   - OpenRouter `reasoning: {effort}` and top-level `enable_thinking: false`
+      #     are ignored by Qwen4's chat template on llama-server; top-level
+      #     `reasoning_effort` (`thinkingFormat = "openai"`) toggles thinking off
+      #     with `"none"` and steers depth with `"low"`, `"high"`, or `"xhigh"`.
+      #   - Sending `"minimal"`, `"medium"`, or `"max"` 400s from the template, so
+      #     `reasoningEffortMap` maps all six omp tiers onto the three accepted ones.
+      ko-ag = {
+        baseUrl = "https://ai.ko.ag/v1";
+        api = "openai-completions";
+        apiKey = "!${pkgs.coreutils}/bin/cat ${config.home.homeDirectory}/.config/llama-qwen4/api-key";
+        models = [
+          {
+            id = "qwen4-35b-a3b-uncensored";
+            contextWindow = 262144;
+            reasoning = true;
+            input = [ "text" "image" ];
+            compat = {
+              thinkingFormat = "openai";
+              supportsReasoningEffort = true;
+              reasoningContentField = "reasoning_content";
+              reasoningEffortMap = {
+                minimal = "low";
+                low = "low";
+                medium = "high";
+                high = "high";
+                xhigh = "xhigh";
+                max = "xhigh";
+              };
             };
-          };
-        }
-      ];
+          }
+        ];
+      };
     };
   };
+
+  defaultModel =
+    if isWorkHost then "modular/zai-org/glm-5.3"
+    else "ko-ag/qwen4-35b-a3b-uncensored";
 
   # JSON is valid YAML.
   modelsTemplate = pkgs.writeText "omp-models.yml" (builtins.toJSON ompModels);
@@ -129,7 +136,7 @@ in
     DEST="$HOME/.omp/agent/config.yml"
     [ -f "$DEST" ] || $DRY_RUN_CMD sh -c 'echo "{}" > "'"$DEST"'"'
     $DRY_RUN_CMD ${pkgs.yq-go}/bin/yq \
-      '.modelRoles.default = "modular/zai-org/glm-5.3" | .setupVersion = (.setupVersion // 2)' \
+      '.modelRoles.default = "${defaultModel}" | .setupVersion = (.setupVersion // 2)' \
       "$DEST" > "$DEST.new"
     $DRY_RUN_CMD chmod 0600 "$DEST.new"
     $DRY_RUN_CMD mv "$DEST.new" "$DEST"

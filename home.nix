@@ -66,10 +66,11 @@ let
   isArchHost = !isDarwin && builtins.elem hostname archHosts;
 
   # The employer-owned boxes. Anything that exists only to reach the work
-  # world (the Slack desktop app, today) gates on this so it never lands on a
-  # personal host. shiori still gets at work Slack, but through the
-  # work-slack waypipe forward (private.waypipe), which runs the app on
-  # utsuho -- nothing work-side is installed locally there.
+  # world (the Slack desktop app, Modular API key and omp/Zed Modular models,
+  # the work Zen profile) gates on this so it never lands on a personal host.
+  # shiori still gets at work Slack, but through the work-slack waypipe forward
+  # (private.waypipe), which runs the app on utsuho -- nothing work-side is
+  # installed locally there.
   workHosts = [ "utsuho" "kyuusaku" ];
   isWorkHost = builtins.elem hostname workHosts;
 
@@ -2584,13 +2585,7 @@ in
 
   # Every secret is behind isSecretsHost, as one set: a single one declared for
   # a host outside the fleet switches the whole sops-nix module back on there.
-  sops.secrets = lib.mkIf isSecretsHost {
-    # ── Modular API (omp, zed) ──────────────────────────────────────────────────
-    modularApiKey = {
-      path = "${config.home.homeDirectory}/.config/modular/api-key";
-      mode = "0600";
-    };
-
+  sops.secrets = lib.mkIf isSecretsHost ({
     # ── Local Qwen4 llama-server via ai.ko.ag (omp) ────────────────────────────
     qwen4ApiKey = {
       path = "${config.home.homeDirectory}/.config/llama-qwen4/api-key";
@@ -2666,7 +2661,13 @@ in
     firefoxRelayApiToken = {
       mode = "0600";
     };
-  };
+  } // lib.optionalAttrs isWorkHost {
+    # ── Modular API (omp, zed; work hosts only) ────────────────────────────────
+    modularApiKey = {
+      path = "${config.home.homeDirectory}/.config/modular/api-key";
+      mode = "0600";
+    };
+  });
 
   # ── Global Claude preferences (loaded into every conversation) ────────────
   home.file.".claude/CLAUDE.md".source = ./home/.claude/CLAUDE.md;
@@ -3887,6 +3888,7 @@ in
   nixpkgs.config.allowUnfree = true;
   _module.args.patchedNodejs_24 = patchedNodejs_24;
   _module.args.isCursorHost = isCursorHost;
+  _module.args.isWorkHost = isWorkHost;
   _module.args.hostNssDir = hostNssDir;
 
   nixpkgs.overlays = [

@@ -173,7 +173,7 @@ for sub in request mail-exec token; do
   done
 done
 
-for tok in kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace; do
+for tok in kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace --why-not-narrower; do
   if grep -Fq -- "$tok" <<<"$help_out"; then
     pass "$host: --help documents $tok"
   else
@@ -212,7 +212,7 @@ check_fail_contains() {
   local want_substr="$3"
   shift 3
   local cmd_out cmd_rc
-  cmd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$T/cache" KO_AUTH_SECRET_FILE="$T/secret" "$bin" "$@" 2>&1)
+  cmd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$T/cache" KO_AUTH_SECRET_FILE="$T/secret" KO_AUTH_URL=http://127.0.0.1:1 "$bin" "$@" 2>&1)
   cmd_rc=$?
   if [ "$cmd_rc" -eq "$want_rc" ] && grep -Fq -- "$want_substr" <<<"$cmd_out"; then
     pass "$host: $desc"
@@ -304,9 +304,27 @@ check_fail_contains "request rejects whitespace-only --reason" 1 \
 check_fail_contains "request kube:secrets rejects empty --reason" 1 \
   "--reason is required" \
   request --target kube --scope kube:secrets --namespace default --reason ""
-check_fail_contains "request kube:breakglass rejects missing --reason" 1 \
-  "--reason is required" \
-  request --target kube --scope kube:breakglass
+for sub in request token; do
+  sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
+  if grep -Fq -- "-why-not-narrower" <<<"$sub_out"; then
+    pass "$host: ko-auth $sub --help documents -why-not-narrower"
+  else
+    fail "$host" "ko-auth $sub --help missing -why-not-narrower"
+  fi
+
+  # Keep approval checks offline even if a future CLI skips validation.
+  args=("$sub" --target kube --scope kube:breakglass)
+  check_fail_contains "$sub kube:breakglass rejects missing --reason" 1 \
+    "requires a concrete --reason" "${args[@]}"
+  check_fail_contains "$sub kube:breakglass rejects vague incidents" 1 \
+    "requires a concrete --reason" "${args[@]}" --reason "emergency cluster admin" \
+    --why-not-narrower "Argo cannot sync while admission is blocked"
+  check_fail_contains "$sub kube:breakglass requires justification" 1 \
+    "concrete --why-not-narrower" "${args[@]}" --reason "Restore failed apiserver webhook"
+  check_fail_contains "$sub redirects app Secret operations" 1 \
+    "--scope kube:secrets --namespace <ns>" "${args[@]}" --reason "Patch Secret in namespace bazarr" \
+    --why-not-narrower "Argo cannot sync while admission is blocked"
+done
 check_fail_contains "mail-exec rejects missing --reason when prompting" 1 \
   "--reason is required" \
   mail-exec --scope mail:read

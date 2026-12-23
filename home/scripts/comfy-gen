@@ -1661,7 +1661,9 @@ def _verify_png_zlib_frame(
                         return False
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("deadline exceeded")
-        tail = decomp.flush(max_allowed - out_len)
+        if not decomp.eof or decomp.unconsumed_tail:
+            return False
+        tail = decomp.flush(min(max_allowed - out_len, 16384))
         if tail and not _consume_piece(tail):
             return False
     except zlib.error:

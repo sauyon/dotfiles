@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.parse
 import zlib
@@ -1335,6 +1336,22 @@ class ComfyGenTest(unittest.TestCase):
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
+            # 59-byte truncated 1x89,478,485 16-bit RGBA PNG must not trigger a 768 MiB zlib.flush malloc
+            trunc_huge_png = (
+                PNG_HEADER
+                + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 89_478_485, 16, 6, 0, 0, 0))
+                + _png_chunk(b"IDAT", b"\x78\x9c")
+                + _png_chunk(b"IEND", b"")
+            )
+            self.assertEqual(len(trunc_huge_png), 59)
+            tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                self.assertFalse(COMFY_GEN._is_valid_image_payload(trunc_huge_png))
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 8 * 1024 * 1024)
             self.assertFalse(COMFY_GEN._is_valid_image_payload(width_only_tiff))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(fake_avif))
 

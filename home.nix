@@ -21,6 +21,7 @@
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   hostname = machine.hostname;
+  fjClientId = import ./home/forgejo-cli/client-id.nix machine.hostname;
   isDesktop = machine.gui or true;
   # Orca (orca.nix). Where it is installed it owns agent worktrees — the GUI
   # app on a desktop, or the `orca serve` runtime (machine.orca-serve) on a
@@ -3138,7 +3139,18 @@ in
   # Only the client-id table is declarative — it is a public-client PKCE ID, not
   # a credential. The tokens `fj auth login` mints stay unmanaged in
   # $XDG_DATA_HOME/forgejo-cli/keys.json; see git-credential-fj above.
-  xdg.configFile."forgejo-cli/client_ids".source = ./home/forgejo-cli/client_ids;
+  xdg.configFile."forgejo-cli/client_ids".text = "forge.ko.ag ${fjClientId}\n";
+  # Keep Home Manager's collision checks. In particular, an identical regular
+  # file left behind by a manual bootstrap must not become a writable override.
+  home.activation.checkFjClientId = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+    (
+      ids=${lib.escapeShellArg config.xdg.configHome}/forgejo-cli/client_ids
+      if [[ ! -L "$ids" || -w "$ids" ]] ||
+         ! ${pkgs.diffutils}/bin/cmp "$ids" ${config.xdg.configFile."forgejo-cli/client_ids".source} >/dev/null; then
+        echo "Warning: check $ids for a stale override. Expected a read-only Home Manager link for ${hostname}." >&2
+      fi
+    )
+  '';
 
   home.file.".local/bin/hyprland-graceful-exit" = lib.mkIf (!isDarwin && isDesktop) {
     executable = true;

@@ -59,7 +59,7 @@ MAX_EPRINT_LEN = 2048
 ALLOWED_PILLOW_FORMATS = frozenset({"PNG", "WEBP"})
 MAX_SEED = (1 << 53) - 1
 _URL_TOKEN_RE = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]{0,15})?://\S+")
-_AUTH_HEADER_RE = re.compile(r"(?i)(?:Bearer|Basic)\s+\S+")
+_AUTH_HEADER_RE = re.compile(r"(?i)(?:Bearer|Basic)(?:\s|\\[tnrvf]|\\x[0-9a-fA-F]{2})+\S+")
 _ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)")
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
@@ -94,6 +94,10 @@ class ComfyError(Exception):
 
 def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _has_surrogates(value: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
 
 
 def _strip_terminal_controls(text: str) -> str:
@@ -319,6 +323,7 @@ def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]
         "/" in filename
         or "\\" in filename
         or _has_control_chars(filename)
+        or _has_surrogates(filename)
         or filename in (".", "..")
     ):
         raise ComfyError("unsafe output filename from ComfyUI")
@@ -330,7 +335,7 @@ def validate_output_components(filename: Any, subfolder: Any) -> tuple[str, str]
     else:
         raise ComfyError("invalid output subfolder from ComfyUI")
 
-    if _has_control_chars(sub) or "\\" in sub:
+    if _has_control_chars(sub) or _has_surrogates(sub) or "\\" in sub:
         raise ComfyError("unsafe output subfolder from ComfyUI")
     if sub:
         if sub.startswith("/"):
@@ -1175,6 +1180,7 @@ def submit_prompt(
     if isinstance(prompt_id, str) and prompt_id:
         if (
             _has_control_chars(prompt_id)
+            or _has_surrogates(prompt_id)
             or any(ch.isspace() for ch in prompt_id)
             or "/" in prompt_id
             or "\\" in prompt_id
@@ -1271,6 +1277,8 @@ def extract_output_images(entry: dict[str, Any]) -> list[dict[str, str]]:
             img_type = img.get("type", "output")
             if not isinstance(img_type, str) or not img_type:
                 img_type = "output"
+            elif _has_control_chars(img_type) or _has_surrogates(img_type):
+                raise ComfyError("unsafe output type from ComfyUI")
             all_images.append(
                 {
                     "filename": filename,
@@ -1330,6 +1338,8 @@ def wait_for_completion(
                         raise ComfyError(f"ComfyUI execution failed: {err}")
                     if status.get("completed") is True or status.get("status_str") == "success":
                         images = extract_output_images(entry)
+                        if time.monotonic() >= deadline:
+                            raise ComfyError(f"timed out waiting for ComfyUI prompt {prompt_id}")
                         if not images:
                             raise ComfyError(
                                 f"ComfyUI prompt {prompt_id} completed with no output images"
@@ -1338,6 +1348,8 @@ def wait_for_completion(
                 else:
                     images = extract_output_images(entry)
                     if images:
+                        if time.monotonic() >= deadline:
+                            raise ComfyError(f"timed out waiting for ComfyUI prompt {prompt_id}")
                         return images
 
         remaining = deadline - time.monotonic()
@@ -1347,11 +1359,15 @@ def wait_for_completion(
 
 
 def build_view_url(base_url: str, img: dict[str, str]) -> str:
+    filename, subfolder = validate_output_components(img.get("filename"), img.get("subfolder", ""))
+    img_type = img.get("type", "output")
+    if not isinstance(img_type, str) or _has_control_chars(img_type) or _has_surrogates(img_type):
+        raise ComfyError("unsafe output type from ComfyUI")
     query = urllib.parse.urlencode(
         {
-            "filename": img["filename"],
-            "subfolder": img["subfolder"],
-            "type": img["type"],
+            "filename": filename,
+            "subfolder": subfolder,
+            "type": img_type,
         }
     )
     return f"{base_url}/view?{query}"
@@ -1507,6 +1523,7 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
     pos = 8
     seen_ihdr = False
     seen_plte = False
+    seen_trns = False
     plte_entries = 0
     idat_chunks: list[bytes] = []
     idat_finished = False
@@ -1562,6 +1579,21 @@ def _is_complete_png_stdlib(data: bytes) -> tuple[bool, int | None]:
                 return False, None
             seen_plte = True
             plte_entries = entries
+        elif chunk_type == b"tRNS":
+            if seen_trns or idat_chunks or color_type in (4, 6):
+                return False, None
+            if color_type == 0:
+                if chunk_len != 2:
+                    return False, None
+            elif color_type == 2:
+                if chunk_len != 6:
+                    return False, None
+            elif color_type == 3:
+                if not seen_plte or chunk_len == 0 or chunk_len > plte_entries:
+                    return False, None
+            else:
+                return False, None
+            seen_trns = True
         elif chunk_type == b"IDAT":
             if idat_finished:
                 return False, None
@@ -1645,6 +1677,9 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
     vp8_count = 0
     vp8l_count = 0
     alph_count = 0
+    iccp_count = 0
+    exif_count = 0
+    xmp_count = 0
     anim_count = 0
     anmf_count = 0
     first_chunk = True
@@ -1669,6 +1704,8 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
                 return False
             vp8x_count += 1
             vp8x_flags = data[payload_start]
+            if (vp8x_flags & 0xC1) != 0 or data[payload_start + 1:payload_start + 4] != b"\x00\x00\x00":
+                return False
         elif fourcc == b"VP8 ":
             if chunk_size == 0:
                 return False
@@ -1678,7 +1715,21 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
                 return False
             vp8l_count += 1
         elif fourcc == b"ALPH":
+            if chunk_size == 0 or alph_count > 0:
+                return False
             alph_count += 1
+        elif fourcc == b"ICCP":
+            if chunk_size == 0 or iccp_count > 0:
+                return False
+            iccp_count += 1
+        elif fourcc == b"EXIF":
+            if chunk_size == 0 or exif_count > 0:
+                return False
+            exif_count += 1
+        elif fourcc == b"XMP ":
+            if chunk_size == 0 or xmp_count > 0:
+                return False
+            xmp_count += 1
         elif fourcc == b"ANIM":
             if anim_count > 0 or chunk_size != 6:
                 return False
@@ -1720,8 +1771,17 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
         return False
     if vp8x_count == 0:
         return total_chunks == 1 and (vp8_count + vp8l_count) == 1
-    is_animated = bool(vp8x_flags & 0x02)
+    has_icc_flag = bool(vp8x_flags & 0x20)
     has_alpha_flag = bool(vp8x_flags & 0x10)
+    has_exif_flag = bool(vp8x_flags & 0x08)
+    has_xmp_flag = bool(vp8x_flags & 0x04)
+    is_animated = bool(vp8x_flags & 0x02)
+    if (iccp_count == 1) != has_icc_flag:
+        return False
+    if (exif_count == 1) != has_exif_flag:
+        return False
+    if (xmp_count == 1) != has_xmp_flag:
+        return False
     if anim_count > 0 or anmf_count > 0 or is_animated:
         return (
             is_animated
@@ -1733,9 +1793,9 @@ def _is_valid_webp_riff_structure(data: bytes) -> bool:
         )
     if (vp8_count + vp8l_count) != 1:
         return False
-    if alph_count > 0:
-        return alph_count == 1 and has_alpha_flag
-    return True
+    if vp8_count == 1:
+        return (alph_count == 1) == has_alpha_flag
+    return alph_count == 0
 
 
 def _is_valid_image_payload(data: bytes) -> bool:
@@ -1869,16 +1929,23 @@ def _replace_in_dir(
     if deadline is not None and time.monotonic() >= deadline:
         raise ComfyError("timed out while writing image output")
     tmp_name = _create_temp_in_dir_fd(dir_fd, name, data)
+    committed = False
     try:
         if deadline is not None and time.monotonic() >= deadline:
             raise ComfyError("timed out while writing image output")
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        committed = True
     except BaseException:
-        try:
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        except OSError:
-            pass
+        if not committed:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
         raise
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ComfyError(
+            f"timed out after writing image output (file was already written to {dir_path / name})"
+        )
 
 
 def _publish_no_clobber_in_dir(
@@ -1915,7 +1982,12 @@ def _publish_no_clobber_in_dir(
                 counter += 1
             try:
                 os.link(tmp_name, cand, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                return dir_path / cand
+                dest_path = dir_path / cand
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ComfyError(
+                        f"timed out after writing image output (file was already written to {dest_path})"
+                    )
+                return dest_path
             except FileExistsError:
                 _check_not_symlink_in_dir(dir_fd, dir_path, cand)
                 continue
@@ -2039,8 +2111,25 @@ def resolve_outputs_without_download(
 class _SanitizedArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # type: ignore[override]
         self.print_usage(sys.stderr)
-        clean = _sanitize_diag_str(message, max_len=400)
-        eprint(f"{self.prog}: error: {clean}")
+        if "unrecognized arguments:" in message:
+            safe_msg = "unrecognized arguments"
+        elif message.startswith("argument ") and ":" in message:
+            opt_part, rest = message.split(":", 1)
+            opt_clean = _sanitize_diag_str(opt_part, max_len=80)
+            rest_lower = rest.lower()
+            if "invalid choice:" in rest_lower:
+                safe_msg = f"{opt_clean}: invalid choice"
+            elif "invalid int value:" in rest_lower:
+                safe_msg = f"{opt_clean}: invalid int value"
+            elif "invalid float value:" in rest_lower:
+                safe_msg = f"{opt_clean}: invalid float value"
+            elif "expected " in rest_lower:
+                safe_msg = f"{opt_clean}: {_sanitize_diag_str(rest, max_len=120)}"
+            else:
+                safe_msg = f"{opt_clean}: invalid argument value"
+        else:
+            safe_msg = _sanitize_diag_str(message, max_len=240)
+        eprint(f"{self.prog}: error: {safe_msg}")
         self.exit(2)
 
 
@@ -2332,9 +2421,11 @@ def run(argv: list[str] | None = None) -> int:
     deadline = start + args.timeout
 
     prompt_id = submit_prompt(opener, base_url, payload, deadline=deadline)
-    eprint(f"comfy-gen: queued prompt_id={prompt_id} on {base_url}")
+    eprint(f"comfy-gen: queued prompt_id={prompt_id}")
 
     if args.no_wait:
+        if time.monotonic() >= deadline:
+            raise ComfyError(f"timed out submitting prompt {prompt_id}")
         elapsed = round(time.monotonic() - start, 3)
         if args.json_output:
             print(
@@ -2359,6 +2450,13 @@ def run(argv: list[str] | None = None) -> int:
         resolved_outputs = download_images(opener, base_url, images, args.output, deadline)
     else:
         resolved_outputs = resolve_outputs_without_download(base_url, images, default_output_dir())
+
+    if time.monotonic() >= deadline:
+        if args.output is not None and resolved_outputs:
+            raise ComfyError(
+                f"timed out after writing image output (file was already written to {resolved_outputs[-1]})"
+            )
+        raise ComfyError(f"timed out waiting for ComfyUI prompt {prompt_id}")
 
     elapsed = round(time.monotonic() - start, 3)
     eprint(f"comfy-gen: done in {elapsed:.2f}s ({len(resolved_outputs)} image(s))")

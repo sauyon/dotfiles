@@ -126,6 +126,36 @@ def make_nonalpha_chunk_png() -> bytes:
     return PNG_HEADER + ihdr + bad_chunk + idat + iend
 
 
+def make_rgba_png_with_dup_trns() -> bytes:
+    ihdr = _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+    trns = _png_chunk(b"tRNS", b"\x00\x00")
+    idat = _png_chunk(b"IDAT", zlib.compress(b"\x00\x01\x02\x03\xff"))
+    iend = _png_chunk(b"IEND", b"")
+    return PNG_HEADER + ihdr + trns + trns + idat + iend
+
+
+def make_webp_vp8x_missing_iccp(static_webp: bytes) -> bytes:
+    # Wrap a real VP8/VP8L chunk inside a VP8X container with ICC flag (0x20) set
+    # but NO ICCP chunk present.
+    assert static_webp[:4] == b"RIFF" and static_webp[8:12] == b"WEBP"
+    pos = 12
+    vp8_chunk = b""
+    while pos + 8 <= len(static_webp):
+        fourcc = static_webp[pos:pos + 4]
+        sz = struct.unpack("<I", static_webp[pos + 4:pos + 8])[0]
+        end = pos + 8 + sz + (sz & 1)
+        if fourcc in (b"VP8 ", b"VP8L"):
+            vp8_chunk = static_webp[pos:end]
+            break
+        pos = end
+    assert vp8_chunk
+    # VP8X: flags=0x20 (ICC), 3 reserved zero bytes, canvas width-1 (3B LE), height-1 (3B LE)
+    vp8x_payload = bytes([0x20, 0, 0, 0, 7, 0, 0, 7, 0, 0])
+    vp8x_chunk = b"VP8X" + struct.pack("<I", 10) + vp8x_payload
+    body = b"WEBP" + vp8x_chunk + vp8_chunk
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
 def make_simple_webp_with_trailing_alph(static_webp: bytes) -> bytes:
     assert static_webp[:4] == b"RIFF" and static_webp[8:12] == b"WEBP"
     trailing_alph = b"ALPH" + struct.pack("<I", 2) + b"\x00\x00"
@@ -259,7 +289,7 @@ class MockComfyHandler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/prompt":
+        if not self.path.endswith("/prompt"):
             self._send_json(404, {"error": "not found"})
             return
         length = int(self.headers.get("Content-Length", "0"))
@@ -931,12 +961,13 @@ class ComfyGenTest(unittest.TestCase):
             (make_2frame_apng(strip_frame2_zlib_trailer=True), "image/png", "valid image", None),
             (make_orphan_fctl_png(), "image/png", "valid image", None),
             (make_unknown_critical_chunk_png(), "image/png", "valid image", None),
-            # Strict PNG PLTE, consecutive IDAT, and ASCII-letter chunk type rules
+            # Strict PNG PLTE, tRNS, consecutive IDAT, and ASCII-letter chunk type rules
             (make_grayscale_png_with_plte(), "image/png", "valid image", None),
             (make_indexed_png(0, plte_entries=1, plte_after_idat=True), "image/png", "valid image", None),
             (make_indexed_png(255, plte_entries=1), "image/png", "valid image", None),
             (make_nonconsecutive_idat_png(), "image/png", "valid image", None),
             (make_nonalpha_chunk_png(), "image/png", "valid image", None),
+            (make_rgba_png_with_dup_trns(), "image/png", "valid image", None),
             # Degenerate 8-byte header-only TIFF and pixel-free width-only TIFF
             (b"II*\x00\x08\x00\x00\x00", "image/tiff", "valid image", None),
             (width_only_tiff, "image/tiff", "valid image", None),
@@ -997,18 +1028,22 @@ class ComfyGenTest(unittest.TestCase):
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_indexed_png(255, plte_entries=1)))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonconsecutive_idat_png()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(make_nonalpha_chunk_png()))
+            self.assertFalse(COMFY_GEN._is_valid_image_payload(make_rgba_png_with_dup_trns()))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(empty_idat_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zlib_empty_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(zip_bomb_png))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(width_only_tiff))
             self.assertFalse(COMFY_GEN._is_valid_image_payload(fake_avif))
 
-        # Simple WebP single-chunk rule: synthetic VP8 + trailing 2-byte ALPH must be rejected
+        # Simple WebP single-chunk rule & VP8X flag-to-chunk consistency
         synth_vp8 = b"VP8 " + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
         synth_simple = b"RIFF" + struct.pack("<I", 4 + len(synth_vp8)) + b"WEBP" + synth_vp8
         self.assertTrue(COMFY_GEN._is_valid_webp_riff_structure(synth_simple))
         self.assertFalse(
             COMFY_GEN._is_valid_webp_riff_structure(make_simple_webp_with_trailing_alph(synth_simple))
+        )
+        self.assertFalse(
+            COMFY_GEN._is_valid_webp_riff_structure(make_webp_vp8x_missing_iccp(synth_simple))
         )
 
         # http.client.IncompleteRead is handled cleanly as ComfyError without touching dest
@@ -1087,9 +1122,11 @@ class ComfyGenTest(unittest.TestCase):
             full_tiff2 = make_pillow_multiframe_image("TIFF")
             dup_vp8_webp = make_duplicate_vp8_webp(static_webp)
             trailing_alph_webp = make_simple_webp_with_trailing_alph(static_webp)
+            vp8x_missing_iccp = make_webp_vp8x_missing_iccp(static_webp)
             for bad_bytes, ctype, label in [
                 (dup_vp8_webp, "image/webp", "still WebP with duplicate VP8/VP8L chunk"),
                 (trailing_alph_webp, "image/webp", "simple WebP with trailing 2-byte ALPH chunk"),
+                (vp8x_missing_iccp, "image/webp", "WebP with VP8X ICC flag set but no ICCP chunk"),
                 (full_webp2[:-5], "image/webp", "truncated 2-frame WebP"),
                 (full_webp2[:-1], "image/webp", "1-byte truncated 2-frame WebP"),
                 (full_gif2, "image/gif", "unsupported GIF format"),
@@ -1184,6 +1221,27 @@ class ComfyGenTest(unittest.TestCase):
         with self.assertRaises(COMFY_GEN.ComfyError) as cm_long:
             COMFY_GEN.resolve_safe_path(self.output_dir, "", "a" * 300 + ".png")
         self.assertIn("inspect output path", str(cm_long.exception).lower())
+
+        # Lone Unicode surrogates in filename, subfolder, and prompt_id must raise ComfyError cleanly
+        with self.assertRaises(COMFY_GEN.ComfyError):
+            COMFY_GEN.validate_output_components("bad\ud800.png", "")
+        with self.assertRaises(COMFY_GEN.ComfyError):
+            COMFY_GEN.validate_output_components("ok.png", "sub\ud800dir")
+        with self.assertRaises(COMFY_GEN.ComfyError):
+            COMFY_GEN.build_view_url(
+                self.base_url, {"filename": "bad\ud800.png", "subfolder": "", "type": "output"}
+            )
+        fake_surr_opener = mock.Mock()
+        with mock.patch.object(
+            COMFY_GEN,
+            "http_request",
+            return_value=(b'{"prompt_id": "pid\\ud800bad", "node_errors": {}}', {}),
+        ):
+            with self.assertRaises(COMFY_GEN.ComfyError) as cm_surr:
+                COMFY_GEN.submit_prompt(
+                    fake_surr_opener, self.base_url, {"prompt": {}}, time.monotonic() + 5.0
+                )
+        self.assertIn("prompt_id", str(cm_surr.exception).lower())
 
         # Symlink inside -o <dir> target must also be refused without touching outside file
         pid = "pid-dir-symlink"
@@ -1309,26 +1367,46 @@ class ComfyGenTest(unittest.TestCase):
             self.assertIn("malformed hostname", r_host.stderr.lower())
             self.assertNotIn("traceback", r_host.stderr.lower())
 
-        # argparse errors must strip ESC sequences and redact URL tokens wholesale
-        # (including IPv6 brackets, semicolons, query tokens) and Basic/Bearer auth
+        # argparse errors must never echo raw unrecognized arguments or invalid flag values
+        # (including ESC sequences, URL creds, IPv6/semicolon URLs, and Bearer\tSECRET).
         r_arg_err = self.run_cli(
             [
                 "--unknown-flag=\x1b[31mhttp://u:supersecret@h/p?token=querysecret#frag",
                 "http://[::1]/?token=IPV6_SECRET",
                 "http://u:p;SEMI_SECRET@host/",
                 "Basic c2VjcmV0",
+                "Bearer\tTAB_SECRET",
                 "hi",
             ]
         )
         self.assertEqual(r_arg_err.returncode, 2)
-        self.assertNotIn("\x1b", r_arg_err.stderr)
-        self.assertNotIn("supersecret", r_arg_err.stderr)
-        self.assertNotIn("querysecret", r_arg_err.stderr)
-        self.assertNotIn("IPV6_SECRET", r_arg_err.stderr)
-        self.assertNotIn("SEMI_SECRET", r_arg_err.stderr)
-        self.assertNotIn("c2VjcmV0", r_arg_err.stderr)
-        self.assertIn("<redacted-url>", r_arg_err.stderr)
-        self.assertIn("<redacted-auth>", r_arg_err.stderr)
+        self.assertIn("unrecognized arguments", r_arg_err.stderr)
+        for leak in ("\x1b", "supersecret", "querysecret", "IPV6_SECRET", "SEMI_SECRET", "c2VjcmV0", "TAB_SECRET"):
+            self.assertNotIn(leak, r_arg_err.stderr)
+
+        for flag_args in (
+            ["--steps", "Bearer\tSTEP_SECRET", "hi"],
+            ["--model", "Bearer\tMODEL_SECRET", "hi"],
+        ):
+            r_flag = self.run_cli(flag_args)
+            self.assertEqual(r_flag.returncode, 2)
+            self.assertNotIn("STEP_SECRET", r_flag.stderr)
+            self.assertNotIn("MODEL_SECRET", r_flag.stderr)
+
+        # Queued stderr must never echo a private base URL path
+        self.state.prompt_response = {"prompt_id": "pid-priv-path", "number": 1, "node_errors": {}}
+        r_priv = self.run_cli(
+            ["--url", f"{self.base_url}/private-secret-path", "--no-wait", "hi"]
+        )
+        self.assertEqual(r_priv.returncode, 0, r_priv.stderr)
+        self.assertEqual(r_priv.stdout.strip(), "pid-priv-path")
+        self.assertNotIn("private-secret-path", r_priv.stderr)
+
+        # Repr-escaped whitespace after Bearer/Basic (e.g. Bearer\tSECRET) must be redacted in diagnostics
+        redacted_repr = COMFY_GEN._sanitize_diag_str(r"bad token: Bearer\tREPR_SECRET Basic\nREPR_BASIC")
+        self.assertNotIn("REPR_SECRET", redacted_repr)
+        self.assertNotIn("REPR_BASIC", redacted_repr)
+        self.assertIn("<redacted-auth>", redacted_repr)
 
         # Log sanitizer must strip credentials/query/fragment even if given an unvalidated URL
         self.assertEqual(
@@ -1997,9 +2075,82 @@ class ComfyGenTest(unittest.TestCase):
                     )
                 self.assertIn("timed out", str(cm_retry.exception).lower())
                 self.assertEqual(list(clk_dir.iterdir()), [clk_dest])
-            _ = real_link
+
+            # 11) Slow final os.replace / os.link finishing past deadline must raise a distinct
+            # timeout error stating the file was already written (never silently succeed).
+            real_replace = os.replace
+
+            def slow_commit_replace(src: str, dst: str, **kwargs: Any) -> None:
+                real_replace(src, dst, **kwargs)
+                now[0] = 200.0
+
+            now[0] = 100.0
+            with (
+                mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=fake_mono),
+                mock.patch.object(COMFY_GEN.os, "replace", side_effect=slow_commit_replace),
+            ):
+                with self.assertRaises(COMFY_GEN.ComfyError) as cm_post_rep:
+                    COMFY_GEN._replace_in_dir(
+                        clk_fd, clk_dir, clk_dest.name, make_png(b"COMMITTED"), deadline=150.0
+                    )
+                self.assertIn("already written", str(cm_post_rep.exception).lower())
+                self.assertIn(str(clk_dest), str(cm_post_rep.exception))
+                self.assertEqual(clk_dest.read_bytes(), make_png(b"COMMITTED"))
+
+            def slow_commit_link(src: str, dst: str, **kwargs: Any) -> None:
+                real_link(src, dst, **kwargs)
+                now[0] = 200.0
+
+            now[0] = 100.0
+            with (
+                mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=fake_mono),
+                mock.patch.object(COMFY_GEN.os, "link", side_effect=slow_commit_link),
+            ):
+                with self.assertRaises(COMFY_GEN.ComfyError) as cm_post_link:
+                    COMFY_GEN._publish_no_clobber_in_dir(
+                        clk_fd, clk_dir, "committed_link.png", make_png(b"LINKED"), deadline=150.0
+                    )
+                self.assertIn("already written", str(cm_post_link.exception).lower())
+                self.assertIn("committed_link.png", str(cm_post_link.exception))
+                self.assertTrue((clk_dir / "committed_link.png").exists())
+                # Temp file must still have been cleaned up
+                self.assertEqual(sorted(p.name for p in clk_dir.iterdir()), ["committed_link.png", "target.png"])
         finally:
             os.close(clk_fd)
+
+        # 12) Late history extraction finishing past deadline must raise timeout before returning
+        hist_now = [100.0]
+
+        def hist_mono() -> float:
+            return hist_now[0]
+
+        real_extract = COMFY_GEN.extract_output_images
+
+        def slow_extract(entry: dict[str, Any]) -> list[dict[str, str]]:
+            imgs = real_extract(entry)
+            hist_now[0] = 200.0
+            return imgs
+
+        hist_payload = json.dumps(
+            {
+                "pid-late-hist": {
+                    "outputs": {
+                        "9": {"images": [{"filename": "a.png", "subfolder": "", "type": "output"}]}
+                    },
+                    "status": {"status_str": "success", "completed": True, "messages": []},
+                }
+            }
+        ).encode("utf-8")
+        with (
+            mock.patch.object(COMFY_GEN.time, "monotonic", side_effect=hist_mono),
+            mock.patch.object(COMFY_GEN, "http_request", return_value=(hist_payload, {})),
+            mock.patch.object(COMFY_GEN, "extract_output_images", side_effect=slow_extract),
+        ):
+            with self.assertRaises(COMFY_GEN.ComfyError) as cm_hist_late:
+                COMFY_GEN.wait_for_completion(
+                    mock.Mock(), self.base_url, "pid-late-hist", 150.0, 0.01
+                )
+            self.assertIn("timed out", str(cm_hist_late.exception).lower())
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
 #   * fujiwara defines `systemd.user.services.qwen4-server` in
 #     `Slice=app-qwen4.slice`, enabled in `default.target`, ordered after
 #     `network-online.target` and `sops-nix.service`, guarded by
-#     `ConditionPathExists` for model, MTP draft, mmproj, and API key files,
+#     `ConditionPathExists` for both shards, MTP draft, mmproj, and API key files,
 #     carrying `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3`,
 #     `StartLimitIntervalSec=600`, `RestartPreventExitStatus` containing
 #     `78` (WITHOUT `SIGKILL`, enabling OOM auto-recovery), with
@@ -141,9 +141,10 @@ fi
 
 cond_ok=1
 for req_path in \
-  "/home/sauyon/models/qwen4-35b-a3b-uncensored-dealignai/Qwen4-35B-A3B-Q6_K.gguf" \
-  "/home/sauyon/models/qwen4-35b-a3b-uncensored-dealignai/mtp-Qwen4-35B-A3B-Q8_0.gguf" \
-  "/home/sauyon/models/qwen4-35b-a3b-uncensored-dealignai/mmproj-Qwen4-35B-A3B-BF16.gguf" \
+  "/home/sauyon/models/qwen4-35b-a3b-unbound-v2/Q4_K_M-Paired/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf" \
+  "/home/sauyon/models/qwen4-35b-a3b-unbound-v2/Q4_K_M-Paired/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00002-of-00002.gguf" \
+  "/home/sauyon/models/qwen4-35b-a3b-unbound-v2/MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf" \
+  "/home/sauyon/models/qwen4-35b-a3b-unbound-v2/mmproj-Qwen4-35B-A3B-BF16.gguf" \
   "/home/sauyon/.config/llama-qwen4/api-key"; do
   if ! jq -e --arg p "$req_path" '(.conditions | if type == "array" then . else [.] end) | index($p) != null' <<<"$qwen_json" >/dev/null; then
     cond_ok=0
@@ -151,7 +152,7 @@ for req_path in \
   fi
 done
 if [ "$cond_ok" -eq 1 ]; then
-  ok "qwen4-server.service ConditionPathExists guards model, MTP, mmproj, and API key files"
+  ok "qwen4-server.service ConditionPathExists guards both shards, MTP, mmproj, and API key files"
 fi
 
 if [ "$(jq -r '.slice' <<<"$qwen_json")" = "app-qwen4.slice" ] \
@@ -190,9 +191,9 @@ exec_start=$(jq -r '.execStart | if type == "array" then join("\n") else . end' 
 flags_ok=1
 for frag in \
   "/bin/llama-server " \
-  "-m /home/sauyon/models/qwen4-35b-a3b-uncensored-dealignai/Qwen4-35B-A3B-Q6_K.gguf" \
-  "-md /home/sauyon/models/qwen4-35b-a3b-uncensored-dealignai/mtp-Qwen4-35B-A3B-Q8_0.gguf" \
-  "--mmproj /home/sauyon/models/qwen4-35b-a3b-uncensored-dealignai/mmproj-Qwen4-35B-A3B-BF16.gguf" \
+  "-m /home/sauyon/models/qwen4-35b-a3b-unbound-v2/Q4_K_M-Paired/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf" \
+  "-md /home/sauyon/models/qwen4-35b-a3b-unbound-v2/MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf" \
+  "--mmproj /home/sauyon/models/qwen4-35b-a3b-unbound-v2/mmproj-Qwen4-35B-A3B-BF16.gguf" \
   "--spec-type draft-mtp" \
   "--spec-draft-n-max 3" \
   "-ngl 999" \
@@ -435,7 +436,7 @@ else
   bad "failed to build qwen4-wait-ready (${post_drv:-<none>})"
 fi
 
-# Verify rendered systemd unit text emits all 4 ConditionPathExists= directives
+# Verify rendered systemd unit text emits all 5 ConditionPathExists= directives
 unit_drv=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.fujiwara.config.xdg.configFile" \
   --apply 'f: builtins.head (builtins.attrNames (builtins.getContext f."systemd/user/qwen4-server.service".source))' 2>/dev/null || true)
 unit_text=""
@@ -443,8 +444,8 @@ if [ -n "$unit_drv" ]; then
   unit_text=$(nix derivation show "$unit_drv" 2>/dev/null \
     | jq -r '(.derivations // .) | to_entries[0].value | (.structuredAttrs.text // .env.text // "")')
 fi
-if [ "$(grep -c '^ConditionPathExists=' <<<"$unit_text")" -eq 4 ]; then
-  ok "rendered qwen4-server.service unit emits all 4 ConditionPathExists= directives"
+if [ "$(grep -c '^ConditionPathExists=' <<<"$unit_text")" -eq 5 ]; then
+  ok "rendered qwen4-server.service unit emits all 5 ConditionPathExists= directives"
 else
   bad "rendered qwen4-server.service unit ConditionPathExists= count unexpected"
 fi

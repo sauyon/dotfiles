@@ -1,6 +1,6 @@
 { config, lib, pkgs, machine, ... }:
 
-# Declarative Qwen4-35B-A3B Uncensored llama-server (Vulkan + MTP) and
+# Declarative Qwen4-35B-A3B Unbound v2.0 llama-server (Vulkan + MTP) and
 # ai.ko.ag Cloudflare Tunnel on fujiwara only.
 #
 # Design & invariants (pinned by tests/qwen4.sh):
@@ -55,9 +55,10 @@ let
   isQwen4Host = !isDarwin && machine.hostname == "fujiwara";
 
   homeDir = config.home.homeDirectory;
-  modelDir = "${homeDir}/models/qwen4-35b-a3b-uncensored-dealignai";
-  modelFile = "${modelDir}/Qwen4-35B-A3B-Q6_K.gguf";
-  mtpModelFile = "${modelDir}/mtp-Qwen4-35B-A3B-Q8_0.gguf";
+  modelDir = "${homeDir}/models/qwen4-35b-a3b-unbound-v2";
+  firstShard = "${modelDir}/Q4_K_M-Paired/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00001-of-00002.gguf";
+  secondShard = "${modelDir}/Q4_K_M-Paired/Qwen4-35B-A3B-Unbound-Q4_K_M-Paired-00002-of-00002.gguf";
+  mtpModelFile = "${modelDir}/MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf";
   mmprojFile = "${modelDir}/mmproj-Qwen4-35B-A3B-BF16.gguf";
   apiKeyFile = "${homeDir}/.config/llama-qwen4/api-key";
   cloudflaredConfig = "${homeDir}/.cloudflared/ai-config.yml";
@@ -196,14 +197,15 @@ in
 
   systemd.user.services.qwen4-server = lib.mkIf isQwen4Host {
     Unit = {
-      Description = "Qwen4-35B-A3B Uncensored llama-server (Vulkan + MTP)";
+      Description = "Qwen4-35B-A3B Unbound v2.0 llama-server (Vulkan + MTP)";
       After = [
         "network-online.target"
         "sops-nix.service"
       ];
       Wants = [ "network-online.target" ];
       ConditionPathExists = [
-        modelFile
+        firstShard
+        secondShard
         mtpModelFile
         mmprojFile
         apiKeyFile
@@ -221,7 +223,7 @@ in
       ExecStartPre = lib.getExe qwen4CheckApiKey;
       ExecStart = lib.concatStringsSep " " [
         "${llamaCppVulkan}/bin/llama-server"
-        "-m" modelFile
+        "-m" firstShard
         "-md" mtpModelFile
         "--mmproj" mmprojFile
         "--spec-type" "draft-mtp"
@@ -247,7 +249,7 @@ in
         "--port" "8080"
       ];
       ExecStartPost = "${lib.getExe qwen4WaitReady} $MAINPID";
-      # Loading ~50 GiB of GGUF weights + Vulkan pipeline compilation takes ~30-60s.
+      # Loading GGUF weights + Vulkan pipeline compilation takes ~30-60s.
       TimeoutStartSec = 180;
       TimeoutStopSec = 30;
       Restart = "on-failure";

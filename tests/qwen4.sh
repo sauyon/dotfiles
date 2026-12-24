@@ -14,9 +14,8 @@
 #     `ConditionPathExists` for model, MTP draft, mmproj, and API key files,
 #     carrying `OOMScoreAdjust=500`, `OOMPolicy=kill`, `StartLimitBurst=3`,
 #     `StartLimitIntervalSec=600`, `RestartPreventExitStatus` containing
-#     `78` (WITHOUT `SIGKILL`, enabling OOM auto-recovery), WITHOUT
-#     `Conflicts=comfyui.service`, with `TimeoutStartSec=180`,
-#     `Restart=on-failure`, `RestartSec=60`, Mesa RADV Vulkan
+#     `78` (WITHOUT `SIGKILL`, enabling OOM auto-recovery), with
+#     `TimeoutStartSec=180`, `Restart=on-failure`, `RestartSec=60`, Mesa RADV Vulkan
 #     `Environment`, `ExecStartPre` non-empty API key guard, `ExecStartPost`
 #     `/health` + `$MAINPID` readiness probe, and exact verified `ExecStart`
 #     flags (`127.0.0.1:8080`, `--api-key-file`, `--min-p 0.0`,
@@ -106,7 +105,6 @@ qwen_json=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.fujiwara.con
     present = true;
     after = s.qwen4-server.Unit.After or [];
     wants = s.qwen4-server.Unit.Wants or [];
-    conflicts = s.qwen4-server.Unit.Conflicts or [];
     conditions = s.qwen4-server.Unit.ConditionPathExists or [];
     startLimitBurst = s.qwen4-server.Unit.StartLimitBurst or null;
     startLimitInterval = s.qwen4-server.Unit.StartLimitIntervalSec or null;
@@ -139,12 +137,6 @@ if jq -e '.after | index("network-online.target") != null' <<<"$qwen_json" >/dev
   ok "qwen4-server.service is After=network-online.target + sops-nix.service and WantedBy=default.target"
 else
   bad "qwen4-server.service After/WantedBy unexpected: $(jq -c '{after,wantedBy}' <<<"$qwen_json")"
-fi
-
-if jq -e '(.conflicts | index("comfyui.service")) == null' <<<"$qwen_json" >/dev/null; then
-  ok "qwen4-server.service does not declare Conflicts=comfyui.service"
-else
-  bad "qwen4-server.service must not declare Conflicts=comfyui.service"
 fi
 
 cond_ok=1

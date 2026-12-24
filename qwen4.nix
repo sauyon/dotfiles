@@ -50,8 +50,6 @@
 #         and `RestartPreventExitStatus=78` (no `SIGKILL`) so an OOM kill
 #         backs off 60s and recovers automatically once the burst passes
 #         without thrashing 50+ GiB.
-#       * Does NOT declare `Conflicts=comfyui.service` so the two GPU workloads
-#         stay independently controllable.
 let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   isQwen4Host = !isDarwin && machine.hostname == "fujiwara";

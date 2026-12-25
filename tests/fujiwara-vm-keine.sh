@@ -1118,5 +1118,627 @@ else
   report "ExecStop QMP shutdown negotiates qmp_capabilities, sends system_powerdown, and waits for clean EOF" no "cmds=$(cat "$qmp_log" 2>/dev/null || true)"
 fi
 
+# Behavioral atomic 0600 socket creation test under permissive umask 0000:
+# Extract bind_verified_socket from ko-vm-keine, disable os.chmod so chmod cannot
+# mask a non-atomic bind(), bind both console.sock and qmp.sock under umask 0000,
+# assert both are born mode 0600, and assert umask 0000 is restored on both
+# success and bind error.
+umask_test_dir="$tmp_dir/umask-bind-test"
+mkdir -p "$umask_test_dir"
+chmod 0700 "$umask_test_dir"
+if /usr/bin/python3 -I -c '
+import ast, fcntl, os, socket, stat, sys
+
+launcher_path, vm_dir, uid_s, gid_s = sys.argv[1:5]
+with open(launcher_path, "r", encoding="utf-8") as f:
+    src = f.read()
+
+start = src.index("def bind_verified_socket(sock_path):")
+end = src.index("\ndef close_fds_from(", start)
+fn_src = src[start:end]
+
+# Verify AST structure parses cleanly.
+ast.parse(fn_src)
+
+ns = {
+    "os": os,
+    "stat": stat,
+    "socket": socket,
+    "fcntl": fcntl,
+    "expected_uid": int(uid_s),
+    "expected_gid": int(gid_s),
+    "fail": lambda msg: (_ for _ in ()).throw(RuntimeError(msg)),
+}
+exec(compile(fn_src, launcher_path, "exec"), ns)
+bind_verified_socket = ns["bind_verified_socket"]
+
+# Temporarily neutralize os.chmod so only atomic umask(0o177) around bind()
+# can produce mode 0600 on the socket inode.
+real_chmod = os.chmod
+os.chmod = lambda path, mode: None
+os.umask(0o000)
+try:
+    for name in ("console.sock", "qmp.sock"):
+        sp = os.path.join(vm_dir, name)
+        fd = bind_verified_socket(sp)
+        try:
+            st = os.lstat(sp)
+            assert stat.S_ISSOCK(st.st_mode), f"{name} is not a socket"
+            mode = stat.S_IMODE(st.st_mode)
+            assert mode == 0o600, f"{name} born with mode {mode:04o} instead of 0600"
+        finally:
+            os.close(fd)
+        cur_umask = os.umask(0o000)
+        assert cur_umask == 0o000, f"umask not restored after {name}: {cur_umask:04o}"
+
+    # Verify umask is ALSO restored when bind() raises an error (AF_UNIX path >108 bytes).
+    too_long = os.path.join(vm_dir, "x" * 160 + ".sock")
+    raised = False
+    try:
+        bind_verified_socket(too_long)
+    except OSError:
+        raised = True
+    assert raised, "expected OSError for oversized socket path"
+    cur_umask = os.umask(0o000)
+    assert cur_umask == 0o000, f"umask not restored after bind error: {cur_umask:04o}"
+finally:
+    os.chmod = real_chmod
+' "$LAUNCHER" "$umask_test_dir" "$my_uid" "$my_gid"; then
+  report "bind_verified_socket atomically creates 0600 console.sock and qmp.sock under umask 0000 and restores umask" ok
+else
+  report "bind_verified_socket atomically creates 0600 console.sock and qmp.sock under umask 0000 and restores umask" no "behavioral atomic bind/umask check failed"
+fi
+
+# Helper: run a hostile QMP peer in the background with explicit readiness
+# handshake, open-until-disconnect flood sockets, and recorded listener
+# observations. Verifies ko_vm_graceful_shutdown connects, enforces bounds,
+# disconnects cleanly with zero stderr/traceback, and meets timing assertions.
+run_hostile_qmp_case() { # run_hostile_qmp_case <label> <mode> <timeout_sec> <min_ms> <max_ms> <max_bytes_sent>
+  local label=$1 mode=$2 tsec=$3 min_ms=$4 max_ms=$5 max_bytes_sent=$6
+  local err_file="$tmp_dir/qmp-hostile.err"
+  local ready_file="$tmp_dir/qmp-hostile.ready"
+  local report_file="$tmp_dir/qmp-hostile.report.json"
+  local srv_pid="" start_ms end_ms elapsed_ms rc=0 ready=0
+  rm -f "$launch_qmp" "$err_file" "$ready_file" "$report_file"
+  /usr/bin/python3 -I -c '
+import json, os, socket, sys, time
+
+path, mode, ready_file, report_file = sys.argv[1:5]
+obs = {
+    "ready": False,
+    "connected": False,
+    "delivered": False,
+    "bytes_sent": 0,
+    "hit_epipe": False,
+    "client_disconnected": False,
+    "flood_exhausted": False,
+}
+os.umask(0o177)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    srv.bind(path)
+    os.chmod(path, 0o600)
+    srv.listen(1)
+    srv.settimeout(4.0)
+    obs["ready"] = True
+    with open(ready_file, "w", encoding="utf-8") as rf:
+        rf.write("READY\n")
+    conn, _ = srv.accept()
+    obs["connected"] = True
+    conn.settimeout(3.0)
+    try:
+        if mode == "line_flood":
+            # Keep socket open and bound kernel send buffer so backpressure
+            # exposes whether the client stopped near the 64 KiB line cap.
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+            except OSError:
+                pass
+            chunk = b"A" * 4096
+            for _ in range(256):
+                try:
+                    n = conn.send(chunk)
+                    if n <= 0:
+                        obs["client_disconnected"] = True
+                        break
+                    obs["bytes_sent"] += n
+                    obs["delivered"] = True
+                except (BrokenPipeError, ConnectionResetError):
+                    obs["hit_epipe"] = True
+                    obs["client_disconnected"] = True
+                    break
+                except TimeoutError:
+                    break
+            else:
+                obs["flood_exhausted"] = True
+        elif mode == "total_flood":
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+            except OSError:
+                pass
+            greeting = b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\r\n"
+            conn.sendall(greeting)
+            obs["bytes_sent"] += len(greeting)
+            obs["delivered"] = True
+            _ = conn.recv(4096)
+            evt = b"{\"event\":\"SPAM\",\"data\":\"" + (b"B" * 4000) + b"\"}\r\n"
+            disconnected = False
+            for _ in range(256):
+                view = memoryview(evt)
+                while len(view) > 0:
+                    try:
+                        n = conn.send(view)
+                        if n <= 0:
+                            obs["client_disconnected"] = True
+                            disconnected = True
+                            break
+                        obs["bytes_sent"] += n
+                        view = view[n:]
+                    except (BrokenPipeError, ConnectionResetError):
+                        obs["hit_epipe"] = True
+                        obs["client_disconnected"] = True
+                        disconnected = True
+                        break
+                    except TimeoutError:
+                        disconnected = True
+                        break
+                if disconnected:
+                    break
+            else:
+                obs["flood_exhausted"] = True
+        elif mode == "malformed":
+            payload = b"{not valid json\r\n"
+            conn.sendall(payload)
+            obs["bytes_sent"] += len(payload)
+            obs["delivered"] = True
+        elif mode == "nondict_list":
+            payload = b"[]\r\n"
+            conn.sendall(payload)
+            obs["bytes_sent"] += len(payload)
+            obs["delivered"] = True
+        elif mode == "nondict_str":
+            payload = b"\"hello\"\r\n"
+            conn.sendall(payload)
+            obs["bytes_sent"] += len(payload)
+            obs["delivered"] = True
+        elif mode == "nondict_int":
+            payload = b"123\r\n"
+            conn.sendall(payload)
+            obs["bytes_sent"] += len(payload)
+            obs["delivered"] = True
+        elif mode == "deep_nested":
+            payload = (b"[" * 2000) + (b"]" * 2000) + b"\r\n"
+            conn.sendall(payload)
+            obs["bytes_sent"] += len(payload)
+            obs["delivered"] = True
+        elif mode == "stalled":
+            # Send nothing; keep socket open until client times out & closes.
+            pass
+
+        # Keep socket OPEN until client disconnects (EOF) or bounded timeout.
+        if not obs["client_disconnected"]:
+            try:
+                data = conn.recv(1024)
+                if data == b"":
+                    obs["client_disconnected"] = True
+            except (BrokenPipeError, ConnectionResetError):
+                obs["client_disconnected"] = True
+            except TimeoutError:
+                pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+except TimeoutError:
+    pass
+finally:
+    try:
+        srv.close()
+    except OSError:
+        pass
+    with open(report_file, "w", encoding="utf-8") as out:
+        json.dump(obs, out)
+' "$launch_qmp" "$mode" "$ready_file" "$report_file" &
+  srv_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+    if [ -f "$ready_file" ] && [ -S "$launch_qmp" ]; then
+      ready=1
+      break
+    fi
+    sleep 0.05
+  done
+  if [ "$ready" -ne 1 ]; then
+    kill "$srv_pid" 2>/dev/null || true
+    wait "$srv_pid" 2>/dev/null || true
+    report "hostile QMP negative ($label): listener ready" no "listener did not become ready"
+    return
+  fi
+  start_ms=$(/usr/bin/python3 -I -c 'import time; print(int(time.monotonic() * 1000))')
+  ko_vm_graceful_shutdown /usr/bin/python3 "$launch_qmp" "$tsec" "$my_uid" "$my_gid" 2>"$err_file" || rc=$?
+  end_ms=$(/usr/bin/python3 -I -c 'import time; print(int(time.monotonic() * 1000))')
+  elapsed_ms=$((end_ms - start_ms))
+  wait "$srv_pid" || true
+  if [ "$rc" -eq 0 ] \
+    && [ ! -s "$err_file" ] \
+    && [ "$elapsed_ms" -ge "$min_ms" ] \
+    && [ "$elapsed_ms" -le "$max_ms" ] \
+    && /usr/bin/python3 -I -c '
+import json, sys
+report_file, mode, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(report_file, "r", encoding="utf-8") as f:
+    obs = json.load(f)
+assert obs["ready"] is True, f"not ready: {obs}"
+assert obs["connected"] is True, f"client never connected: {obs}"
+assert obs["client_disconnected"] is True, f"client never disconnected: {obs}"
+if mode != "stalled":
+    assert obs["delivered"] is True, f"payload not delivered: {obs}"
+if mode == "line_flood":
+    assert obs["flood_exhausted"] is False, f"client drained entire line flood: {obs}"
+    assert obs["bytes_sent"] > 65536, f"line flood stopped too early: {obs}"
+    assert obs["bytes_sent"] <= max_bytes, f"line flood read exceeded cap: {obs}"
+elif mode == "total_flood":
+    assert obs["flood_exhausted"] is False, f"client drained entire total flood: {obs}"
+    assert obs["bytes_sent"] > 262144, f"total flood stopped too early: {obs}"
+    assert obs["bytes_sent"] <= max_bytes, f"total flood read exceeded cap: {obs}"
+' "$report_file" "$mode" "$max_bytes_sent"; then
+    report "hostile QMP negative ($label): clean bounded exit (${elapsed_ms}ms in [${min_ms},${max_ms}], verified peer obs)" ok
+  else
+    report "hostile QMP negative ($label): clean bounded exit (${elapsed_ms}ms in [${min_ms},${max_ms}], verified peer obs)" no "rc=$rc elapsed=${elapsed_ms}ms err=$(cat "$err_file" 2>/dev/null || true) obs=$(cat "$report_file" 2>/dev/null || true)"
+  fi
+}
+
+run_hostile_qmp_case "oversized >64 KiB non-newline line flood" line_flood 5 0 2000 196608
+run_hostile_qmp_case "oversized >256 KiB total multi-line flood" total_flood 5 0 2000 393216
+run_hostile_qmp_case "malformed JSON" malformed 5 0 2000 0
+run_hostile_qmp_case "non-dict JSON list" nondict_list 5 0 2000 0
+run_hostile_qmp_case "non-dict JSON string" nondict_str 5 0 2000 0
+run_hostile_qmp_case "non-dict JSON int" nondict_int 5 0 2000 0
+run_hostile_qmp_case "deeply nested JSON RecursionError" deep_nested 5 0 2000 0
+run_hostile_qmp_case "stalled silent peer respects timeout" stalled 0.4 300 1500 0
+
+# Deterministic exact-byte unit tests on the extracted ko_vm_graceful_shutdown
+# QMP reader & EOF drain loop (eliminates Unix socket buffer slack):
+# proves exact 64 KiB line pass vs 64 KiB + 1 byte fail (with newline and EOF
+# without newline), exact 256 KiB total pass vs 256 KiB + 1 byte fail across
+# multiple valid lines, and exact 256 KiB total cap during EOF drain.
+if /usr/bin/python3 -I -c '
+import json, os, socket, stat, sys, time
+
+launcher_path = sys.argv[1]
+with open(launcher_path, "r", encoding="utf-8") as f:
+    src = f.read()
+
+fn_start = src.index("ko_vm_graceful_shutdown() {")
+py_start = src.index("\x27\nimport json\n", fn_start) + 2
+py_end = src.index("\n\x27 \"\x24qmp_sock\"", py_start)
+qmp_script = src[py_start:py_end]
+
+# Extract helper section (constants + refresh_timeout + read_json_line + send_and_wait_return)
+helper_end = qmp_script.index("\ntry:\n    parent = os.path.dirname(sock_path)")
+helper_src = qmp_script[:helper_end]
+
+
+class FakeSock:
+    def __init__(self, stream: bytes, max_chunk: int = 1):
+        self._stream = stream
+        self._pos = 0
+        self._max_chunk = max_chunk
+        self.bytes_delivered = 0
+        self.sent = bytearray()
+        self.timeouts = []
+        self.closed = False
+
+    def settimeout(self, t):
+        self.timeouts.append(t)
+
+    def connect(self, path):
+        pass
+
+    def sendall(self, data):
+        self.sent.extend(data)
+
+    def recv(self, n):
+        if self._pos >= len(self._stream):
+            return b""
+        take = min(n, self._max_chunk, len(self._stream) - self._pos)
+        out = self._stream[self._pos : self._pos + take]
+        self._pos += take
+        self.bytes_delivered += take
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+def load_reader():
+    ns = {}
+    old_argv = sys.argv
+    sys.argv = ["qmp-test", "/fake/qmp.sock", "5.0", "0", "0"]
+    try:
+        exec(compile(helper_src, launcher_path, "exec"), ns)
+    finally:
+        sys.argv = old_argv
+    return ns
+
+
+def make_json_dict_of_len(n: int) -> bytes:
+    prefix = b"{\"k\":\""
+    suffix = b"\"}"
+    pad = n - len(prefix) - len(suffix)
+    assert pad >= 0
+    out = prefix + (b"a" * pad) + suffix
+    assert len(out) == n
+    return out
+
+
+# 1) Exact 64 KiB (65536 bytes) line with newline PASSES.
+ns = load_reader()
+exact_line = make_json_dict_of_len(65536) + b"\n"
+fs = FakeSock(exact_line, max_chunk=1)
+obj, buf = ns["read_json_line"](fs, b"")
+assert isinstance(obj, dict) and len(obj["k"]) == 65536 - 8, "64 KiB exact line must pass"
+assert buf == b"" and fs.bytes_delivered == 65537
+
+# 2) 64 KiB + 1 byte (65537 bytes) line with newline FAILS cleanly at exact boundary.
+ns = load_reader()
+over_line = make_json_dict_of_len(65537) + b"\n" + b"TRAILING"
+fs = FakeSock(over_line, max_chunk=1)
+obj, buf = ns["read_json_line"](fs, b"")
+assert obj is None and buf == b"", "64 KiB + 1 byte line must fail"
+assert fs.bytes_delivered == 65537, f"expected stop at 65537 bytes, got {fs.bytes_delivered}"
+
+# 3) 64 KiB + 1 byte WITHOUT newline before EOF FAILS cleanly at exact boundary without draining trailing bytes.
+ns = load_reader()
+over_no_nl = b"A" * 80000
+fs = FakeSock(over_no_nl, max_chunk=1)
+obj, buf = ns["read_json_line"](fs, b"")
+assert obj is None and buf == b"", "64 KiB + 1 byte non-newline must fail"
+assert fs.bytes_delivered == 65537, f"expected stop at 65537 bytes, got {fs.bytes_delivered}"
+
+# 4) Exact 64 KiB WITHOUT newline followed by EOF returns None cleanly after EOF.
+ns = load_reader()
+exact_no_nl = b"A" * 65536
+fs = FakeSock(exact_no_nl, max_chunk=4096)
+obj, buf = ns["read_json_line"](fs, b"")
+assert obj is None and fs.bytes_delivered == 65536
+
+# 5) Exact 256 KiB (262144 bytes) total across 4 valid JSON lines PASSES completely.
+ns = load_reader()
+line_64k_wire = make_json_dict_of_len(65535) + b"\n"  # 65536 bytes on wire
+assert len(line_64k_wire) == 65536
+fs = FakeSock(line_64k_wire * 4, max_chunk=4096)
+buf = b""
+for i in range(4):
+    obj, buf = ns["read_json_line"](fs, buf)
+    assert isinstance(obj, dict), f"line {i} within exact 256 KiB must pass"
+assert ns["total_read"] == 262144 and fs.bytes_delivered == 262144
+
+# 6) 256 KiB + 1 byte across multiple valid lines FAILS cleanly without reading byte 262145.
+ns = load_reader()
+fs = FakeSock((line_64k_wire * 4) + b"{}\n", max_chunk=1)
+buf = b""
+for i in range(4):
+    obj, buf = ns["read_json_line"](fs, buf)
+    assert isinstance(obj, dict), f"line {i} within 256 KiB must pass"
+obj, buf = ns["read_json_line"](fs, buf)
+assert obj is None and buf == b"", "byte 262145 must fail cleanly"
+assert ns["total_read"] == 262144 and fs.bytes_delivered == 262144
+
+# 7) Full script handshake + EOF drain caps total bytes read at EXACTLY 262144
+# even when peer floods 512 KiB during EOF drain.
+greeting = b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\r\n"
+ret = b"{\"return\":{}}\r\n"
+eof_flood = b"Z" * (512 * 1024)
+full_stream = greeting + ret + ret + eof_flood
+fake_full = FakeSock(full_stream, max_chunk=4096)
+
+fake_parent_st = os.stat_result((stat.S_IFDIR | 0o700, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+fake_sock_st = os.stat_result((stat.S_IFSOCK | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+real_lstat = os.lstat
+real_socket = socket.socket
+old_argv = sys.argv
+try:
+    os.lstat = lambda p: fake_parent_st if p == "/fake" else fake_sock_st
+    socket.socket = lambda *a, **kw: fake_full
+    sys.argv = ["qmp-full", "/fake/qmp.sock", "5.0", "0", "0"]
+    ns_full = {}
+    try:
+        exec(compile(qmp_script, launcher_path, "exec"), ns_full)
+    except SystemExit as exc:
+        assert exc.code == 0, f"unexpected exit code: {exc.code}"
+finally:
+    os.lstat = real_lstat
+    socket.socket = real_socket
+    sys.argv = old_argv
+
+assert b"qmp_capabilities" in fake_full.sent and b"system_powerdown" in fake_full.sent
+assert fake_full.bytes_delivered == 262144, f"EOF drain must stop at 262144, got {fake_full.bytes_delivered}"
+assert fake_full.closed is True
+' "$LAUNCHER"; then
+  report "deterministic QMP unit test: exact 64 KiB line and 256 KiB total/EOF-drain caps enforced" ok
+else
+  report "deterministic QMP unit test: exact 64 KiB line and 256 KiB total/EOF-drain caps enforced" no "exact byte-boundary assertion failed"
+fi
+
+# Helper: deterministic pre-connect rejection test.
+# Keeps the mock listener waiting until explicitly signaled via stop_file AFTER
+# ko_vm_graceful_shutdown returns (no short expiry race), asserts exact stderr
+# rejection diagnostic, and asserts the listener accepted 0 connections.
+run_preconnect_reject_case() { # run_preconnect_reject_case <label> <bind_path> <bind_mode> <client_path> <exp_uid> <exp_gid> <expected_diag>
+  local label=$1 bind_path=$2 bind_mode=$3 client_path=$4 exp_uid=$5 exp_gid=$6 expected_diag=$7
+  local ready_file="$tmp_dir/qmp-reject.ready"
+  local stop_file="$tmp_dir/qmp-reject.stop"
+  local report_file="$tmp_dir/qmp-reject.report.json"
+  local err_file="$tmp_dir/qmp-reject.err"
+  local srv_pid="" ready=0 rc=0
+  rm -f "$bind_path" "$ready_file" "$stop_file" "$report_file" "$err_file"
+  /usr/bin/python3 -I -c '
+import json, os, select, socket, sys, time
+path, mode_s, ready_file, stop_file, report_file = sys.argv[1:6]
+mode = int(mode_s, 8)
+obs = {"ready": False, "connected": False, "connections": 0, "stopped_by_signal": False}
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    srv.bind(path)
+    os.chmod(path, mode)
+    srv.listen(8)
+    srv.setblocking(False)
+    obs["ready"] = True
+    with open(ready_file, "w", encoding="utf-8") as rf:
+        rf.write("READY\n")
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([srv], [], [], 0.02)
+        if r:
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    obs["connected"] = True
+                    obs["connections"] += 1
+                    conn.close()
+                except BlockingIOError:
+                    break
+        if os.path.exists(stop_file):
+            obs["stopped_by_signal"] = True
+            # Final nonblocking accept() drain so a connection queued between
+            # select() timeout and stop_file check can never be missed.
+            srv.setblocking(False)
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    obs["connected"] = True
+                    obs["connections"] += 1
+                    conn.close()
+                except BlockingIOError:
+                    break
+            break
+finally:
+    try:
+        srv.close()
+    except OSError:
+        pass
+    with open(report_file, "w", encoding="utf-8") as out:
+        json.dump(obs, out)
+' "$bind_path" "$bind_mode" "$ready_file" "$stop_file" "$report_file" &
+  srv_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+    if [ -f "$ready_file" ] && [ -S "$bind_path" ]; then
+      ready=1
+      break
+    fi
+    sleep 0.05
+  done
+  if [ "$ready" -ne 1 ]; then
+    : >"$stop_file"
+    wait "$srv_pid" || true
+    report "hostile QMP pre-connect negative ($label): listener ready" no "listener never became ready"
+    return
+  fi
+  ko_vm_graceful_shutdown /usr/bin/python3 "$client_path" 2 "$exp_uid" "$exp_gid" 2>"$err_file" || rc=$?
+  : >"$stop_file"
+  wait "$srv_pid" || true
+  if [ "$rc" -eq 0 ] \
+    && /usr/bin/python3 -I -c '
+import json, sys
+report_file, err_file, expected_line = sys.argv[1:4]
+with open(err_file, "r", encoding="utf-8") as ef:
+    actual_err = ef.read()
+expected_err = expected_line + "\n"
+assert actual_err == expected_err, f"stderr mismatch: got {actual_err!r}, expected {expected_err!r}"
+with open(report_file, "r", encoding="utf-8") as f:
+    obs = json.load(f)
+assert obs["ready"] is True, f"not ready: {obs}"
+assert obs["stopped_by_signal"] is True, f"listener did not stay alive until signal: {obs}"
+assert obs["connected"] is False and obs["connections"] == 0, f"client unexpectedly connected: {obs}"
+' "$report_file" "$err_file" "$expected_diag"; then
+    report "hostile QMP pre-connect negative ($label): rejected with exact diagnostic and 0 connections" ok
+  else
+    report "hostile QMP pre-connect negative ($label): rejected with exact diagnostic and 0 connections" no "rc=$rc err=$(cat "$err_file" 2>/dev/null || true) obs=$(cat "$report_file" 2>/dev/null || true)"
+  fi
+}
+
+# 1) Loose mode (0644) qmp.sock
+rm -f "$launch_qmp"
+run_preconnect_reject_case "loose 0644 qmp.sock" "$launch_qmp" 0644 "$launch_qmp" "$my_uid" "$my_gid" "ko-vm-keine: refusing QMP connect: invalid socket $launch_qmp"
+rm -f "$launch_qmp"
+
+# 2) Symlink qmp.sock
+real_qmp="$tmp_dir/real-qmp.sock"
+rm -f "$launch_qmp" "$real_qmp"
+ln -s "$real_qmp" "$launch_qmp"
+run_preconnect_reject_case "symlink qmp.sock" "$real_qmp" 0600 "$launch_qmp" "$my_uid" "$my_gid" "ko-vm-keine: refusing QMP connect: invalid socket $launch_qmp"
+rm -f "$launch_qmp" "$real_qmp"
+
+# 3) Loose parent directory mode (0755 instead of 0700)
+bad_parent_dir="$tmp_dir/bad-parent-0755"
+mkdir -p "$bad_parent_dir"
+chmod 0755 "$bad_parent_dir"
+run_preconnect_reject_case "parent dir mode 0755" "$bad_parent_dir/qmp.sock" 0600 "$bad_parent_dir/qmp.sock" "$my_uid" "$my_gid" "ko-vm-keine: refusing QMP connect: invalid parent directory $bad_parent_dir"
+rm -rf "$bad_parent_dir"
+
+# 4) Symlink parent directory (pointing to an otherwise valid 0700 dir)
+real_parent_dir="$tmp_dir/real-parent-0700"
+link_parent_dir="$tmp_dir/link-parent-dir"
+mkdir -p "$real_parent_dir"
+chmod 0700 "$real_parent_dir"
+rm -f "$link_parent_dir"
+ln -s "$real_parent_dir" "$link_parent_dir"
+run_preconnect_reject_case "symlink parent dir" "$real_parent_dir/qmp.sock" 0600 "$link_parent_dir/qmp.sock" "$my_uid" "$my_gid" "ko-vm-keine: refusing QMP connect: invalid parent directory $link_parent_dir"
+rm -rf "$link_parent_dir" "$real_parent_dir"
+
+# 5) Wrong UID ownership (expected_uid != actual owner UID)
+rm -f "$launch_qmp"
+run_preconnect_reject_case "wrong UID ownership" "$launch_qmp" 0600 "$launch_qmp" "$((my_uid + 1))" "$my_gid" "ko-vm-keine: refusing QMP connect: invalid parent directory $(dirname "$launch_qmp")"
+rm -f "$launch_qmp"
+
+# 6) Wrong GID ownership (expected_gid != actual owner GID)
+rm -f "$launch_qmp"
+run_preconnect_reject_case "wrong GID ownership" "$launch_qmp" 0600 "$launch_qmp" "$my_uid" "$((my_gid + 1))" "ko-vm-keine: refusing QMP connect: invalid parent directory $(dirname "$launch_qmp")"
+rm -f "$launch_qmp"
+
+# 7) Socket-level wrong UID/GID ownership (valid 0700 owner-matching parent,
+# foreign socket owner) verified deterministically via extracted client script.
+if /usr/bin/python3 -I -c '
+import io, os, socket, stat, sys
+launcher_path = sys.argv[1]
+with open(launcher_path, "r", encoding="utf-8") as f:
+    src = f.read()
+fn_start = src.index("ko_vm_graceful_shutdown() {")
+py_start = src.index("\x27\nimport json\n", fn_start) + 2
+py_end = src.index("\n\x27 \"\x24qmp_sock\"", py_start)
+qmp_script = src[py_start:py_end]
+
+for sock_uid, sock_gid, tag in ((999, 0, "uid"), (0, 999, "gid")):
+    connected = [False]
+    class GuardSock:
+        def __init__(self, *a, **kw):
+            connected[0] = True
+            raise AssertionError("socket() must not be called on foreign socket owner")
+    parent_st = os.stat_result((stat.S_IFDIR | 0o700, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    sock_st = os.stat_result((stat.S_IFSOCK | 0o600, 0, 0, 1, sock_uid, sock_gid, 0, 0, 0, 0))
+    buf_err = io.StringIO()
+    real_lstat, real_sock, real_err, old_argv = os.lstat, socket.socket, sys.stderr, sys.argv
+    try:
+        os.lstat = lambda p: parent_st if p == "/fake" else sock_st
+        socket.socket = GuardSock
+        sys.stderr = buf_err
+        sys.argv = ["qmp-own", "/fake/qmp.sock", "2.0", "0", "0"]
+        try:
+            exec(compile(qmp_script, launcher_path, "exec"), {})
+        except SystemExit as exc:
+            assert exc.code == 0, f"{tag}: unexpected exit {exc.code}"
+    finally:
+        os.lstat, socket.socket, sys.stderr, sys.argv = real_lstat, real_sock, real_err, old_argv
+    assert not connected[0], f"{tag}: client attempted connect"
+    expected_err = "ko-vm-keine: refusing QMP connect: invalid socket /fake/qmp.sock\n"
+    assert buf_err.getvalue() == expected_err, f"{tag}: stderr mismatch: got {buf_err.getvalue()!r}, expected {expected_err!r}"
+' "$LAUNCHER"; then
+  report "hostile QMP pre-connect negative (socket-level wrong UID/GID): rejected with exact diagnostic and 0 connections" ok
+else
+  report "hostile QMP pre-connect negative (socket-level wrong UID/GID): rejected with exact diagnostic and 0 connections" no "socket-level ownership rejection failed"
+fi
+
 printf '\n%d case(s), %d failure(s)\n' "$n" "$fails"
 [ "$fails" -eq 0 ]

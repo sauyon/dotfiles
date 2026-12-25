@@ -334,23 +334,56 @@ expected_uid = int(uid_s)
 expected_gid = int(gid_s)
 deadline = time.monotonic() + timeout
 
+MAX_LINE_BYTES = 65536
+MAX_TOTAL_BYTES = 262144
+total_read = 0
+
+
+def refresh_timeout(sock):
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return False
+    sock.settimeout(rem)
+    return True
+
 
 def read_json_line(sock, buf):
-    while b"\n" not in buf:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
+    global total_read
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            if nl > MAX_LINE_BYTES:
+                return None, b""
+            line = buf[:nl]
+            buf = buf[nl + 1 :]
+            break
+        if len(buf) > MAX_LINE_BYTES:
+            return None, b""
+        remaining_budget = MAX_TOTAL_BYTES - total_read
+        if remaining_budget <= 0:
+            return None, b""
+        if not refresh_timeout(sock):
             return None, buf
-        sock.settimeout(rem)
-        chunk = sock.recv(4096)
+        chunk = sock.recv(min(4096, remaining_budget))
         if not chunk:
             return None, buf
+        total_read += len(chunk)
         buf += chunk
-    line, buf = buf.split(b"\n", 1)
-    return json.loads(line.decode("utf-8", errors="replace")), buf
+        if len(buf) > MAX_LINE_BYTES and b"\n" not in buf[: MAX_LINE_BYTES + 1]:
+            return None, b""
+    try:
+        obj = json.loads(line.decode("utf-8"))
+    except (json.JSONDecodeError, RecursionError, ValueError, UnicodeDecodeError):
+        return None, buf
+    if not isinstance(obj, dict):
+        return None, buf
+    return obj, buf
 
 
 def send_and_wait_return(sock, cmd, buf):
     payload = (json.dumps({"execute": cmd}) + "\r\n").encode("utf-8")
+    if not refresh_timeout(sock):
+        return False, buf
     sock.sendall(payload)
     while True:
         msg, buf = read_json_line(sock, buf)
@@ -371,23 +404,25 @@ try:
         or pst.st_gid != expected_gid
         or stat.S_IMODE(pst.st_mode) != 0o700
     ):
+        sys.stderr.write(f"ko-vm-keine: refusing QMP connect: invalid parent directory {parent}\n")
         sys.exit(0)
     sst = os.lstat(sock_path)
     if (
         not stat.S_ISSOCK(sst.st_mode)
         or sst.st_uid != expected_uid
         or sst.st_gid != expected_gid
+        or stat.S_IMODE(sst.st_mode) != 0o600
     ):
+        sys.stderr.write(f"ko-vm-keine: refusing QMP connect: invalid socket {sock_path}\n")
         sys.exit(0)
-except FileNotFoundError:
+except OSError:
     sys.exit(0)
 
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock = None
 try:
-    rem = deadline - time.monotonic()
-    if rem <= 0:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if not refresh_timeout(sock):
         sys.exit(0)
-    sock.settimeout(rem)
     sock.connect(sock_path)
     buf = b""
     greeting, buf = read_json_line(sock, buf)
@@ -399,22 +434,23 @@ try:
     ok, buf = send_and_wait_return(sock, "system_powerdown", buf)
     if not ok:
         sys.exit(0)
-    # Wait for QEMU to exit (socket EOF) until our bounded deadline.
-    while True:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
+    # Wait for QEMU to exit (socket EOF) within both deadline and byte cap.
+    while total_read < MAX_TOTAL_BYTES:
+        if not refresh_timeout(sock):
             break
-        sock.settimeout(rem)
-        try:
-            chunk = sock.recv(4096)
-        except TimeoutError:
-            break
+        remaining_budget = MAX_TOTAL_BYTES - total_read
+        chunk = sock.recv(min(4096, remaining_budget))
         if not chunk:
             break
-except (ConnectionRefusedError, FileNotFoundError, BrokenPipeError, ConnectionResetError, TimeoutError):
+        total_read += len(chunk)
+except (json.JSONDecodeError, RecursionError, OSError, ValueError, UnicodeDecodeError):
     pass
 finally:
-    sock.close()
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
 ' "$qmp_sock" "$timeout_sec" "$expected_uid" "$expected_gid"
 }
 
@@ -585,12 +621,21 @@ def bind_verified_socket(sock_path):
         if not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != expected_uid:
             fail(f"refusing to unlink non-socket or foreign path: {sock_path}")
         os.unlink(sock_path)
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.bind(sock_path)
-    os.chmod(sock_path, 0o600)
-    sock.listen(1)
-    dup_fd = fcntl.fcntl(sock.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
-    sock.close()
+    old_umask = os.umask(0o177)
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.bind(sock_path)
+            os.chmod(sock_path, 0o600)
+            sock.listen(1)
+            dup_fd = fcntl.fcntl(sock.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    finally:
+        os.umask(old_umask)
     return dup_fd
 
 

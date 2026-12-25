@@ -463,31 +463,33 @@ ko_vm_build_qemu_argv() {
 
 # ko_vm_launch_with_fds <python_bin> <setpriv_bin> <tap_dev> <disk_image>
 #                       <ovmf_vars> <console_sock> <qmp_sock>
-#                       <lockdown_sentinel> <vm_user> <vm_group> <kvm_group>
-#                       <expected_uid> <expected_gid> <require_chr>
-#                       -- <qemu_argv...>
+#                       <lockdown_sentinel> <fd_dir> <vm_user> <vm_group>
+#                       <kvm_group> <expected_uid> <expected_gid>
+#                       <require_chr> -- <qemu_argv...>
 # Opens and fstat-verifies all privileged files with O_NOFOLLOW, validates the
 # qcow2 header directly on the opened disk FD (magic QFI\xfb, version >= 2,
 # no backing file, no external data file), binds 0600 root-owned listening
 # Unix sockets at console_sock and qmp_sock, dup2s them onto exact FDs 3..7
-# (inheritable), closes ALL unrelated open FDs >= 8, re-checks the panic
-# lockdown sentinel immediately before exec, and execs setpriv to drop to
-# qemu:qemu (groups=kvm, zero capabilities, no_new_privs) before QEMU.
+# (inheritable), fails closed if fd_dir (/proc/self/fd) cannot be enumerated or
+# any open FD >= 8 fails to close, re-checks the panic lockdown sentinel
+# immediately before exec, and execs setpriv to drop to qemu:qemu (groups=kvm,
+# zero capabilities, no_new_privs) before QEMU.
 ko_vm_launch_with_fds() {
   local python_bin=$1 setpriv_bin=$2 tap_dev=$3 disk_image=$4
   local ovmf_vars=$5 console_sock=$6 qmp_sock=$7 lockdown_sentinel=$8
-  local vm_user=$9 vm_group=${10} kvm_group=${11} expected_uid=${12}
-  local expected_gid=${13} require_chr=${14}
-  shift 14
+  local fd_dir=$9 vm_user=${10} vm_group=${11} kvm_group=${12}
+  local expected_uid=${13} expected_gid=${14} require_chr=${15}
+  shift 15
   if [ "${1-}" != "--" ]; then
     ko_vm_die "ko_vm_launch_with_fds: missing '--' separator" || return 1
   fi
   shift
 
   exec "$python_bin" -I -c '
+import ctypes
+import errno
 import fcntl
 import os
-import resource
 import socket
 import stat
 import struct
@@ -501,14 +503,15 @@ import sys
     console_sock,
     qmp_sock,
     lockdown_sentinel,
+    fd_dir,
     vm_user,
     vm_group,
     kvm_group,
     expected_uid_s,
     expected_gid_s,
     require_chr_s,
-) = sys.argv[1:14]
-qemu_argv = sys.argv[14:]
+) = sys.argv[1:15]
+qemu_argv = sys.argv[15:]
 expected_uid = int(expected_uid_s)
 expected_gid = int(expected_gid_s)
 require_chr = require_chr_s == "1"
@@ -591,20 +594,37 @@ def bind_verified_socket(sock_path):
     return dup_fd
 
 
-def close_fds_from(min_fd):
+def close_fds_from(min_fd, proc_fd_dir):
     try:
-        entries = [int(name) for name in os.listdir("/proc/self/fd")]
-    except OSError:
-        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-        max_fd = min(soft if soft > 0 else 65536, 1048576)
-        os.closerange(min_fd, max_fd)
-    else:
-        for fd in entries:
-            if fd >= min_fd:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+        libc = ctypes.CDLL(None, use_errno=True)
+        close_range = libc.close_range
+        close_range.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_int]
+        close_range.restype = ctypes.c_int
+    except (OSError, AttributeError) as exc:
+        fail(f"close_range unavailable to close inherited FDs: {exc}")
+    if close_range(min_fd, 0xFFFFFFFF, 0) != 0:
+        err = ctypes.get_errno()
+        fail(f"close_range({min_fd}, UINT_MAX, 0) failed: {os.strerror(err)}")
+    try:
+        names = os.listdir(proc_fd_dir)
+    except OSError as exc:
+        fail(f"cannot enumerate {proc_fd_dir} to verify closed FDs: {exc}")
+    for name in names:
+        try:
+            fd = int(name)
+        except ValueError:
+            fail(f"unexpected non-numeric entry in {proc_fd_dir}: {name!r}")
+        if fd < min_fd:
+            continue
+        # Only the transient opendir FD used by os.listdir (already closed on
+        # return -> EBADF) may appear >= min_fd; any still-open FD fails closed.
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            if exc.errno == errno.EBADF:
+                continue
+            fail(f"failed to verify fd {fd} closed: {exc}")
+        fail(f"inherited fd {fd} remained open after close_range")
 
 
 raw_tap = open_verified_tap(tap_dev)
@@ -625,8 +645,8 @@ for target_fd, src_fd in zip((3, 4, 5, 6, 7), staged):
     os.dup2(src_fd, target_fd, inheritable=True)
     os.close(src_fd)
 
-# Close every open FD >= 8 so ZERO unrelated inherited FDs leak into setpriv/QEMU.
-close_fds_from(8)
+# Fail closed if /proc/self/fd cannot be read or any open FD >= 8 fails to close.
+close_fds_from(8, fd_dir)
 
 # Re-check panic lockdown sentinel immediately before execing setpriv/QEMU.
 if os.path.lexists(lockdown_sentinel):
@@ -653,6 +673,7 @@ os.execv(setpriv_bin, exec_argv)
     "$console_sock" \
     "$qmp_sock" \
     "$lockdown_sentinel" \
+    "$fd_dir" \
     "$vm_user" \
     "$vm_group" \
     "$kvm_group" \
@@ -705,7 +726,7 @@ ko_vm_main() {
       ko_vm_launch_with_fds \
         /usr/bin/python3 /usr/bin/setpriv \
         "$tap_dev" "$disk_image" "$ovmf_vars" "$console_sock" "$qmp_sock" \
-        "$lockdown_sentinel" \
+        "$lockdown_sentinel" /proc/self/fd \
         "$vm_user" "$vm_group" "$kvm_group" 0 0 1 -- "${KO_VM_QEMU_ARGV[@]}"
       ;;
     shutdown)

@@ -4,7 +4,7 @@
 #   system/hosts/fujiwara/etc/sysusers.d/ko-vm-qemu.conf
 #   system/hosts/fujiwara/etc/tmpfiles.d/ko-vm-keine.conf
 #   system/hosts/fujiwara/etc/modules-load.d/ko-vm-keine.conf
-#   system/hosts/fujiwara/etc/systemd/system/ko-vm-keine.service
+#   system/hosts/fujiwara/usr/local/lib/systemd/system/ko-vm-keine.service
 #   system/hosts/fujiwara/libexec/ko-vm-keine
 #   system/deploy (fujiwara-only host-gate block)
 #
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.." || { echo "FAIL: could not cd to repo root" >&2; exit 1;
 SYSUSERS=./system/hosts/fujiwara/etc/sysusers.d/ko-vm-qemu.conf
 TMPFILES=./system/hosts/fujiwara/etc/tmpfiles.d/ko-vm-keine.conf
 MODULES=./system/hosts/fujiwara/etc/modules-load.d/ko-vm-keine.conf
-UNIT=./system/hosts/fujiwara/etc/systemd/system/ko-vm-keine.service
+UNIT=./system/hosts/fujiwara/usr/local/lib/systemd/system/ko-vm-keine.service
 LAUNCHER=./system/hosts/fujiwara/libexec/ko-vm-keine
 DEPLOY=./system/deploy
 
@@ -153,6 +153,26 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
   fi
 fi
 
+if [ "$(uname -s)" = Linux ] && command -v systemctl >/dev/null 2>&1; then
+  sd_root="$tmp_dir/sd-root"
+  mkdir -p "$sd_root/usr/local/lib/systemd/system" "$sd_root/run/systemd/system" "$sd_root/etc/systemd/system" || die "mkdir sd_root failed"
+  cp "$UNIT" "$sd_root/usr/local/lib/systemd/system/ko-vm-keine.service" || die "cp unit failed"
+  systemctl --root="$sd_root" mask --runtime ko-vm-keine.service >/dev/null 2>&1 || true
+  sd_state=$(systemctl --root="$sd_root" is-enabled ko-vm-keine.service 2>/dev/null || true)
+  if [ "$sd_state" = "masked-runtime" ]; then
+    report "real systemctl --root confirms /usr/local/lib/systemd/system/ko-vm-keine.service masks to masked-runtime" ok
+  else
+    report "real systemctl --root confirms /usr/local/lib/systemd/system/ko-vm-keine.service masks to masked-runtime" no "got: ${sd_state:-<empty>}"
+  fi
+  cp "$UNIT" "$sd_root/etc/systemd/system/ko-vm-keine.service" || die "cp shadow unit failed"
+  sd_shadow=$(systemctl --root="$sd_root" is-enabled ko-vm-keine.service 2>/dev/null || true)
+  if [ "$sd_shadow" != "masked-runtime" ] && [ "$sd_shadow" != "masked" ]; then
+    report "real systemctl --root confirms /etc/systemd/system would shadow runtime mask ($sd_shadow)" ok
+  else
+    report "real systemctl --root confirms /etc/systemd/system would shadow runtime mask ($sd_shadow)" no "unexpectedly still masked"
+  fi
+fi
+
 # ── 3. Behavioral host-gate tests on extracted system/deploy block ───────────
 deploy_block="$tmp_dir/fujiwara-vm-deploy-block.sh"
 awk '
@@ -242,7 +262,8 @@ expected_sudo=(
   "systemd-tmpfiles --create /etc/tmpfiles.d/ko-vm-keine.conf"
   "install -Dvm644 hosts/fujiwara/etc/modules-load.d/ko-vm-keine.conf /etc/modules-load.d/ko-vm-keine.conf"
   "install -Dvm755 -o root -g root hosts/fujiwara/libexec/ko-vm-keine /usr/local/libexec/ko-vm-keine"
-  "install -Dvm644 hosts/fujiwara/etc/systemd/system/ko-vm-keine.service /etc/systemd/system/ko-vm-keine.service"
+  "install -d -m 0755 -o root -g root /usr/local/lib/systemd/system"
+  "install -Dvm644 -o root -g root hosts/fujiwara/usr/local/lib/systemd/system/ko-vm-keine.service /usr/local/lib/systemd/system/ko-vm-keine.service"
 )
 if [ ! -d /sys/module/macvtap ]; then
   expected_sudo+=("modprobe macvtap")
@@ -255,6 +276,15 @@ if [ -z "$missing_sudo" ]; then
   report "positive host-gate: fujiwara executes all expected VM installs and setup steps" ok
 else
   report "positive host-gate: fujiwara executes all expected VM installs and setup steps" no "missing: $missing_sudo"
+fi
+
+# Verify deploy migration guard removes legacy regular /etc/systemd/system unit
+# without ever removing a /dev/null mask symlink.
+if grep -Fq 'if [ -f /etc/systemd/system/ko-vm-keine.service ] && [ ! -L /etc/systemd/system/ko-vm-keine.service ]; then' "$deploy_block" \
+  && grep -Fq 'sudo rm -f /etc/systemd/system/ko-vm-keine.service' "$deploy_block"; then
+  report "system/deploy migrates legacy regular /etc/systemd/system unit while preserving mask symlinks" ok
+else
+  report "system/deploy migrates legacy regular /etc/systemd/system unit while preserving mask symlinks" no "missing migration guard"
 fi
 
 # ── 4. Source ko-vm-keine for behavioral unit tests ──────────────────────────
@@ -850,7 +880,7 @@ if (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) && grep -Fqx -- "--reuid=qemu" "$setpriv_report" \
   && grep -Fqx -- "--regid=qemu" "$setpriv_report" \
@@ -875,6 +905,42 @@ else
   report "FD-staging launcher passes verified FDs 3..7, closes inherited FD 9 (zero FDs >= 8), 0600 sockets, and drops via setpriv" no "$(cat "$setpriv_report" 2>/dev/null || echo 'no report')"
 fi
 
+# Negative FD-enumeration fail-closed tests: missing /proc/self/fd dir and
+# unclosable FD entry MUST fail closed (never fall back to soft RLIMIT_NOFILE).
+rm -f "$setpriv_report"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" "$tmp_dir/no-such-proc-fd" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null && [ ! -e "$setpriv_report" ]; then
+  report "FD-staging launcher negative: fails closed when /proc/self/fd cannot be read" ok
+else
+  report "FD-staging launcher negative: fails closed when /proc/self/fd cannot be read" no "did not fail closed on missing fd dir"
+fi
+
+mkdir -p "$tmp_dir/bad-proc-fd"
+: > "$tmp_dir/bad-proc-fd/not-a-fd"
+rm -f "$setpriv_report"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" "$tmp_dir/bad-proc-fd" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null && [ ! -e "$setpriv_report" ]; then
+  report "FD-staging launcher negative: fails closed on corrupt /proc/self/fd enumeration entry" ok
+else
+  report "FD-staging launcher negative: fails closed on corrupt /proc/self/fd enumeration entry" no "did not fail closed on corrupt fd entry"
+fi
+
 # Negative pre-exec lockdown sentinel test: if sentinel appears before execv,
 # launcher MUST refuse to exec setpriv/QEMU!
 : > "$lockdown_path"
@@ -886,7 +952,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null && [ ! -e "$setpriv_report" ]; then
   report "FD-staging launcher negative: refuses exec when panic lockdown sentinel exists" ok
@@ -906,7 +972,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses image with backing file" ok
@@ -924,7 +990,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses image with external data file feature bit" ok
@@ -943,7 +1009,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses non-qcow2 header magic" ok
@@ -961,7 +1027,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses qcow2 version 1" ok
@@ -979,7 +1045,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "FD-staging launcher negative: fstat rejects 0644 disk image" ok
@@ -997,7 +1063,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" /proc/self/fd \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null && [ -f "$launch_sock" ]; then
   report "FD-staging launcher negative: refuses to unlink non-socket regular file at console.sock" ok

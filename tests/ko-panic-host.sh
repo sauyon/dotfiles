@@ -150,6 +150,11 @@ case "$name" in
   systemctl)
     case "$*" in
       '--no-ask-password mask --runtime ko-vm-keine.service') ;;
+      '--no-ask-password is-enabled ko-vm-keine.service')
+        mstate="${STUB_MASK_STATE:-masked-runtime}"
+        printf '%s\n' "$mstate"
+        [ "$mstate" = 'enabled' ] || exit 1
+        ;;
       '--no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service') ;;
       '--no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service')
         if [ "${STUB_KILL_FAIL:-0}" = "1" ]; then
@@ -277,6 +282,7 @@ for attr in poweroffScriptText noPoweroffScriptText deadlineScriptText noPowerof
   first_event="$(head -n1 "$STUB_GENERATED_LOG")"
   assert_contains "$attr creates lockdown sentinel first" "$first_event" "install -m 0600 /dev/null $TMP/ko-panic-host.lockdown"
   assert_contains "$attr runtime-masks ko-vm-keine.service" "$events" 'systemctl --no-ask-password mask --runtime ko-vm-keine.service'
+  assert_contains "$attr verifies effective mask state of ko-vm-keine.service" "$events" 'systemctl --no-ask-password is-enabled ko-vm-keine.service'
   assert_contains "$attr cancels queued start jobs for ko-vm-keine.service" "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service'
   assert_contains "$attr SIGKILLs all ko-vm-keine.service processes" "$events" 'systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service'
   assert_contains "$attr deletes macvtap-keine" "$events" 'ip link del dev macvtap-keine'
@@ -321,6 +327,32 @@ assert_eq 'persistent macvtap-keine after delete fails closed (rc=1)' "$rc" '1'
 rc=0
 STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_KILL_FAIL=1 "$TMP/noPoweroffScriptText" || rc=$?
 assert_eq 'unexpected systemctl kill error fails closed (rc=1)' "$rc" '1'
+
+: > "$STUB_GENERATED_LOG"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_MASK_STATE=disabled "$TMP/noPoweroffScriptText" || rc=$?
+assert_eq 'shadowed/ineffective runtime mask fails closed (rc=1)' "$rc" '1'
+
+# Real systemd unit precedence check: /usr/local/lib/systemd/system allows
+# `systemctl mask --runtime` to take effect (`masked-runtime`), whereas a
+# regular unit in /etc/systemd/system shadows /run/systemd/system.
+if command -v systemctl >/dev/null 2>&1; then
+  sd_root="$TMP/sd-precedence"
+  mkdir -p "$sd_root/usr/local/lib/systemd/system" "$sd_root/run/systemd/system" "$sd_root/etc/systemd/system"
+  cp "$ROOT/system/hosts/fujiwara/usr/local/lib/systemd/system/ko-vm-keine.service" \
+    "$sd_root/usr/local/lib/systemd/system/ko-vm-keine.service"
+  systemctl --root="$sd_root" mask --runtime ko-vm-keine.service >/dev/null 2>&1 || true
+  got_masked="$(systemctl --root="$sd_root" is-enabled ko-vm-keine.service 2>/dev/null || true)"
+  assert_eq 'real systemctl --root yields masked-runtime when unit is in /usr/local/lib/systemd/system' "$got_masked" 'masked-runtime'
+  cp "$ROOT/system/hosts/fujiwara/usr/local/lib/systemd/system/ko-vm-keine.service" \
+    "$sd_root/etc/systemd/system/ko-vm-keine.service"
+  got_shadowed="$(systemctl --root="$sd_root" is-enabled ko-vm-keine.service 2>/dev/null || true)"
+  if [ "$got_shadowed" != 'masked-runtime' ] && [ "$got_shadowed" != 'masked' ]; then
+    ok "real systemctl --root confirms /etc/systemd/system shadows runtime mask ($got_shadowed)"
+  else
+    fail "expected /etc/systemd/system to shadow runtime mask, got $got_shadowed"
+  fi
+fi
 
 : > "$STUB_GENERATED_LOG"
 start=$SECONDS

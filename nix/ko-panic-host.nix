@@ -9,6 +9,11 @@ let
     ${pkgs.coreutils}/bin/install -m 0600 /dev/null ${lockdownFile} || rc=1
     ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
     ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
+    mask_state=$(${pkgs.systemd}/bin/systemctl --no-ask-password is-enabled ko-vm-keine.service 2>/dev/null || true)
+    case "$mask_state" in
+      masked | masked-runtime) ;;
+      *) rc=1 ;;
+    esac
     ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service || rc=1
     kill_err=$(${pkgs.systemd}/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service 2>&1)
     kill_rc=$?

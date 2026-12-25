@@ -427,8 +427,18 @@ fujiwara)
 
   sudo install -Dvm755 -o root -g root hosts/fujiwara/libexec/ko-vm-keine \
     /usr/local/libexec/ko-vm-keine
-  sudo install -Dvm644 hosts/fujiwara/etc/systemd/system/ko-vm-keine.service \
-    /etc/systemd/system/ko-vm-keine.service
+  # Install under /usr/local/lib/systemd/system (below /run/systemd/system in
+  # systemd unit precedence) so panic lockdown's `systemctl mask --runtime`
+  # genuinely masks ko-vm-keine.service (`masked-runtime`). Remove any legacy
+  # regular unit file under /etc/systemd/system without touching a /dev/null
+  # mask symlink.
+  sudo install -d -m 0755 -o root -g root /usr/local/lib/systemd/system
+  sudo install -Dvm644 -o root -g root \
+    hosts/fujiwara/usr/local/lib/systemd/system/ko-vm-keine.service \
+    /usr/local/lib/systemd/system/ko-vm-keine.service
+  if [ -f /etc/systemd/system/ko-vm-keine.service ] && [ ! -L /etc/systemd/system/ko-vm-keine.service ]; then
+    sudo rm -f /etc/systemd/system/ko-vm-keine.service
+  fi
   ;;
 esac
 

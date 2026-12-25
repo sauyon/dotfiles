@@ -8,7 +8,7 @@ NixOS RKE2 worker VM `keine` (Kon Item 208). Strictly host-scoped to `fujiwara`
 
 | Parameter | Value |
 | --- | --- |
-| VM / systemd unit | `keine` / `ko-vm-keine.service` |
+| VM / systemd unit | `keine` / `/usr/local/lib/systemd/system/ko-vm-keine.service` (installed below `/run/systemd/system` so `systemctl mask --runtime` takes precedence) |
 | Resources | 10 vCPU (`-cpu host`), 32 GiB RAM (`-m 32G`), Q35 + KVM + OVMF UEFI |
 | Disk image | `/var/lib/machines/keine/keine.qcow2` (`virtio-blk-pci`, `backing=null`, `root:root 0600` in `0700` NOCOW dir) |
 | UEFI firmware / NVRAM | `/usr/share/edk2/x64/OVMF_CODE.4m.fd` (RO) + `/var/lib/machines/keine/OVMF_VARS.fd` (`root:root 0600`, copied from `OVMF_VARS.4m.fd` on first start) |

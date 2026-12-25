@@ -43,28 +43,6 @@ rec {
   # gpg for ssh
   GPG_TTY = "$(tty)";
 
-  "_JAVA_AWT_WM_NONREPARENTING" = "1";
-
-  QT_QPA_PLATFORM = "wayland";
-  QT_WAYLAND_DISABLE_WINDOWDECORATION = "1";
-
-  MOZ_ENABLE_WAYLAND = "1";
-  # Load-bearing for no app right now: its one consumer was thunderbird (removed
-  # 2026-10-23; 158.0 was missing from cache.nixos.org), the only gecko app here
-  # that did not set the var itself. Kept because the zen notes in home.nix
-  # assume it in scope, and any future gecko app inherits it session-wide.
-  # What the var does is opt gecko out of dedicated
-  # (profile-per-install) mode — it does NOT select ~/.thunderbird over an XDG
-  # path, which is a separate legacy-home branch — and nixpkgs' thunderbird
-  # wrapper is the one gecko wrapper here that does not set it itself (grep its
-  # launcher: 0 hits, against 1 in zen's). Without it thunderbird can mint an
-  # [Install<HASH>] section and ignore home-manager's Default=1 profile. Zen is
-  # indifferent: its wrapper sets the var regardless, and its profile directory
-  # is decided by MOZ_LEGACY_HOME or an existing ~/.zen instead (the measured
-  # table is on programs.zen-browser in home.nix). No Arch-packaged gecko app
-  # exists on these hosts to care either way.
-  MOZ_LEGACY_PROFILES = "1";
-
   TG_PROVIDER_CACHE = "1";
 
   # cursor-agent otherwise dumps verbose debug logs to
@@ -93,6 +71,30 @@ rec {
   TERMINFO_DIRS = "${home}/.nix-profile/share/terminfo:/usr/share/terminfo";
 }
 // lib.optionalAttrs (!pkgs.stdenv.hostPlatform.isDarwin && isDesktop) {
+  # Wayland / Linux desktop toolkit settings. Scoped to desktop Linux so
+  # headless hosts (e.g. fujiwara running orca-serve under Xvfb :99) do not
+  # propagate QT_QPA_PLATFORM=wayland into systemd.user.sessionVariables and
+  # force Qt/GUI clients off Xvfb.
+  "_JAVA_AWT_WM_NONREPARENTING" = "1";
+  QT_QPA_PLATFORM = "wayland";
+  QT_WAYLAND_DISABLE_WINDOWDECORATION = "1";
+  MOZ_ENABLE_WAYLAND = "1";
+  # Load-bearing for no app right now: its one consumer was thunderbird (removed
+  # 2026-10-23; 158.0 was missing from cache.nixos.org), the only gecko app here
+  # that did not set the var itself. Kept because the zen notes in home.nix
+  # assume it in scope, and any future gecko app inherits it session-wide.
+  # What the var does is opt gecko out of dedicated
+  # (profile-per-install) mode — it does NOT select ~/.thunderbird over an XDG
+  # path, which is a separate legacy-home branch — and nixpkgs' thunderbird
+  # wrapper is the one gecko wrapper here that does not set it itself (grep its
+  # launcher: 0 hits, against 1 in zen's). Without it thunderbird can mint an
+  # [Install<HASH>] section and ignore home-manager's Default=1 profile. Zen is
+  # indifferent: its wrapper sets the var regardless, and its profile directory
+  # is decided by MOZ_LEGACY_HOME or an existing ~/.zen instead (the measured
+  # table is on programs.zen-browser in home.nix). No Arch-packaged gecko app
+  # exists on these hosts to care either way.
+  MOZ_LEGACY_PROFILES = "1";
+
   # Desktop-only: programs.zen-browser.enable is isDesktop-gated, so on a
   # headless host this would name a binary that isn't installed. Leave BROWSER
   # unset there and let each tool fall back to its own default rather than fail

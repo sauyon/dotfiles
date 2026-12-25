@@ -60,6 +60,7 @@ for h in $hosts; do
     keyboardShortcutsCounts = map (p: builtins.length (p.keyboardShortcuts or []))
       (builtins.attrValues c.programs.zen-browser.profiles);
     hasActivation = c.home.activation ? zenCustomKeys;
+    hasInstallsIni = c.home.activation ? zenInstallsIni;
     activationData = if c.home.activation ? zenCustomKeys then c.home.activation.zenCustomKeys.data else "";
     activationAfter = if c.home.activation ? zenCustomKeys then c.home.activation.zenCustomKeys.after else [];
     managedCustomKeysFiles = builtins.filter (k: builtins.match ".*customKeys\\.json$" k != null)
@@ -68,6 +69,7 @@ for h in $hosts; do
 
   zen_enable=$(jq -r '.zenEnable' <<<"$info")
   has_act=$(jq -r '.hasActivation' <<<"$info")
+  has_installs_ini=$(jq -r '.hasInstallsIni' <<<"$info")
   managed_files=$(jq -c '.managedCustomKeysFiles' <<<"$info")
   ks_counts=$(jq -c '[.keyboardShortcutsCounts[] | select(. > 0)]' <<<"$info")
 
@@ -89,7 +91,18 @@ for h in $hosts; do
     else
       fail "$h: headless" "expected no zenCustomKeys activation when zen-browser is disabled"
     fi
+    if [ "$has_installs_ini" = "false" ]; then
+      pass "$h: headless host omits home.activation.zenInstallsIni"
+    else
+      fail "$h: headless" "expected no zenInstallsIni activation when zen-browser is disabled"
+    fi
     continue
+  fi
+
+  if [ "$has_installs_ini" = "true" ]; then
+    pass "$h: Zen-enabled host defines home.activation.zenInstallsIni"
+  else
+    fail "$h: zenInstallsIni" "missing home.activation.zenInstallsIni on Zen-enabled host"
   fi
 
   if [ "$has_act" != "true" ]; then

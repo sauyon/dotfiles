@@ -2786,9 +2786,11 @@ in
   # installs.ini backup so it can't re-seed the Install section on next launch.
   # Unprefixed path: zen-browser's configPath is absolute (firefox's was
   # home-relative), so do not put $HOME in front of it.
-  home.activation.zenInstallsIni = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
-    $DRY_RUN_CMD rm -f "${config.programs.zen-browser.configPath}/installs.ini"
-  '';
+  home.activation.zenInstallsIni = lib.mkIf config.programs.zen-browser.enable (
+    lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      $DRY_RUN_CMD rm -f "${config.programs.zen-browser.configPath}/installs.ini"
+    ''
+  );
 
   # Merge zenCustomKeysOverrides (clearing key_inspector so Win+Shift+L /
   # Cmd+Shift+L reaches Bitwarden autofill instead of Zen's DevTools element

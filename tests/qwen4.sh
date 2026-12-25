@@ -18,8 +18,8 @@
 #     `TimeoutStartSec=180`, `Restart=on-failure`, `RestartSec=60`, Mesa RADV Vulkan
 #     `Environment`, `ExecStartPre` non-empty API key guard, `ExecStartPost`
 #     `/health` + `$MAINPID` readiness probe, and exact verified `ExecStart`
-#     flags (`127.0.0.1:8080`, `--api-key-file`, `--min-p 0.0`,
-#     `--presence-penalty 1.5`).
+#     flags (`127.0.0.1:8080`, `--api-key-file`, `--min-p 0.05`,
+#     `--presence-penalty 0.5`, `--dry-multiplier 0.8`).
 #   * fujiwara defines `systemd.user.services.cloudflared-ai` coupled to
 #     `qwen4-server.service` via `BindsTo`, `PartOf`, `After`, and
 #     `Install.WantedBy` (so it comes back automatically after an OOM
@@ -31,7 +31,7 @@
 #   * Built `llama-server --help` confirms support for `--spec-type`,
 #     `draft-mtp`, `--spec-draft-n-max`, `--load-mode`, `--lazy-mode`,
 #     `--mmproj`, `-md`, `--api-key-file`, `-fa`, `--cache-type-k`,
-#     `--cache-type-v`, `--jinja`, `--alias`, `--min-p`, `--presence-penalty`.
+#     `--cache-type-v`, `--jinja`, `--alias`, and all sampling and DRY flags.
 #   * On a host with a readable AMD `/dev/dri/renderD*` device (vendor 0x1002),
 #     `env -i llama-server --list-devices` detects Radeon / RADV cleanly with
 #     zero Vulkan Loader errors (skipped gracefully on non-AMD / CI hosts).
@@ -202,14 +202,15 @@ for frag in \
   "--lazy-mode on" \
   "-c 262144" \
   "--parallel 1" \
-  "--cache-type-k q8_0" \
-  "--cache-type-v q8_0" \
+  "--cache-type-k f16" \
+  "--cache-type-v f16" \
   "--jinja" \
-  "--temp 1.0" \
+  "--temp 0.7" \
   "--top-p 0.95" \
   "--top-k 20" \
-  "--min-p 0.0" \
-  "--presence-penalty 1.5" \
+  "--min-p 0.05" \
+  "--presence-penalty 0.5" \
+  "--dry-multiplier 0.8" \
   "--alias qwen4-35b-a3b-uncensored" \
   "--api-key-file /home/sauyon/.config/llama-qwen4/api-key" \
   "--host 127.0.0.1" \
@@ -558,6 +559,13 @@ if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
     bad "llama wrapper PATH or WebP probe/decode failed for $ffmpeg_out"
   fi
 
+  version_out=$("$llama_out/bin/llama-server" --version 2>&1 || true)
+  if grep -Fq 'build 13710, commit 5090ef28' <<<"$version_out"; then
+    ok "llama-server reports the pinned upstream build and commit"
+  else
+    bad "unexpected llama-server version: $version_out"
+  fi
+
   help_out=$("$llama_out/bin/llama-server" --help 2>&1 || true)
   help_ok=1
   for pat in \
@@ -573,6 +581,10 @@ if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
     "--cache-type-k" \
     "--cache-type-v" \
     "--jinja" \
+    "--temp" \
+    "--top-p" \
+    "--top-k" \
+    "--dry-multiplier" \
     "--min-p" \
     "--presence-penalty" \
     "--alias"; do
@@ -582,7 +594,7 @@ if [ -n "$llama_out" ] && [ -x "$llama_out/bin/llama-server" ]; then
     fi
   done
   if [ "$help_ok" -eq 1 ]; then
-    ok "built llama-server --help confirms --spec-type, draft-mtp, --load-mode, --lazy-mode, --mmproj, -md, --api-key-file, and KV/FA flags"
+    ok "built llama-server --help confirms --spec-type, draft-mtp, --load-mode, --lazy-mode, --mmproj, -md, --api-key-file, KV/FA, sampling, and DRY flags"
   fi
 
   # Verify clean-env Vulkan GPU detection only on hosts with readable AMD GPU

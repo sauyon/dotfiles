@@ -7,8 +7,8 @@
 #   - Host scoping: enabled strictly on fujiwara (Linux, AMD Radeon 8060S
 #     gfx1151, 125 GiB unified RAM with ttm.pages_limit=25165824 / 96 GiB GTT).
 #     Zero packages, slices, or systemd user units leak onto the other 5 hosts.
-#   - Declarative Vulkan package: wraps nixpkgs' cached `pkgs.llama-cpp-vulkan`
-#     (v1.1.1 / build 12977, supporting qwen4exp, --spec-type draft-mtp,
+#   - Declarative Vulkan package: wraps a pinned `pkgs.llama-cpp-vulkan`
+#     (supporting qwen4exp, --spec-type draft-mtp,
 #     --load-mode mmap, --lazy-mode on, and qwen3vl_merger mmproj) with
 #     default `VK_DRIVER_FILES` and `VK_IMPLICIT_LAYER_PATH` pointing at Nix's
 #     `pkgs.mesa` RADV ICD + implicit device-select layer. On Arch Linux, a
@@ -69,20 +69,63 @@ let
   mesaVulkanIcd = "${pkgs.mesa}/share/vulkan/icd.d/radeon_icd.x86_64.json";
   mesaVulkanImplicitLayerDir = "${pkgs.mesa}/share/vulkan/implicit_layer.d";
 
-  # Wrap executables in pkgs.llama-cpp-vulkan with Nix's Mesa RADV Vulkan ICD
+  # Pin the Vulkan flash attention and Qwen4 MTP fixes ahead of nixpkgs.
+  # Source archives lack .git, so supply the revision to both the UI and CLI.
+  llamaBuild = "13710";
+  llamaRev = "5090ef2882aa8c665218b633b840ef48afd186c0";
+
+  # Copy ggml/src/ggml-vulkan/cmake/shaderc/sources.json from llamaRev.
+  # Follow upstream's .devops/nix/package.nix to keep CMake offline.
+  shadercArchives = lib.mapAttrs (_: source: pkgs.fetchurl source) (
+    lib.importJSON ./nix/llama-vulkan-shaderc.json
+  );
+  shadercSources = pkgs.runCommand "ggml-vulkan-shaderc-sources" { } ''
+    unpack() {
+      mkdir -p "$2"
+      tar -xzf "$1" --strip-components=1 -C "$2"
+    }
+    unpack ${shadercArchives.shaderc} "$out"
+    unpack ${shadercArchives.glslang} "$out/third_party/glslang"
+    unpack ${shadercArchives.spirv-tools} "$out/third_party/spirv-tools"
+    unpack ${shadercArchives.spirv-headers} "$out/third_party/spirv-headers"
+  '';
+
+  llamaUnwrapped = pkgs.llama-cpp-vulkan.overrideAttrs (old: {
+    version = "1.2.0-unstable-b${llamaBuild}";
+    src = pkgs.fetchFromGitHub {
+      owner = "ggml-org";
+      repo = "llama.cpp";
+      rev = llamaRev;
+      hash = "sha256-WVrbnrEYhyDDZGGvXl8al/MSjppPl+D3uktcxjEb5TY=";
+    };
+    npmDepsHash = "sha256-DTRhawes52okfj8z8F5fhrU7KeAOUoxyAcb1xaaRyiw=";
+    preConfigure = ''
+      pushd ${old.npmRoot}
+      LLAMA_BUILD_NUMBER=${llamaBuild} npm run build
+      popd
+    '';
+    cmakeFlags = builtins.filter (flag: !(lib.hasPrefix "-DLLAMA_BUILD_NUMBER" flag
+      || lib.hasPrefix "-DLLAMA_BUILD_COMMIT" flag)) old.cmakeFlags ++ [
+      (lib.cmakeFeature "GGML_VULKAN_SHADERC_SOURCE_DIR" "${shadercSources}")
+      (lib.cmakeFeature "LLAMA_BUILD_NUMBER" llamaBuild)
+      (lib.cmakeFeature "LLAMA_BUILD_COMMIT" (builtins.substring 0 8 llamaRev))
+    ];
+  });
+
+  # Wrap executables in llamaUnwrapped with Nix's Mesa RADV Vulkan ICD
   # and implicit layer paths as defaults (--set-default), keeping backend
   # plugin `.so` files in bin/ untouched so libggml's compiled GGML_BACKEND_DIR
   # continues to dlopen libggml-vulkan.so and libggml-cpu-*.so.
   # Prefix PATH so mtmd can launch ffprobe and ffmpeg for WebP and video
   # without replacing the systemd user manager's or interactive shell's PATH.
   llamaCppVulkan = pkgs.symlinkJoin {
-    name = "llama-cpp-vulkan-${pkgs.llama-cpp-vulkan.version}";
-    paths = [ pkgs.llama-cpp-vulkan ];
-    meta = (pkgs.llama-cpp-vulkan.meta or { }) // {
+    name = "llama-cpp-vulkan-${llamaUnwrapped.version}";
+    paths = [ llamaUnwrapped ];
+    meta = (llamaUnwrapped.meta or { }) // {
       outputsToInstall = [ "out" ];
     };
     passthru = {
-      unwrapped = pkgs.llama-cpp-vulkan;
+      unwrapped = llamaUnwrapped;
       inherit mesaVulkanIcd mesaVulkanImplicitLayerDir;
     };
     nativeBuildInputs = [ pkgs.makeBinaryWrapper ];
@@ -235,14 +278,15 @@ in
         # 1 concurrent slot * 262144 tokens (matches omp.nix contextWindow).
         "-c" "262144"
         "--parallel" "1"
-        "--cache-type-k" "q8_0"
-        "--cache-type-v" "q8_0"
+        "--cache-type-k" "f16"
+        "--cache-type-v" "f16"
         "--jinja"
-        "--temp" "1.0"
+        "--temp" "0.7"
         "--top-p" "0.95"
         "--top-k" "20"
-        "--min-p" "0.0"
-        "--presence-penalty" "1.5"
+        "--min-p" "0.05"
+        "--presence-penalty" "0.5"
+        "--dry-multiplier" "0.8"
         "--alias" "qwen4-35b-a3b-uncensored"
         "--api-key-file" apiKeyFile
         "--host" "127.0.0.1"

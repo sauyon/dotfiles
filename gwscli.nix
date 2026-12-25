@@ -17,25 +17,25 @@
 # Note: Google's download URLs are unversioned; bumping means refreshing
 # `version` (from `gwscli version`) and the four platform hashes below.
 let
-  version = "1.0.6.1026726559";
+  version = "1.0.24.1047115588";
 
   platformSpec =
     {
       x86_64-linux = {
         dir = "linux";
-        hash = "sha256-RDpJBcUh3xhISAX+bnicAqv3lDW0rI/qMhnrOjEVsdU=";
+        hash = "sha256-DfUjBIlJinOYP94/FnEGjoAb7iHvk/xk3G4YbJAvAVA=";
       };
       aarch64-linux = {
         dir = "linux_arm64";
-        hash = "sha256-vNcEIQEwomllSaZsjfh5mzfOLqi5aNXWOc6BM5xUKYU=";
+        hash = "sha256-700lZci+ZOGKx9BWAdlqzhIHXfKBrPalXlW0jlSJ+84=";
       };
       x86_64-darwin = {
         dir = "macos_intel";
-        hash = "sha256-on2hou2GQ/Pz5pX6cc9lyMi76dVVLKntCwx+qx1vi74=";
+        hash = "sha256-nzbfdBmasDmdR1PgNrwxr7xwT+IzmxZynfQwrX0+oPg=";
       };
       aarch64-darwin = {
         dir = "macos_silicon";
-        hash = "sha256-Cpxu6ng6LJEaV2dywCJIhIpfRGv8dztouaUoIklfjEE=";
+        hash = "sha256-opM0HOKm5L3n3eA6uff5TkoZgbdXjpASOGTqniLOcRc=";
       };
     }.${pkgs.stdenvNoCC.hostPlatform.system}
       or (throw "gwscli: unsupported system ${pkgs.stdenvNoCC.hostPlatform.system}");

@@ -99,19 +99,19 @@
     # size + sha256 verification. Reverting to an upstream release is a single
     # replacement of this `orcaRelease` block. See ./nix/orca.nix.
     orcaRelease = {
-      version = "1.4.302-local.698d52d3fcc";
+      version = "1.4.322-local.ec8edf78d4d";
       parts = {
-        baseUrl = "https://forge.ko.ag/api/packages/sauyon/generic/orca/1.4.302-local.698d52d3fcc";
-        sha256Hex = "543adac641d3b6b41ee8f857193e08f32ac087535a71bd257febb149c4f548b2";
-        size = 578500912;
+        baseUrl = "https://forge.ko.ag/api/packages/sauyon/generic/orca/1.4.322-local.ec8edf78d4d";
+        sha256Hex = "0ff1392df782da4568f72d1329be573f80aa02aeccf380451a5520d384e87496";
+        size = 272464891;
         files = [
-          { name = "orca-linux.AppImage.part00"; hash = "sha256-Zb7XAEBdeQ597iblDfUuwA25xZiXT1Xt6+uIK+5Wnas="; }
-          { name = "orca-linux.AppImage.part01"; hash = "sha256-bSYTSFkwdpx0MvTmb1xszvH3R2M3ycVYcBVXJ3v+FRE="; }
-          { name = "orca-linux.AppImage.part02"; hash = "sha256-hKQ+bC4NOwEyEbDlxNciVAbFtJ/lbUiEN9s2Sacgh3E="; }
-          { name = "orca-linux.AppImage.part03"; hash = "sha256-+rhn8z3yS9Z/OX7AE3H7ir8P4LWhzxOjhf/We8eFPdE="; }
-          { name = "orca-linux.AppImage.part04"; hash = "sha256-Ja8jGjBAI+TjVU8neAe52CB48gtC6xXFNZG3fVmysho="; }
-          { name = "orca-linux.AppImage.part05"; hash = "sha256-BWM2FvkWvN1gVPslN6MQmsCXUsPvYwK6Bf6vxeR/2Ns="; }
-          { name = "orca-linux.AppImage.part06"; hash = "sha256-A5f/kfGIp0M76oEzlqDMMDOwELHes8hkX2AEYk6r/OI="; }
+          { name = "orca-linux.AppImage.part00"; hash = "sha256-0HnwYfmhHE0d/3kiwE9nPp4PlFxCG0Q4ybDfmQ3UA4I="; }
+          { name = "orca-linux.AppImage.part01"; hash = "sha256-PcgLL4YJNLsyv5fXIeSSN7Nm3QcfqZ0gT4zHQftRcJc="; }
+          { name = "orca-linux.AppImage.part02"; hash = "sha256-CUlgp5U0ZuhbWSGlueGtKMFWJfELA/TucIMyQJ7DMiU="; }
+          { name = "orca-linux.AppImage.part03"; hash = "sha256-6/0kSH5xFLQWpD3rF/GeifpEKDbPD/gHOClO9rM36kQ="; }
+          { name = "orca-linux.AppImage.part04"; hash = "sha256-m+YDO+WMiPZijJvuBSiGpV6Tx+r+ALRD3ygKzcf2NA8="; }
+          { name = "orca-linux.AppImage.part05"; hash = "sha256-vM1P9I6NUabRJjBfb87RBgSahVPdrKyktrTR3kXBf+c="; }
+          { name = "orca-linux.AppImage.part06"; hash = "sha256-XHdQZFdcfo/HvAsFZ/EoIOx5Tt4YluJhDwGOZ+UwC1s="; }
         ];
       };
       # Upstream stablyai/orca base commit for skills/ and src/shared/keybindings/
@@ -119,8 +119,8 @@
       skills = {
         owner = "stablyai";
         repo = "orca";
-        rev = "15f0e7bd2958967cdd7251943ab01540d4ae663e";
-        hash = "sha256-TinqEXEBBgFP8o5TrBlC7S7Qv5+UGk31rVm7GD4aaPw=";
+        rev = "c5ec58c36a9a914e56abd73b93273a5717efbe80";
+        hash = "sha256-vCz/BwxaMD1kaeJUx4S3RozdTA12lv4DXsgFmMPq5KY=";
       };
     };
     orcaOverlay = final: prev: {

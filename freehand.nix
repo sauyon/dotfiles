@@ -22,7 +22,7 @@
 #   }'
 #   nix hash convert --hash-algo sha256 --to sri <sha256>
 let
-  version = "0.1.5";
+  version = "0.1.6";
 
   anthropic_1 = pkgs.python3Packages.anthropic.overridePythonAttrs (old: rec {
     version = "1.17.0";
@@ -46,7 +46,7 @@ let
     src = pkgs.fetchPypi {
       pname = "freehand_ai";
       inherit version;
-      hash = "sha256-9WF6mzpYEI8ZFKGKYbIoFOuwxP83rvl1MxVtgepogDc=";
+      hash = "sha256-gynoSpiX08FuYjVEYr0PnA/ALiV1Gt3XyBlcZP3Fr7U=";
     };
 
     build-system = with pkgs.python3Packages; [ setuptools ];
@@ -56,6 +56,7 @@ let
         prompt-toolkit
         rich
         anthropic_1
+        pillow
         google-auth
       ])
       ++ pkgs.python3Packages.google-auth.optional-dependencies.requests;
@@ -70,6 +71,7 @@ let
       "freehand.cli"
       "freehand.runtime.agent"
       "anthropic"
+      "PIL"
       "google.auth"
       "requests"
     ];

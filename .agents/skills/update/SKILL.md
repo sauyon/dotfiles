@@ -21,12 +21,28 @@ every change before accepting it, verify, push to `master`, and apply with
    nix flake update
    ```
 3. Check hand-pinned packages in the repo for newer releases and bump versions,
-   revs, and hashes where available (e.g. `orca.nix` + its skills rev and
-   generated hooks, `cursor-agent.nix`, `kimi-code.nix`, `delta.nix`, `discord-phoenix.nix`,
-   `gwscli.nix`, `bitwarden-agent-access.nix`, `nix/gascity.nix`, `nix/forgejo-cli.nix`, NUR / `claude-code` /
-   `claude-agent-acp` pins in `home.nix`, and all pinned tools in `mise.toml` —
+   revs, and hashes where available (e.g. `orcaRelease` in `flake.nix` + its
+   skills rev and generated hooks, `cursor-agent.nix`, `kimi-code.nix`, `delta.nix`, `discord-phoenix.nix`,
+   `gwscli.nix`, `bitwarden-agent-access.nix`, `nix/gascity.nix`, `nix/forgejo-cli.nix`,
+   `nix/jetkvm-cli.nix`, `nix/onshape-mcp.nix`, `nix/superstrike.nix`, `freehand.nix`,
+   NUR / `claude-code` / `claude-agent-acp` / `clawpatrol` / `coder` pins in `home.nix`,
+   and all pinned tools in `mise.toml` —
    keeping `[tasks.bootstrap].tools.sops` in sync with `[tools].sops` and
    refreshing `mise.lock` with `mise lock`).
+4. **Custom-patched / fork-pinned packages** (such as `orcaRelease` when pinned
+   to a `-local.<sha>` build from `forge.ko.ag/sauyon/orca`, or local forks like
+   `nix/forgejo-cli.nix`):
+   - Inspect every custom fix carried by the pinned fork/patch queue (from
+     `dotfiles` git history, docs, and the patch repo on `forge.ko.ag`), and
+     check whether the latest upstream release already includes all of them.
+   - If upstream already includes all custom fixes, switch back to the latest
+     upstream release.
+   - If upstream is still missing any custom fix, rebase/reapply only the
+     remaining missing fixes onto the newest upstream release, rebuild and
+     publish the new `-local.<sha>` artifact (per the patch repo's README, e.g.
+     `forge.ko.ag/sauyon/orca` `scripts/publish-appimage.py`), and pin the
+     rebuilt release in `dotfiles`. Do not silently hold back on a stale
+     upstream base or drop un-upstreamed fixes.
 
 ## 2. Audit Every Change
 

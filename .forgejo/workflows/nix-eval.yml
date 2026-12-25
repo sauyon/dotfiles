@@ -44,7 +44,7 @@ jobs:
       # Pinned the same way nix-home.yml pins its attic-client: the image ships
       # no coreutils/grep/jq, and the test scripts in tests/ assume a normal
       # userland. One rev for both, so a bump moves them together.
-      TOOLS_REV: 81aaf405385a4a2b475fa9983647adf5e057f87b
+      TOOLS_REV: 1e69be93f90631933f1b6cb823bc985c152d2575
       # Which host tests/ should believe it is running on; see the tests branch
       # below. Any host with a full desktop config will do.
       TEST_HOST: utsuho

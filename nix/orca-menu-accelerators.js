@@ -143,22 +143,33 @@ const STARTUP_PATCHES = [
 startup = applyPatches(startup, STARTUP_PATCHES, startupRel);
 
 const LAZY_READY_PATCHES = [
-  // Edit > Undo / Redo roles: inert off macOS upstream (registerAccelerator:!1
-  // spread from a minified k), so a field had only Chromium's Ctrl+Z.
-  ['{role:`undo`,label:s.do(`menu.undo`,`Undo`),...k}', '{role:`undo`,label:s.do(`menu.undo`,`Undo`),accelerator:`Super+Z`}', 'undo role'],
-  ['{role:`redo`,label:s.do(`menu.redo`,`Redo`),...k}', '{role:`redo`,label:s.do(`menu.redo`,`Redo`),accelerator:`Super+Shift+Z`}', 'redo role'],
+  // Edit > Copy / Select All / Undo / Redo: as of 1.4.322 (c5ec58c36a9),
+  // upstream maps all four through `a0` + `o0`, giving macOS `Command+*` and
+  // Linux no accelerator on copy/select-all plus non-registered `Ctrl+Z` /
+  // `Ctrl+Shift+Z` overrides in `s0`. Rewrite `a0` to `Super+*`, apply it
+  // unconditionally in `o0`, and drop `s0`'s Ctrl overrides so every Edit
+  // chord is on Super.
+  [
+    'var a0={copy:`Command+C`,"select-all":`Command+A`,undo:`Command+Z`,redo:`Shift+Command+Z`}',
+    'var a0={copy:`Super+C`,"select-all":`Super+A`,undo:`Super+Z`,redo:`Super+Shift+Z`}',
+    'selection and undo/redo accelerator map',
+  ],
+  ['...n?{accelerator:a0[e]}:{}', '...{accelerator:a0[e]}', 'apply selection and undo/redo accelerators on Linux'],
+  [
+    'function s0(e){let t=t=>e?{}:{accelerator:t,registerAccelerator:!1};return[{...o0({action:`undo`,label:s.Ro(`menu.undo`,`Undo`),isMac:e}),...t(`Ctrl+Z`)},{...o0({action:`redo`,label:s.Ro(`menu.redo`,`Redo`),isMac:e}),...t(process.platform===`win32`?`Ctrl+Y`:`Ctrl+Shift+Z`)}]}',
+    'function s0(e){return[o0({action:`undo`,label:s.Ro(`menu.undo`,`Undo`),isMac:e}),o0({action:`redo`,label:s.Ro(`menu.redo`,`Redo`),isMac:e})]}',
+    'drop Linux Ctrl undo/redo overrides',
+  ],
   // Edit > Cut role: Electron registers Ctrl+X for it, which took C-x from
   // the terminal (emacs C-x C-s, etc). Built by minified helper
-  // `function J(e,t,n){return{role:e,label:s.do(t,n)}}` as of 15f0e7bd295, so
-  // the call is replaced with the same object plus the accelerator.
-  ['J(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:s.do(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
-  // Edit > Copy and Select All: Command+C / Command+A on macOS, none elsewhere.
-  ['...n?{accelerator:e===`copy`?`Command+C`:`Command+A`}:{}', '...{accelerator:e===`copy`?`Super+C`:`Super+A`}', 'copy and select-all accelerators'],
+  // `function J(e,t,n){return{role:e,label:s.Ro(t,n)}}`, so the call is
+  // replaced with the same object plus the accelerator.
+  ['J(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:s.Ro(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
   // Edit > Paste: CmdOrCtrl+V. The click handler stays.
   ['accelerator:`CmdOrCtrl+V`', 'accelerator:`Super+V`', 'paste accelerator'],
   // View > Toggle Full Screen role: F11 off macOS, which a terminal F11
   // (less, etc) should get; the Mac chord is Ctrl+Cmd+F.
-  ['J(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:s.do(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
+  ['J(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:s.Ro(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
   // View > Toggle Developer Tools: the role MenuItem's accelerator is passed
   // through -- Ctrl+Shift+I here, Alt+Cmd+I on macOS.
   ['accelerator:t.accelerator??void 0', 'accelerator:`Super+Alt+I`', 'devtools accelerator'],
@@ -418,7 +429,7 @@ startup += `
         const { item } = pending[i]
         pending = pending.slice(i + 1)
         if (!focused()) return
-        item.click({ triggeredByAccelerator: true }, BrowserWindow.getFocusedWindow() ?? undefined, wc)
+        item.click({ triggeredByAccelerator: true, metaKey: true }, BrowserWindow.getFocusedWindow() ?? undefined, wc)
       } catch (err) {
         console.error("orca: menu chord:", err)
       }
@@ -438,7 +449,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateNeedle =
-    'y={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(kdi(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(_,a,r),c),l),l),l),l,this.runtime),l),c,v),chatUiLaunchTipAudience:v}';
+    'y={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(w7i(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,i,n),o),c),c),c),c,this.runtime),c),o,v),chatUiLaunchTipAudience:v}';
   const loadStateMatches = backend.split(loadStateNeedle).length - 1;
   if (loadStateMatches !== 1) {
     console.error(
@@ -447,7 +458,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateReplacement =
-    'y=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(kdi(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(_,a,r),c),l),l),l),l,this.runtime),l),c,v),chatUiLaunchTipAudience:v},this.runtime)';
+    'y=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(w7i(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,i,n),o),c),c),c),c,this.runtime),c),o,v),chatUiLaunchTipAudience:v},this.runtime)';
   backend = backend.replace(loadStateNeedle, loadStateReplacement);
   backend += `
 /* orca: declarative profile settings (nix/orca-menu-accelerators.js) */

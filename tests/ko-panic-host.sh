@@ -157,22 +157,44 @@ case "$name" in
     [ "$#" -ge 2 ] || exit 1
     exec /usr/bin/timeout "$@"
     ;;
-  loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
+  loginctl)
+    [ "$*" = '--no-ask-password lock-sessions' ] || exit 1
+    if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+      trap '' TERM
+      /usr/bin/sleep 30
+    fi
+    ;;
   nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
   systemctl)
     case "$*" in
       '--no-ask-password mask --runtime ko-vm-keine.service')
-        if [ -n "${STUB_MASK_SLEEP:-}" ]; then
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+          trap '' TERM
+          /usr/bin/sleep 30
+        elif [ -n "${STUB_MASK_SLEEP:-}" ]; then
           /usr/bin/sleep "$STUB_MASK_SLEEP"
         fi
         ;;
       '--no-ask-password is-enabled ko-vm-keine.service')
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+          trap '' TERM
+          /usr/bin/sleep 30
+        fi
         mstate="${STUB_MASK_STATE:-masked-runtime}"
         printf '%s\n' "$mstate"
         [ "$mstate" = 'enabled' ] || exit 1
         ;;
-      '--no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service') ;;
+      '--no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service')
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+          trap '' TERM
+          /usr/bin/sleep 30
+        fi
+        ;;
       '--no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service')
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+          trap '' TERM
+          /usr/bin/sleep 30
+        fi
         if [ "${STUB_KILL_FAIL:-0}" = "1" ]; then
           echo "Failed to connect to bus" >&2
           exit 1
@@ -182,7 +204,13 @@ case "$name" in
           exit 1
         fi
         ;;
-      '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target') ;;
+      '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target')
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+          trap '' TERM
+          /usr/bin/sleep 30
+        fi
+        ;;
+      '--no-ask-password --force --force poweroff') ;;
       *) exit 1 ;;
     esac
     ;;
@@ -237,7 +265,7 @@ for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin
 done
 
 eval_script() {
-  local attr="$1" deadline_s="${2:-1}" cmd_timeout_s="${3:-5}"
+  local attr="$1" deadline_s="${2:-1}" cmd_timeout_s="${3:-5}" cmd_kill_s="${4:-2}"
   nix eval --raw --impure --expr "
     let
       pkgs = {
@@ -253,6 +281,7 @@ eval_script() {
         inherit pkgs;
         deadlineSeconds = ${deadline_s};
         cmdTimeoutSeconds = ${cmd_timeout_s};
+        cmdKillAfterSeconds = ${cmd_kill_s};
         finishedFile = \"$TMP/ko-panic-host-finished\";
         lockdownFile = \"$TMP/ko-panic-host.lockdown\";
         runtimeSystemdDir = \"$TMP/run-systemd-system\";
@@ -413,30 +442,41 @@ else
   fail "delayed setup drifted outside anchored deadline bounds (elapsed=${elapsed}s, want [3,4])"
 fi
 
-# Wedged-systemctl timeout test: with cmdTimeoutSeconds=1 and a 10s hang in
-# `systemctl mask`, `timeout` MUST cut it off cleanly, preserve the direct
-# /run/systemd/system mask symlink, set rc=1, and still reach poweroff.target
-# well within the deadline budget!
-printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 3 1)" > "$TMP/deadlineWedgedScriptText"
+# Fully wedged systemd manager test: EVERY systemctl manager call (mask,
+# is-enabled, stop, kill, AND final start poweroff.target) plus loginctl hangs
+# for 30s while IGNORING SIGTERM. `timeout -k` MUST SIGKILL each call, keep
+# the direct /run/systemd/system mask symlink intact, fall back to
+# `systemctl --no-ask-password --force --force poweroff`, and complete within
+# the anchored deadline + fallback budget!
+printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 4 0.3 0.2)" > "$TMP/deadlineWedgedScriptText"
 chmod +x "$TMP/deadlineWedgedScriptText"
 : > "$STUB_GENERATED_LOG"
 rm -f -- "$TMP/run-systemd-system/ko-vm-keine.service"
+: > "$TMP/macvtap-wedged"
 start=$SECONDS
 rc=0
-STUB_GENERATED_ALLOW=1 STUB_MASK_SLEEP=10 "$TMP/deadlineWedgedScriptText" || rc=$?
+STUB_GENERATED_ALLOW=1 STUB_STALL_ALL_SYSTEMD=1 STUB_MACVTAP_FILE="$TMP/macvtap-wedged" "$TMP/deadlineWedgedScriptText" || rc=$?
 elapsed=$((SECONDS - start))
-assert_eq 'wedged systemctl mask fails closed with rc=1' "$rc" '1'
-assert_contains 'wedged systemctl mask still reaches poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
+events="$(cat "$STUB_GENERATED_LOG")"
+assert_eq 'fully wedged systemd manager fails closed with rc=1' "$rc" '1'
+assert_contains 'fully wedged manager still attempts poweroff.target first' "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target'
+assert_contains 'fully wedged manager triggers bounded --force --force poweroff fallback' "$events" 'systemctl --no-ask-password --force --force poweroff'
+assert_contains 'timeout uses -k hard-kill escalation' "$events" 'timeout -k '
+if [ ! -e "$TMP/macvtap-wedged" ]; then
+  ok 'fully wedged manager still removed macvtap-keine immediately'
+else
+  fail 'fully wedged manager left macvtap-keine behind'
+fi
 if [ -L "$TMP/run-systemd-system/ko-vm-keine.service" ] \
   && [ "$(readlink "$TMP/run-systemd-system/ko-vm-keine.service")" = "/dev/null" ]; then
-  ok 'wedged systemctl mask still leaves direct /run/systemd/system/ko-vm-keine.service -> /dev/null mask'
+  ok 'fully wedged manager still leaves direct /run/systemd/system/ko-vm-keine.service -> /dev/null mask'
 else
-  fail 'wedged systemctl mask lost runtime mask symlink'
+  fail 'fully wedged manager lost runtime mask symlink'
 fi
-if [ "$elapsed" -ge 3 ] && [ "$elapsed" -le 4 ]; then
-  ok "wedged systemctl stays bounded inside anchored deadline (elapsed=${elapsed}s in [3,4])"
+if [ "$elapsed" -ge 4 ] && [ "$elapsed" -le 6 ]; then
+  ok "fully wedged SIGTERM-ignoring manager stays bounded inside anchored deadline + fallback (elapsed=${elapsed}s in [4,6])"
 else
-  fail "wedged systemctl exceeded bounded deadline (elapsed=${elapsed}s, want [3,4])"
+  fail "fully wedged SIGTERM-ignoring manager exceeded budget (elapsed=${elapsed}s, want [4,6])"
 fi
 
 : > "$STUB_GENERATED_LOG"

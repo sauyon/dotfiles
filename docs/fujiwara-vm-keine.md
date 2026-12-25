@@ -85,12 +85,14 @@ NixOS RKE2 worker VM `keine` (Kon Item 208). Strictly host-scoped to `fujiwara`
    root-only `0600` runtime sentinel `/run/ko-panic-host.lockdown` and runtime
    mask symlink `/run/systemd/system/ko-vm-keine.service -> /dev/null`, loads
    `nft` drop rules, and cuts `macvtap-keine` via `ip link del dev macvtap-keine`
-   before running bounded (`timeout 5s`) `systemctl` manager calls
+   before running bounded (`timeout -k 2s 5s`) `systemctl` manager calls
    (`mask --runtime`, `is-enabled` mask verification,
    `--no-block --job-mode=replace-irreversibly stop`, and
-   `kill --kill-who=all --signal=SIGKILL`), followed by a post-kill
-   `macvtap-keine` verification check (distinguishing genuine device absence
-   from real netlink/deletion errors and failing closed on any error).
+   `kill --kill-who=all --signal=SIGKILL`) and `loginctl`, followed by a
+   post-kill `macvtap-keine` verification check (distinguishing genuine device
+   absence from real netlink/deletion errors and failing closed on any error),
+   with a bounded `systemctl --force --force poweroff` fallback if the systemd
+   manager is wedged on `start poweroff.target`.
 9. **Bootstrap secret hygiene**:
    Zero RKE2 join tokens in QEMU argv, `/proc/cmdline`, Nix store, or
    `sauyon`-readable ISOs. `keine` boots strictly from `keine.qcow2`, and the

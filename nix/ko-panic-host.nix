@@ -1,7 +1,8 @@
-{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", lockdownFile ? "/run/ko-panic-host.lockdown", runtimeSystemdDir ? "/run/systemd/system", cmdTimeoutSeconds ? 5, ... }:
+{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", lockdownFile ? "/run/ko-panic-host.lockdown", runtimeSystemdDir ? "/run/systemd/system", cmdTimeoutSeconds ? 5, cmdKillAfterSeconds ? 2, ... }:
 
 let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
+  bounded = "${pkgs.coreutils}/bin/timeout -k ${toString cmdKillAfterSeconds}s ${toString cmdTimeoutSeconds}s";
 
   common = ''
     set -uo pipefail
@@ -38,15 +39,15 @@ let
     ${pkgs.coreutils}/bin/ln -sfn /dev/null ${runtimeSystemdDir}/ko-vm-keine.service || rc=1
     ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
     cut_macvtap
-    ${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
-    mask_state=$(${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password is-enabled ko-vm-keine.service 2>/dev/null || true)
+    ${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
+    mask_state=$(${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password is-enabled ko-vm-keine.service 2>/dev/null || true)
     case "$mask_state" in
       masked | masked-runtime) ;;
       *) rc=1 ;;
     esac
-    ${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service || rc=1
+    ${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service || rc=1
     kill_rc=0
-    kill_err=$(${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service 2>&1) || kill_rc=$?
+    kill_err=$(${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service 2>&1) || kill_rc=$?
     if [ "$kill_rc" -ne 0 ]; then
       case "$kill_err" in
         *"not active"*|*"not loaded"*|*"not running"*|*"No such process"*) ;;
@@ -54,10 +55,13 @@ let
       esac
     fi
     cut_macvtap
-    ${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
+    ${bounded} ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
   '';
   poweroffAction = ''
-    ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target || rc=1
+    if ! ${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target; then
+      rc=1
+      ${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password --force --force poweroff || rc=1
+    fi
   '';
 
   poweroffScriptText = ''
@@ -105,9 +109,9 @@ let
     ProtectKernelTunables=true
     ProtectKernelModules=true
     ProtectControlGroups=true
-    CapabilityBoundingSet=CAP_NET_ADMIN
+    CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_BOOT
     RestrictAddressFamilies=AF_UNIX AF_NETLINK
-    SystemCallFilter=@system-service
+    SystemCallFilter=@system-service @reboot
     SystemCallErrorNumber=EPERM
     StandardOutput=journal
     StandardError=journal

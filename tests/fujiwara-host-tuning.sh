@@ -8,18 +8,15 @@
 #   system/hosts/fujiwara/etc/tmpfiles.d/tmp.conf
 #     Preserves vendor 10d /tmp and 30d /var/tmp defaults, excludes long-lived
 #     daemon/agent/SSH/tmux/browser runtime paths, and restricts 1d cleanup
-#     strictly to exact fixed paths or fixed-shape disposable build/cache dirs
-#     via `e` (no leading or trailing `*` wildcards, disjoint from all `x`
-#     exclusions, never matching generic `mktemp -d` `tmp.*` or near-miss names
-#     like `go-build2-notes`, `review2-notes.backup`, or `rustc-notes`).
+#     strictly to exact literal dedicated cache/test directory paths via `e`
+#     (zero *, ?, or [] globs on any `e` line).
 #     Verified behaviorally with real `systemd-tmpfiles --root=... --clean`:
-#       - past 1d / before 10d: exact disposable trees are cleaned while
-#         overlapping-exclusion dirs (`orca-gradle-home`), digit-prefixed and
-#         similar-prefix near-misses (`go-build2-notes`, `review2-notes.backup`,
-#         `nix-build-foo.drv-0-notes`, `pytest-of-sauyon-notes`,
-#         `gradle-worker-classpath2-notes`, `rustc-notes`,
-#         `cargo-install-notes`, `review-notes`), arbitrary `tmp.*` mktemp
-#         dirs, PID/lock files, and fresh builds are preserved;
+#       - past 1d / before 10d: exact dedicated dirs are cleaned while
+#         similar/fnmatch-trap names (`nix-build-my notes.drv-0`,
+#         `cargo-install2notes`, `rustc1notes`, `rustcBackup`,
+#         `orca-gradle-home`, `go-build2-notes`, `review2-notes.backup`,
+#         `pytest-of-sauyon-notes`, arbitrary `tmp.*` mktemp dirs), PID/lock
+#         files, and fresh files inside dedicated dirs are preserved;
 #       - past the global /tmp age: unexcluded stale files are cleaned while
 #         all `x`-excluded dirs, a live listening Unix domain socket (verified
 #         via actual connect probe), and an active `flock`-held lock file
@@ -37,9 +34,8 @@
 #     the shared system/etc/ copy), removes stale 70-zram-swappiness.conf and
 #     60-workstation-reserve.conf, and applies VM sysctl + zswap-off live.
 #     Verified behaviorally by executing the extracted deploy block with a
-#     fail-closed stubbed `sudo` (asserting `command -v sudo` resolves to the
-#     stub) for both `fujiwara` (positive) and non-fujiwara hosts (negative:
-#     zero privileged operations).
+#     clean isolated child PATH containing ONLY our sudo stub + bash/env
+#     symlinks (never /usr/bin, so real sudo is unreachable).
 #
 # Nothing here writes to /etc or needs root.
 #
@@ -171,7 +167,7 @@ else
   report "cmdline.d/zswap.conf sets zswap.enabled=0" no "missing zswap.enabled=0 in $ZSWAP_CMDLINE"
 fi
 
-# ── 3. tmpfiles.d/tmp.conf safe defaults & strict fixed-shape rules ──────────
+# ── 3. tmpfiles.d/tmp.conf safe defaults & exact literal e rules ─────────────
 if grep -Eq '^q[[:space:]]+/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+10d$' "$TMPFILES" \
   && grep -Eq '^q[[:space:]]+/var/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+30d$' "$TMPFILES"; then
   report "tmp.conf preserves vendor 10d /tmp and 30d /var/tmp defaults" ok
@@ -191,22 +187,10 @@ else
   report "tmp.conf avoids unconditional --remove r/R rules on /tmp" ok
 fi
 
-if grep -Eq '^[[:space:]]*[a-zA-Z]+[[:space:]]+/tmp/tmp\.' "$TMPFILES"; then
-  report "tmp.conf does not match generic mktemp (tmp.*) directories" no "found generic /tmp/tmp.* rule in $TMPFILES"
+if grep -Eq '^[[:space:]]*e[[:space:]].*[\*\?\[]' "$TMPFILES"; then
+  report "tmp.conf has zero glob characters (*, ?, [) on any e line" no "found glob character on e line in $TMPFILES"
 else
-  report "tmp.conf does not match generic mktemp (tmp.*) directories" ok
-fi
-
-if grep -Eq '^[[:space:]]*e[[:space:]]+/tmp/[\*\?\[]' "$TMPFILES"; then
-  report "tmp.conf e rules never use leading wildcards" no "found leading wildcard in e rule in $TMPFILES"
-else
-  report "tmp.conf e rules never use leading wildcards" ok
-fi
-
-if grep -Eq '^[[:space:]]*e[[:space:]]+/tmp/[^[:space:]]*\*[[:space:]]' "$TMPFILES"; then
-  report "tmp.conf e rules never use trailing * wildcards" no "found trailing * wildcard in e rule in $TMPFILES"
-else
-  report "tmp.conf e rules never use trailing * wildcards" ok
+  report "tmp.conf has zero glob characters (*, ?, [) on any e line" ok
 fi
 
 missing_excl=""
@@ -228,26 +212,22 @@ fi
 
 missing_rules=""
 for rule in \
-  "e /tmp/nix-build-*.drv-[0-9] - - - 1d" \
-  "e /tmp/review-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9] - - - 1d" \
   "e /tmp/konmori-gradle-home - - - 1d" \
   "e /tmp/robolectric-nativeruntime-assets - - - 1d" \
-  "e /tmp/pytest-of-sauyon - - - 1d" \
-  "e /tmp/cargo-install[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9] - - - 1d" \
-  "e /tmp/rustc[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9] - - - 1d"; do
+  "e /tmp/pytest-of-sauyon - - - 1d"; do
   grep -Fqx "$rule" "$TMPFILES" || missing_rules="${missing_rules:+$missing_rules, }$rule"
 done
 if [ -z "$missing_rules" ]; then
-  report "tmp.conf scopes 1d cleanup to exact fixed-path/fixed-shape disposable dirs" ok
+  report "tmp.conf scopes 1d cleanup strictly to exact literal dedicated paths" ok
 else
-  report "tmp.conf scopes 1d cleanup to exact fixed-path/fixed-shape disposable dirs" no "missing: $missing_rules"
+  report "tmp.conf scopes 1d cleanup strictly to exact literal dedicated paths" no "missing: $missing_rules"
 fi
 
 # ── 4. Behavioral isolated aged-file tests with real systemd-tmpfiles ────────
 if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
   # 4a. Parse & validate unmodified tmp.conf against an isolated root.
   raw_root="$tmp_dir/raw-root"
-  mkdir -p "$raw_root/tmp/nix-build-check.drv-0" "$raw_root/var/tmp" || die "mkdir raw_root failed"
+  mkdir -p "$raw_root/tmp/konmori-gradle-home" "$raw_root/var/tmp" || die "mkdir raw_root failed"
   if raw_out=$(SYSTEMD_LOG_LEVEL=debug systemd-tmpfiles --root="$raw_root" --clean "$TMPFILES" 2>&1); then
     report "unmodified tmp.conf executes cleanly under systemd-tmpfiles --clean" ok
   else
@@ -261,9 +241,9 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
 
   # 4b. Past-1d / before-10d behavioral test: scale ONLY duration tokens
   # (1d -> 1s, 10d -> 10m, 30d -> 30m) so real atime/btime/ctime/mtime aging
-  # proves exact disposable trees are cleaned while overlapping-exclusion dirs,
-  # digit-prefixed and similar-prefix near-misses, arbitrary mktemp dirs,
-  # PID/lock files, and fresh builds all survive.
+  # proves exact dedicated dirs are cleaned while fnmatch-trap names,
+  # overlapping-exclusion dirs, arbitrary mktemp dirs, PID/lock files, and
+  # fresh files inside dedicated dirs all survive.
   scaled_1d_conf="$tmp_dir/tmp-scaled-1d.conf"
   sed -E \
     -e 's/([[:space:]])1d$/\11s/' \
@@ -273,19 +253,17 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
 
   age_root="$tmp_dir/age-root"
   mkdir -p \
-    "$age_root/tmp/nix-build-old.drv-0/sub" \
     "$age_root/tmp/konmori-gradle-home/caches" \
     "$age_root/tmp/robolectric-nativeruntime-assets/icu" \
-    "$age_root/tmp/review-a1b2c3d4.AbC123/repo" \
     "$age_root/tmp/pytest-of-sauyon/pytest-0" \
-    "$age_root/tmp/rustcAb12Cd/tmp" \
-    "$age_root/tmp/cargo-installZy98Wx/build" \
+    "$age_root/tmp/nix-build-my notes.drv-0" \
+    "$age_root/tmp/cargo-install2notes" \
+    "$age_root/tmp/rustc1notes" \
+    "$age_root/tmp/rustcBackup" \
     "$age_root/tmp/orca-gradle-home/state" \
     "$age_root/tmp/go-build2-notes" \
     "$age_root/tmp/review2-notes.backup" \
-    "$age_root/tmp/nix-build-foo.drv-0-notes" \
     "$age_root/tmp/pytest-of-sauyon-notes" \
-    "$age_root/tmp/gradle-worker-classpath2-notes" \
     "$age_root/tmp/rustc-notes" \
     "$age_root/tmp/cargo-install-notes" \
     "$age_root/tmp/review-notes" \
@@ -295,19 +273,17 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     "$age_root/var/tmp" || die "mkdir age_root fixtures failed"
 
   for f in \
-    "$age_root/tmp/nix-build-old.drv-0/sub/artifact" \
     "$age_root/tmp/konmori-gradle-home/caches/dep.jar" \
     "$age_root/tmp/robolectric-nativeruntime-assets/icu/data.dat" \
-    "$age_root/tmp/review-a1b2c3d4.AbC123/repo/tree.tar" \
     "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log" \
-    "$age_root/tmp/rustcAb12Cd/tmp/lib.rlib" \
-    "$age_root/tmp/cargo-installZy98Wx/build/bin" \
+    "$age_root/tmp/nix-build-my notes.drv-0/keep.txt" \
+    "$age_root/tmp/cargo-install2notes/keep.txt" \
+    "$age_root/tmp/rustc1notes/keep.txt" \
+    "$age_root/tmp/rustcBackup/keep.txt" \
     "$age_root/tmp/orca-gradle-home/state/keep" \
     "$age_root/tmp/go-build2-notes/plan.md" \
     "$age_root/tmp/review2-notes.backup/draft.md" \
-    "$age_root/tmp/nix-build-foo.drv-0-notes/keep.txt" \
     "$age_root/tmp/pytest-of-sauyon-notes/keep.txt" \
-    "$age_root/tmp/gradle-worker-classpath2-notes/keep.txt" \
     "$age_root/tmp/rustc-notes/todo.md" \
     "$age_root/tmp/cargo-install-notes/readme.md" \
     "$age_root/tmp/review-notes/summary.md" \
@@ -331,7 +307,7 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
 
   global_root="$tmp_dir/global-root"
   mkdir -p \
-    "$global_root/tmp/nix-build-global.drv-0/sub" \
+    "$global_root/tmp/konmori-gradle-home/caches" \
     "$global_root/tmp/orca-session" \
     "$global_root/tmp/orca-gradle-home" \
     "$global_root/tmp/.orca-daemon-1000" \
@@ -344,7 +320,7 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
 
   for f in \
     "$global_root/tmp/stale-unexcluded.txt" \
-    "$global_root/tmp/nix-build-global.drv-0/sub/obj" \
+    "$global_root/tmp/konmori-gradle-home/caches/global.jar" \
     "$global_root/tmp/orca-session/state" \
     "$global_root/tmp/orca-gradle-home/state" \
     "$global_root/tmp/.orca-daemon-1000/meta" \
@@ -426,9 +402,8 @@ PY
 
   sleep 2
 
-  # Create a fresh (<1s) disposable build artifact after the sleep window.
-  mkdir -p "$age_root/tmp/nix-build-fresh.drv-0" || die "mkdir fresh fixture failed"
-  printf 'fresh\n' > "$age_root/tmp/nix-build-fresh.drv-0/active" || die "write fresh fixture failed"
+  # Create a fresh (<1s) file inside a 1d-cleaned dedicated dir after the sleep.
+  printf 'fresh\n' > "$age_root/tmp/konmori-gradle-home/fresh.jar" || die "write fresh fixture failed"
 
   if clean_out=$(systemd-tmpfiles --root="$age_root" --clean "$scaled_1d_conf" 2>&1); then
     report "1d-vs-10d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" ok
@@ -438,29 +413,27 @@ PY
 
   stale_remaining=""
   for p in \
-    "$age_root/tmp/nix-build-old.drv-0/sub/artifact" \
     "$age_root/tmp/konmori-gradle-home/caches/dep.jar" \
     "$age_root/tmp/robolectric-nativeruntime-assets/icu/data.dat" \
-    "$age_root/tmp/review-a1b2c3d4.AbC123/repo/tree.tar" \
-    "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log" \
-    "$age_root/tmp/rustcAb12Cd/tmp/lib.rlib" \
-    "$age_root/tmp/cargo-installZy98Wx/build/bin"; do
+    "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log"; do
     [ -e "$p" ] && stale_remaining="${stale_remaining:+$stale_remaining, }${p#"$age_root"}"
   done
   if [ -z "$stale_remaining" ]; then
-    report "aged exact disposable build/review/gradle/pytest/rustc/cargo trees are cleaned at 1d" ok
+    report "aged exact literal dedicated dirs (konmori-gradle-home, robolectric, pytest-of-sauyon) are cleaned at 1d" ok
   else
-    report "aged exact disposable build/review/gradle/pytest/rustc/cargo trees are cleaned at 1d" no "still present: $stale_remaining"
+    report "aged exact literal dedicated dirs (konmori-gradle-home, robolectric, pytest-of-sauyon) are cleaned at 1d" no "still present: $stale_remaining"
   fi
 
   missing_preserved=""
   for p in \
+    "$age_root/tmp/nix-build-my notes.drv-0/keep.txt" \
+    "$age_root/tmp/cargo-install2notes/keep.txt" \
+    "$age_root/tmp/rustc1notes/keep.txt" \
+    "$age_root/tmp/rustcBackup/keep.txt" \
     "$age_root/tmp/orca-gradle-home/state/keep" \
     "$age_root/tmp/go-build2-notes/plan.md" \
     "$age_root/tmp/review2-notes.backup/draft.md" \
-    "$age_root/tmp/nix-build-foo.drv-0-notes/keep.txt" \
     "$age_root/tmp/pytest-of-sauyon-notes/keep.txt" \
-    "$age_root/tmp/gradle-worker-classpath2-notes/keep.txt" \
     "$age_root/tmp/rustc-notes/todo.md" \
     "$age_root/tmp/cargo-install-notes/readme.md" \
     "$age_root/tmp/review-notes/summary.md" \
@@ -469,13 +442,13 @@ PY
     "$age_root/tmp/custom-daemon.pid" \
     "$age_root/tmp/custom-app.lock" \
     "$age_root/tmp/app-runtime/state" \
-    "$age_root/tmp/nix-build-fresh.drv-0/active"; do
+    "$age_root/tmp/konmori-gradle-home/fresh.jar"; do
     [ -e "$p" ] || missing_preserved="${missing_preserved:+$missing_preserved, }${p#"$age_root"}"
   done
   if [ -z "$missing_preserved" ]; then
-    report "aged near-miss (go-build2-notes, review2-notes.backup, rustc-notes, orca-gradle-home), mktemp, PID/lock, and fresh builds survive 1d" ok
+    report "aged fnmatch-trap dirs (nix-build-my notes.drv-0, cargo-install2notes, rustc1notes, rustcBackup), near-misses, mktemp, PID/lock, and fresh files survive 1d" ok
   else
-    report "aged near-miss (go-build2-notes, review2-notes.backup, rustc-notes, orca-gradle-home), mktemp, PID/lock, and fresh builds survive 1d" no "unexpectedly removed: $missing_preserved"
+    report "aged fnmatch-trap dirs (nix-build-my notes.drv-0, cargo-install2notes, rustc1notes, rustcBackup), near-misses, mktemp, PID/lock, and fresh files survive 1d" no "unexpectedly removed: $missing_preserved"
   fi
 
   if global_out=$(systemd-tmpfiles --root="$global_root" --clean "$scaled_global_conf" 2>&1); then
@@ -484,10 +457,10 @@ PY
     report "past-global-age scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$global_out"
   fi
 
-  if [ ! -e "$global_root/tmp/stale-unexcluded.txt" ] && [ ! -e "$global_root/tmp/nix-build-global.drv-0/sub/obj" ]; then
-    report "past global /tmp age: unexcluded stale file and aged disposable build are removed" ok
+  if [ ! -e "$global_root/tmp/stale-unexcluded.txt" ] && [ ! -e "$global_root/tmp/konmori-gradle-home/caches/global.jar" ]; then
+    report "past global /tmp age: unexcluded stale file and aged dedicated cache are removed" ok
   else
-    report "past global /tmp age: unexcluded stale file and aged disposable build are removed" no "stale control files survived global clean"
+    report "past global /tmp age: unexcluded stale file and aged dedicated cache are removed" no "stale control files survived global clean"
   fi
 
   excl_missing=""
@@ -542,21 +515,27 @@ else
   report "extracted fujiwara host-tuning block from system/deploy parses cleanly" no "empty or invalid syntax"
 fi
 
-stub_bin="$tmp_dir/bin"
-mkdir -p "$stub_bin" || die "failed to create $stub_bin"
-cat > "$stub_bin/sudo" <<'EOF' || die "failed to write sudo stub"
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$SUDO_LOG"
+# Build a clean isolated child bin directory containing ONLY our sudo stub plus
+# symlinks to required non-sudo utilities (bash, env) — NEVER /usr/bin or /bin —
+# so real sudo is completely unreachable from the child PATH.
+isolated_bin="$tmp_dir/isolated-bin"
+mkdir -p "$isolated_bin" || die "failed to create $isolated_bin"
+bash_real=$(command -v bash) || die "bash not found"
+env_real=$(command -v env) || die "env not found"
+ln -s "$bash_real" "$isolated_bin/bash" || die "failed to symlink bash"
+ln -s "$env_real" "$isolated_bin/env" || die "failed to symlink env"
+cat > "$isolated_bin/sudo" <<EOF || die "failed to write sudo stub"
+#!${bash_real}
+printf '%s\n' "\$*" >> "\$SUDO_LOG"
 EOF
-chmod +x "$stub_bin/sudo" || die "failed to chmod +x sudo stub"
+chmod +x "$isolated_bin/sudo" || die "failed to chmod +x sudo stub"
 
-# Fail closed: assert `command -v sudo` resolves strictly to our stub before
-# executing the extracted deploy block so real sudo can never be invoked.
-resolved_sudo=$(PATH="$stub_bin:/usr/bin:/bin" command -v sudo || true)
-if [ "$resolved_sudo" = "$stub_bin/sudo" ] && [ -x "$stub_bin/sudo" ]; then
-  report "fail-closed guard: command -v sudo resolves strictly to stub" ok
+resolved_sudo=$(PATH="$isolated_bin" command -v sudo || true)
+resolved_ls=$(PATH="$isolated_bin" command -v ls 2>/dev/null || true)
+if [ "$resolved_sudo" = "$isolated_bin/sudo" ] && [ -x "$isolated_bin/sudo" ] && [ -z "$resolved_ls" ]; then
+  report "isolated child PATH resolves sudo strictly to stub and excludes /usr/bin" ok
 else
-  die "command -v sudo resolved to '${resolved_sudo:-<none>}', expected '$stub_bin/sudo'"
+  die "isolated child PATH check failed (sudo=${resolved_sudo:-<none>}, ls=${resolved_ls:-<none>})"
 fi
 
 # 5a. Negative host-gate cases: non-fujiwara hosts must execute ZERO sudo ops.
@@ -565,9 +544,10 @@ for h in shiori utsuho chiyari kyuusaku mari; do
   : > "$sudo_log" || die "failed to initialize $sudo_log"
   if (
     cd system || exit 1
-    PATH="$stub_bin:/usr/bin:/bin"
-    [ "$(command -v sudo)" = "$stub_bin/sudo" ] || exit 99
-    env host="$h" SUDO_LOG="$sudo_log" PATH="$PATH" bash -euo pipefail "$deploy_block"
+    PATH="$isolated_bin"
+    [ "$(command -v sudo)" = "$isolated_bin/sudo" ] || exit 99
+    "$isolated_bin/env" -i host="$h" SUDO_LOG="$sudo_log" PATH="$isolated_bin" \
+      "$isolated_bin/bash" -euo pipefail "$deploy_block"
   ) && [ ! -s "$sudo_log" ]; then
     report "negative host-gate: $h executes zero fujiwara tuning sudo commands" ok
   else
@@ -581,9 +561,10 @@ sudo_log="$tmp_dir/sudo-fujiwara.log"
 : > "$sudo_log" || die "failed to initialize $sudo_log"
 if (
   cd system || exit 1
-  PATH="$stub_bin:/usr/bin:/bin"
-  [ "$(command -v sudo)" = "$stub_bin/sudo" ] || exit 99
-  env host="fujiwara" SUDO_LOG="$sudo_log" PATH="$PATH" bash -euo pipefail "$deploy_block"
+  PATH="$isolated_bin"
+  [ "$(command -v sudo)" = "$isolated_bin/sudo" ] || exit 99
+  "$isolated_bin/env" -i host="fujiwara" SUDO_LOG="$sudo_log" PATH="$isolated_bin" \
+    "$isolated_bin/bash" -euo pipefail "$deploy_block"
 ); then
   report "positive host-gate: fujiwara deploy block exits 0" ok
 else

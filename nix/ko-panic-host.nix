@@ -3,14 +3,24 @@
 let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
   bounded = "${pkgs.coreutils}/bin/timeout -k ${toString cmdKillAfterSeconds}s ${toString cmdTimeoutSeconds}s";
-  # Worst-case runtime budget before systemd TimeoutStartSec:
-  #   - 5 bounded manager calls in `common` (mask, is-enabled, stop, kill, loginctl)
-  #   - anchored deadline loop (`deadlineSeconds` + up to 1s `sleep 1` poll overshoot)
+  # Worst-case runtime budget before systemd TimeoutStartSec (every external
+  # command in `common` and `poweroffAction` runs under `timeout -k`):
+  #   - 15 bounded calls max in `common`:
+  #       1 install (lockdownFile)
+  #     + 1 mkdir (runtimeSystemdDir)
+  #     + 1 ln (runtime mask symlink)
+  #     + 1 nft (panic_host_lockdown.nft)
+  #     + 3 ip (pre-kill cut_macvtap: show + del + verify show)
+  #     + 4 systemctl (mask --runtime, is-enabled, stop, kill)
+  #     + 3 ip (post-kill cut_macvtap: show + del + verify show)
+  #     + 1 loginctl (lock-sessions)
+  #   - anchored deadline loop (`deadlineSeconds` + up to 1s `sleep 1` overshoot)
   #   - 2 bounded poweroff calls (`start poweroff.target` + `--force --force poweroff`)
-  #   - +15s explicit overhead margin for startup, nft/ip, and scheduling jitter
-  # Defaults (120, 5, 2): max(120 + 1, 5 * 7) + 2 * 7 + 15 = 121 + 14 + 15 = 150s.
+  #   - +15s explicit overhead margin for shell/fork and scheduling jitter
+  # Defaults (120, 5, 2): max(120 + 1, 15 * 7) + 2 * 7 + 15 = 121 + 14 + 15 = 150s.
   cmdBudgetSeconds = cmdTimeoutSeconds + cmdKillAfterSeconds;
-  commonMaxSeconds = 5 * cmdBudgetSeconds;
+  maxSetupCalls = 15;
+  commonMaxSeconds = maxSetupCalls * cmdBudgetSeconds;
   waitMaxSeconds =
     if deadlineSeconds + 1 > commonMaxSeconds then deadlineSeconds + 1 else commonMaxSeconds;
   poweroffMaxSeconds = 2 * cmdBudgetSeconds;
@@ -22,16 +32,16 @@ let
     rc=0
     cut_macvtap() {
       local show_err show_rc=0 del_err del_rc=0 verify_err verify_rc=0
-      show_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1) || show_rc=$?
+      show_err=$(${bounded} ${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1) || show_rc=$?
       if [ "$show_rc" -eq 0 ]; then
-        del_err=$(${pkgs.iproute2}/bin/ip link del dev macvtap-keine 2>&1) || del_rc=$?
+        del_err=$(${bounded} ${pkgs.iproute2}/bin/ip link del dev macvtap-keine 2>&1) || del_rc=$?
         if [ "$del_rc" -ne 0 ]; then
           case "$del_err" in
             *"does not exist"*|*"Cannot find device"*) ;;
             *) rc=1 ;;
           esac
         fi
-        verify_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1) || verify_rc=$?
+        verify_err=$(${bounded} ${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1) || verify_rc=$?
         if [ "$verify_rc" -eq 0 ]; then
           rc=1
         else
@@ -47,10 +57,10 @@ let
         esac
       fi
     }
-    ${pkgs.coreutils}/bin/install -m 0600 /dev/null ${lockdownFile} || rc=1
-    ${pkgs.coreutils}/bin/mkdir -p ${runtimeSystemdDir} || rc=1
-    ${pkgs.coreutils}/bin/ln -sfn /dev/null ${runtimeSystemdDir}/ko-vm-keine.service || rc=1
-    ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
+    ${bounded} ${pkgs.coreutils}/bin/install -m 0600 /dev/null ${lockdownFile} || rc=1
+    ${bounded} ${pkgs.coreutils}/bin/mkdir -p ${runtimeSystemdDir} || rc=1
+    ${bounded} ${pkgs.coreutils}/bin/ln -sfn /dev/null ${runtimeSystemdDir}/ko-vm-keine.service || rc=1
+    ${bounded} ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
     cut_macvtap
     ${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
     mask_state=$(${bounded} ${pkgs.systemd}/bin/systemctl --no-ask-password is-enabled ko-vm-keine.service 2>/dev/null || true)

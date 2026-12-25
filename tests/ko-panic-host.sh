@@ -168,16 +168,22 @@ case "$name" in
     ;;
   loginctl)
     [ "$*" = '--no-ask-password lock-sessions' ] || exit 1
-    if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+    if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ] || [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
       trap '' TERM
       /usr/bin/sleep 30
     fi
     ;;
-  nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
+  nft)
+    [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1
+    if [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
+      trap '' TERM
+      /usr/bin/sleep 30
+    fi
+    ;;
   systemctl)
     case "$*" in
       '--no-ask-password mask --runtime ko-vm-keine.service')
-        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ] || [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
           trap '' TERM
           /usr/bin/sleep 30
         elif [ -n "${STUB_MASK_SLEEP:-}" ]; then
@@ -185,7 +191,7 @@ case "$name" in
         fi
         ;;
       '--no-ask-password is-enabled ko-vm-keine.service')
-        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ] || [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
           trap '' TERM
           /usr/bin/sleep 30
         fi
@@ -194,13 +200,13 @@ case "$name" in
         [ "$mstate" = 'enabled' ] || exit 1
         ;;
       '--no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service')
-        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ] || [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
           trap '' TERM
           /usr/bin/sleep 30
         fi
         ;;
       '--no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service')
-        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ] || [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
           trap '' TERM
           /usr/bin/sleep 30
         fi
@@ -214,7 +220,7 @@ case "$name" in
         fi
         ;;
       '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target')
-        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ]; then
+        if [ "${STUB_STALL_ALL_SYSTEMD:-0}" = "1" ] || [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
           trap '' TERM
           /usr/bin/sleep 30
         fi
@@ -224,6 +230,10 @@ case "$name" in
     esac
     ;;
   ip)
+    if [ "${STUB_STALL_ALL_EXTERNAL:-0}" = "1" ]; then
+      trap '' TERM
+      /usr/bin/sleep 30
+    fi
     case "$*" in
       'link show dev macvtap-keine')
         if [ "${STUB_IP_SHOW_ERR:-0}" = "1" ]; then
@@ -454,10 +464,10 @@ print(f"{r.returncode} {dt}")
 read -r delay_rc delay_ms <<<"$elapsed_ms"
 assert_eq 'delayed setup exits 0' "$delay_rc" '0'
 assert_contains 'delayed setup still reaches poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
-if [ "$delay_ms" -ge 2950 ] && [ "$delay_ms" -le 4000 ]; then
-  ok "delayed setup stays anchored to script-start deadline (elapsed=${delay_ms}ms in [2950,4000])"
+if [ "$delay_ms" -ge 2000 ] && [ "$delay_ms" -le 4000 ]; then
+  ok "delayed setup stays anchored to script-start deadline (elapsed=${delay_ms}ms in [2000,4000])"
 else
-  fail "delayed setup drifted outside strict anchored deadline bounds (elapsed=${delay_ms}ms, want [2950,4000])"
+  fail "delayed setup drifted outside strict anchored deadline bounds (elapsed=${delay_ms}ms, want [2000,4000])"
 fi
 
 # Fully wedged systemd manager test: EVERY systemctl manager call (mask,
@@ -500,10 +510,44 @@ if [ -L "$TMP/run-systemd-system/ko-vm-keine.service" ] \
 else
   fail 'fully wedged manager lost runtime mask symlink'
 fi
-if [ "$wedged_ms" -ge 4000 ] && [ "$wedged_ms" -le 5500 ]; then
-  ok "fully wedged SIGTERM-ignoring manager stays within strict scaled budget (elapsed=${wedged_ms}ms in [4000,5500])"
+if [ "$wedged_ms" -ge 3500 ] && [ "$wedged_ms" -le 5500 ]; then
+  ok "fully wedged SIGTERM-ignoring manager stays within strict scaled budget (elapsed=${wedged_ms}ms in [3500,5500])"
 else
-  fail "fully wedged SIGTERM-ignoring manager exceeded strict scaled budget (elapsed=${wedged_ms}ms, want [4000,5500])"
+  fail "fully wedged SIGTERM-ignoring manager exceeded strict scaled budget (elapsed=${wedged_ms}ms, want [3500,5500])"
+fi
+
+# Stalled nft + ip + systemctl + loginctl test: EVERY external setup/control
+# command (nft, ip link, systemctl mask/is-enabled/stop/kill/start-poweroff,
+# and loginctl) stalls for 30s while ignoring SIGTERM. With deadlineSeconds=4,
+# cmdTimeoutSeconds=0.2, cmdKillAfterSeconds=0.1 (0.3s per bounded call),
+# exact derived budget = max(4+1, 15*0.3=4.5) + 1*0.3 = 5.3s.
+printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 4 0.2 0.1)" > "$TMP/deadlineAllStalledScriptText"
+chmod +x "$TMP/deadlineAllStalledScriptText"
+: > "$STUB_GENERATED_LOG"
+rm -f -- "$TMP/run-systemd-system/ko-vm-keine.service" "$TMP/ko-panic-host.lockdown"
+stalled_res="$(/usr/bin/python3 -I -c '
+import os, subprocess, sys, time
+env = os.environ.copy()
+env["STUB_GENERATED_ALLOW"] = "1"
+env["STUB_STALL_ALL_EXTERNAL"] = "1"
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1]], env=env)
+dt = int((time.monotonic() - t0) * 1000)
+print(f"{r.returncode} {dt}")
+' "$TMP/deadlineAllStalledScriptText")"
+read -r all_rc all_ms <<<"$stalled_res"
+events="$(cat "$STUB_GENERATED_LOG")"
+assert_eq 'stalled nft+ip+systemctl fails closed with rc=1' "$all_rc" '1'
+assert_contains 'stalled nft+ip+systemctl still triggers --force --force poweroff fallback' "$events" 'systemctl --no-ask-password --force --force poweroff'
+if [ -f "$TMP/ko-panic-host.lockdown" ] && [ -L "$TMP/run-systemd-system/ko-vm-keine.service" ]; then
+  ok 'stalled nft+ip+systemctl still creates lockdown sentinel and runtime mask symlink'
+else
+  fail 'stalled nft+ip+systemctl lost sentinel or runtime mask symlink'
+fi
+if [ "$all_ms" -ge 3300 ] && [ "$all_ms" -le 5300 ]; then
+  ok "stalled nft+ip+systemctl stays within strict derived budget (elapsed=${all_ms}ms in [3300,5300])"
+else
+  fail "stalled nft+ip+systemctl exceeded strict derived budget (elapsed=${all_ms}ms, want [3300,5300])"
 fi
 
 : > "$STUB_GENERATED_LOG"

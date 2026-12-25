@@ -98,6 +98,7 @@ missing_unit=""
 for line in \
   "ConditionPathExists=/var/lib/machines/keine/keine.qcow2" \
   "ExecStart=/usr/local/libexec/ko-vm-keine start" \
+  "ExecStop=/usr/local/libexec/ko-vm-keine shutdown" \
   "ExecStopPost=/usr/local/libexec/ko-vm-keine stop" \
   "KillMode=mixed" \
   "KillSignal=SIGTERM" \
@@ -470,11 +471,35 @@ printf '%s %s\n' "\${STUB_LSATTR:-}" "\${!#}"
 EOF
 chmod +x "$stub_bin/lsattr-stub" || die "chmod lsattr-stub failed"
 
+# Write a valid minimal QCOW2 v3 header (magic QFI\xfb, version 3, zero
+# backing file, zero external data file feature bit, 104-byte header).
+write_qcow2_fixture() { # write_qcow2_fixture <path> [version] [backing_off] [backing_sz] [incompat_bits]
+  /usr/bin/python3 -I -c '
+import struct, sys
+path = sys.argv[1]
+ver = int(sys.argv[2])
+boff = int(sys.argv[3])
+bsz = int(sys.argv[4])
+incompat = int(sys.argv[5])
+hdr = bytearray(104)
+hdr[0:4] = b"QFI\xfb"
+struct.pack_into(">IQI", hdr, 4, ver, boff, bsz)
+struct.pack_into(">I", hdr, 20, 16)  # cluster_bits=16 (64 KiB)
+struct.pack_into(">Q", hdr, 24, 65536)  # size
+if ver >= 3:
+    struct.pack_into(">Q", hdr, 72, incompat)
+    struct.pack_into(">I", hdr, 96, 4)  # refcount_order
+    struct.pack_into(">I", hdr, 100, 104)  # header_length
+with open(path, "wb") as f:
+    f.write(hdr)
+' "$1" "${2:-3}" "${3:-0}" "${4:-0}" "${5:-0}"
+}
+
 reset_storage_fixture() {
   rm -rf "$tmp_dir/machines"
   mkdir -p "$tmp_dir/machines/keine"
   chmod 0700 "$tmp_dir/machines/keine"
-  printf 'QCOW2_FIXTURE\n' > "$tmp_dir/machines/keine/keine.qcow2"
+  write_qcow2_fixture "$tmp_dir/machines/keine/keine.qcow2"
   chmod 0600 "$tmp_dir/machines/keine/keine.qcow2"
 }
 
@@ -600,30 +625,32 @@ else
   report "macvtap setup negative: refuses wlp192s0" no "accepted wlp192s0"
 fi
 
-# Create a real Unix socket to verify ko_vm_cleanup unlinks sockets + deletes macvtap.
+# Create real Unix sockets to verify ko_vm_cleanup unlinks both + deletes macvtap.
 test_sock="$tmp_dir/test-console.sock"
+test_qmp_sock="$tmp_dir/test-qmp.sock"
 /usr/bin/python3 -I -c '
 import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(sys.argv[1])
-s.close()
-' "$test_sock" || die "failed to bind test_sock"
+for p in sys.argv[1:]:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(p)
+    s.close()
+' "$test_sock" "$test_qmp_sock" || die "failed to bind test sockets"
 : > "$STUB_IP_LOG"
-ko_vm_cleanup macvtap-keine "$test_sock" "$stub_bin/ip"
-if [ ! -e "$STUB_LINK_DIR/macvtap-keine" ] && [ ! -e "$test_sock" ] \
+ko_vm_cleanup macvtap-keine "$test_sock" "$test_qmp_sock" "$stub_bin/ip"
+if [ ! -e "$STUB_LINK_DIR/macvtap-keine" ] && [ ! -e "$test_sock" ] && [ ! -e "$test_qmp_sock" ] \
   && grep -Fqx "link del dev macvtap-keine" "$STUB_IP_LOG"; then
-  report "ExecStopPost cleanup removes macvtap-keine and stale console.sock" ok
+  report "ExecStopPost cleanup removes macvtap-keine, console.sock, and qmp.sock" ok
 else
-  report "ExecStopPost cleanup removes macvtap-keine and stale console.sock" no "cleanup left link or socket behind"
+  report "ExecStopPost cleanup removes macvtap-keine, console.sock, and qmp.sock" no "cleanup left link or socket behind"
 fi
 
-# Idempotent second cleanup when both are already absent.
+# Idempotent second cleanup when link and sockets are already absent.
 : > "$STUB_IP_LOG"
-if ko_vm_cleanup macvtap-keine "$test_sock" "$stub_bin/ip" \
+if ko_vm_cleanup macvtap-keine "$test_sock" "$test_qmp_sock" "$stub_bin/ip" \
   && ! grep -Fqx "link del dev macvtap-keine" "$STUB_IP_LOG"; then
-  report "ExecStopPost cleanup is idempotent when macvtap and socket are already gone" ok
+  report "ExecStopPost cleanup is idempotent when macvtap and sockets are already gone" ok
 else
-  report "ExecStopPost cleanup is idempotent when macvtap and socket are already gone" no "non-idempotent cleanup"
+  report "ExecStopPost cleanup is idempotent when macvtap and sockets are already gone" no "non-idempotent cleanup"
 fi
 
 # ── 9. QEMU argv security assertions ─────────────────────────────────────────
@@ -651,43 +678,46 @@ for req in \
   "driver=file,node-name=ovmf-code-file,filename=/usr/share/edk2/x64/OVMF_CODE.4m.fd,read-only=on" \
   "set=1,fd=4" \
   "driver=file,node-name=disk-file,filename=/dev/fdset/1,auto-read-only=off,read-only=off,cache.direct=off" \
-  "driver=qcow2,node-name=disk0,file=disk-file" \
+  '{"driver":"qcow2","node-name":"disk0","file":"disk-file","backing":null}' \
   "virtio-blk-pci,drive=disk0,bootindex=1" \
   "set=2,fd=5" \
   "driver=file,node-name=ovmf-vars-file,filename=/dev/fdset/2,auto-read-only=off,read-only=off,cache.direct=off" \
   "tap,id=net0,fd=3" \
   "virtio-net-pci,netdev=net0,mac=52:54:00:07:01:12" \
   "socket,id=charserial0,fd=6,server=on,wait=off" \
-  "chardev:charserial0"; do
+  "chardev:charserial0" \
+  "socket,id=charqmp0,fd=7,server=on,wait=off" \
+  "monitor-qmp,id=qmp0,chardev=charqmp0"; do
   grep -Fqx -- "$req" <<<"$argv_joined" || missing_argv="${missing_argv:+$missing_argv; }$req"
 done
 if [ -z "$missing_argv" ]; then
-  report "QEMU argv contains all required KVM/Q35/OVMF/sandbox/macvtap/serial flags" ok
+  report "QEMU argv contains all required KVM/Q35/OVMF/backing=null/sandbox/macvtap/serial/local-QMP flags" ok
 else
-  report "QEMU argv contains all required KVM/Q35/OVMF/sandbox/macvtap/serial flags" no "missing: $missing_argv"
+  report "QEMU argv contains all required KVM/Q35/OVMF/backing=null/sandbox/macvtap/serial/local-QMP flags" no "missing: $missing_argv"
 fi
 
 forbidden_hits=""
 for bad in \
   virtiofs 9p usb tpm vfio qga virtio-serial guest-agent \
-  vnc spice qmp slirp ",user" "user," "netdev user" \
+  vnc spice slirp ",user" "user," "netdev user" "tcp:" "host=" "port=" "path=" \
   token secret rke2 /home/sauyon .nix-profile wlp192s0 -runas -run-with; do
   if grep -Fiq -- "$bad" <<<"$argv_joined"; then
     forbidden_hits="${forbidden_hits:+$forbidden_hits, }$bad"
   fi
 done
 if [ -z "$forbidden_hits" ]; then
-  report "QEMU argv contains zero forbidden devices, network modes, paths, or secrets" ok
+  report "QEMU argv contains zero forbidden devices, network listeners, paths, or secrets" ok
 else
-  report "QEMU argv contains zero forbidden devices, network modes, paths, or secrets" no "found: $forbidden_hits"
+  report "QEMU argv contains zero forbidden devices, network listeners, paths, or secrets" no "found: $forbidden_hits"
 fi
 
-# ── 10. Behavioral FD-staging & setpriv privilege-drop verification ──────────
+# ── 10. Behavioral FD-staging, qcow2 header guard & setpriv drop ─────────────
 reset_storage_fixture
 install -m 0600 "$ovmf_dir/OVMF_VARS.4m.fd" "$tmp_dir/machines/keine/OVMF_VARS.fd"
 printf 'TAP_FIXTURE\n' > "$tmp_dir/fake-tap"
 chmod 0600 "$tmp_dir/fake-tap"
 launch_sock="$tmp_dir/machines/keine/console.sock"
+launch_qmp="$tmp_dir/machines/keine/qmp.sock"
 
 cat > "$stub_bin/setpriv" <<'EOF' || die "write stub setpriv failed"
 #!/usr/bin/python3 -I
@@ -695,45 +725,52 @@ import os, socket, stat, sys
 
 report_path = os.environ["STUB_SETPRIV_REPORT"]
 sock_path = os.environ["STUB_CONSOLE_SOCK"]
+qmp_path = os.environ["STUB_QMP_SOCK"]
 
-# Verify FDs 3, 4, 5, 6 are open and inheritable, and FD 6 accepts a live client!
+# Verify FDs 3..7 are open and inheritable, and FD 6 + FD 7 accept live clients.
 fd_results = []
-for fd in (3, 4, 5, 6):
+for fd in (3, 4, 5, 6, 7):
     st = os.fstat(fd)
     fd_results.append(f"fd{fd}:ok:mode={stat.S_IFMT(st.st_mode)}")
 
-# Verify console.sock permissions and live accept on FD 6.
-sst = os.lstat(sock_path)
-sock_mode = f"{stat.S_IMODE(sst.st_mode):04o}"
-srv = socket.fromfd(6, socket.AF_UNIX, socket.SOCK_STREAM)
-srv.settimeout(2.0)
-cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-cli.settimeout(2.0)
-cli.connect(sock_path)
-conn, _ = srv.accept()
-cli.sendall(b"ping")
-got = conn.recv(16)
-conn.close()
-cli.close()
-srv.close()
+def probe_sock(fd, path, payload):
+    sst = os.lstat(path)
+    mode = f"{stat.S_IMODE(sst.st_mode):04o}"
+    srv = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.settimeout(2.0)
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli.settimeout(2.0)
+    cli.connect(path)
+    conn, _ = srv.accept()
+    cli.sendall(payload)
+    got = conn.recv(16)
+    conn.close()
+    cli.close()
+    srv.close()
+    return mode, got.decode()
+
+console_mode, console_echo = probe_sock(6, sock_path, b"ping")
+qmp_mode, qmp_echo = probe_sock(7, qmp_path, b"qmp")
 
 with open(report_path, "w") as f:
     f.write("ARGV:\n" + "\n".join(sys.argv[1:]) + "\n")
     f.write("FDS:" + ",".join(fd_results) + "\n")
-    f.write(f"SOCK_MODE:{sock_mode}\n")
-    f.write(f"SOCK_ECHO:{got.decode()}\n")
+    f.write(f"SOCK_MODE:{console_mode}\n")
+    f.write(f"SOCK_ECHO:{console_echo}\n")
+    f.write(f"QMP_MODE:{qmp_mode}\n")
+    f.write(f"QMP_ECHO:{qmp_echo}\n")
 EOF
 chmod +x "$stub_bin/setpriv" || die "chmod stub setpriv failed"
 
 setpriv_report="$tmp_dir/setpriv.report"
 if (
-  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" \
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
   ko_vm_launch_with_fds \
     /usr/bin/python3 "$stub_bin/setpriv" \
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" \
+    "$launch_sock" "$launch_qmp" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) && grep -Fqx -- "--reuid=qemu" "$setpriv_report" \
   && grep -Fqx -- "--regid=qemu" "$setpriv_report" \
@@ -746,24 +783,101 @@ if (
   && grep -Fq -- "fd4:ok" "$setpriv_report" \
   && grep -Fq -- "fd5:ok" "$setpriv_report" \
   && grep -Fq -- "fd6:ok" "$setpriv_report" \
+  && grep -Fq -- "fd7:ok" "$setpriv_report" \
   && grep -Fqx -- "SOCK_MODE:0600" "$setpriv_report" \
-  && grep -Fqx -- "SOCK_ECHO:ping" "$setpriv_report"; then
-  report "FD-staging launcher passes verified FDs 3..6, 0600 listening console.sock, and drops to qemu:qemu (kvm only) via setpriv" ok
+  && grep -Fqx -- "SOCK_ECHO:ping" "$setpriv_report" \
+  && grep -Fqx -- "QMP_MODE:0600" "$setpriv_report" \
+  && grep -Fqx -- "QMP_ECHO:qmp" "$setpriv_report"; then
+  report "FD-staging launcher passes verified FDs 3..7, 0600 console.sock + qmp.sock, and drops to qemu:qemu (kvm only) via setpriv" ok
 else
-  report "FD-staging launcher passes verified FDs 3..6, 0600 listening console.sock, and drops to qemu:qemu (kvm only) via setpriv" no "$(cat "$setpriv_report" 2>/dev/null || echo 'no report')"
+  report "FD-staging launcher passes verified FDs 3..7, 0600 console.sock + qmp.sock, and drops to qemu:qemu (kvm only) via setpriv" no "$(cat "$setpriv_report" 2>/dev/null || echo 'no report')"
 fi
 
-# Negative launch checks: O_NOFOLLOW symlink rejection, loose mode fstat rejection,
-# and refusal to unlink a non-socket file at console.sock.
-chmod 0644 "$tmp_dir/machines/keine/keine.qcow2"
+# Negative qcow2 header validation tests (all verified on the already-opened O_NOFOLLOW FD):
+# 1. Backing file offset/size present -> MUST refuse
+write_qcow2_fixture "$tmp_dir/machines/keine/keine.qcow2" 3 104 16 0
+chmod 0600 "$tmp_dir/machines/keine/keine.qcow2"
 if ! (
-  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" \
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
   ko_vm_launch_with_fds \
     /usr/bin/python3 "$stub_bin/setpriv" \
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" \
+    "$launch_sock" "$launch_qmp" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null; then
+  report "qcow2 header guard negative: refuses image with backing file" ok
+else
+  report "qcow2 header guard negative: refuses image with backing file" no "accepted qcow2 with backing file"
+fi
+
+# 2. External data file feature bit (incompatible_features bit 2 = 0x4) -> MUST refuse
+write_qcow2_fixture "$tmp_dir/machines/keine/keine.qcow2" 3 0 0 4
+chmod 0600 "$tmp_dir/machines/keine/keine.qcow2"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null; then
+  report "qcow2 header guard negative: refuses image with external data file feature bit" ok
+else
+  report "qcow2 header guard negative: refuses image with external data file feature bit" no "accepted qcow2 with external data file bit"
+fi
+
+# 3. Non-qcow2 magic -> MUST refuse
+printf 'NOT_A_QCOW2_IMAGE_HEADER_DATA_PADDING_TO_OVER_104_BYTES_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n' \
+  > "$tmp_dir/machines/keine/keine.qcow2"
+chmod 0600 "$tmp_dir/machines/keine/keine.qcow2"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null; then
+  report "qcow2 header guard negative: refuses non-qcow2 header magic" ok
+else
+  report "qcow2 header guard negative: refuses non-qcow2 header magic" no "accepted non-qcow2 image"
+fi
+
+# 4. Unsupported qcow2 v1 -> MUST refuse
+write_qcow2_fixture "$tmp_dir/machines/keine/keine.qcow2" 1 0 0 0
+chmod 0600 "$tmp_dir/machines/keine/keine.qcow2"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null; then
+  report "qcow2 header guard negative: refuses qcow2 version 1" ok
+else
+  report "qcow2 header guard negative: refuses qcow2 version 1" no "accepted qcow2 v1"
+fi
+
+# Negative launch checks: loose mode fstat rejection and refusal to unlink non-socket.
+write_qcow2_fixture "$tmp_dir/machines/keine/keine.qcow2"
+chmod 0644 "$tmp_dir/machines/keine/keine.qcow2"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "FD-staging launcher negative: fstat rejects 0644 disk image" ok
@@ -775,18 +889,65 @@ chmod 0600 "$tmp_dir/machines/keine/keine.qcow2"
 rm -f "$launch_sock"
 printf 'NOT_A_SOCKET\n' > "$launch_sock"
 if ! (
-  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" \
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
   ko_vm_launch_with_fds \
     /usr/bin/python3 "$stub_bin/setpriv" \
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" \
+    "$launch_sock" "$launch_qmp" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null && [ -f "$launch_sock" ]; then
   report "FD-staging launcher negative: refuses to unlink non-socket regular file at console.sock" ok
 else
   report "FD-staging launcher negative: refuses to unlink non-socket regular file at console.sock" no "unlinked or accepted regular file"
+fi
+
+# ── 11. Behavioral QMP graceful shutdown (ko_vm_graceful_shutdown) ───────────
+rm -f "$launch_sock" "$launch_qmp"
+qmp_log="$tmp_dir/qmp-cmds.log"
+: > "$qmp_log"
+/usr/bin/python3 -I -c '
+import json, os, socket, sys
+path, log_path = sys.argv[1:3]
+os.umask(0o077)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+os.chmod(path, 0o600)
+srv.listen(1)
+srv.settimeout(5.0)
+conn, _ = srv.accept()
+conn.settimeout(5.0)
+conn.sendall(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11,\"minor\":1,\"micro\":3}},\"capabilities\":[]}}\r\n")
+buf = b""
+cmds = []
+for _ in range(2):
+    while b"\n" not in buf:
+        buf += conn.recv(4096)
+    line, buf = buf.split(b"\n", 1)
+    msg = json.loads(line.decode())
+    cmds.append(msg.get("execute", ""))
+    if msg.get("execute") == "system_powerdown":
+        conn.sendall(b"{\"timestamp\":{\"seconds\":1,\"microseconds\":0},\"event\":\"POWERDOWN\"}\r\n")
+    conn.sendall(b"{\"return\":{}}\r\n")
+with open(log_path, "w") as f:
+    f.write("\n".join(cmds) + "\n")
+conn.close()
+srv.close()
+' "$launch_qmp" "$qmp_log" &
+qmp_srv_pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -S "$launch_qmp" ] && break
+  sleep 0.05
+done
+if ko_vm_graceful_shutdown /usr/bin/python3 "$launch_qmp" 5 "$my_uid" "$my_gid" \
+  && wait "$qmp_srv_pid" \
+  && [ "$(cat "$qmp_log")" = $'qmp_capabilities\nsystem_powerdown' ]; then
+  report "ExecStop QMP shutdown negotiates qmp_capabilities, sends system_powerdown, and waits for clean EOF" ok
+else
+  kill "$qmp_srv_pid" 2>/dev/null || true
+  wait "$qmp_srv_pid" 2>/dev/null || true
+  report "ExecStop QMP shutdown negotiates qmp_capabilities, sends system_powerdown, and waits for clean EOF" no "cmds=$(cat "$qmp_log" 2>/dev/null || true)"
 fi
 
 printf '\n%d case(s), %d failure(s)\n' "$n" "$fails"

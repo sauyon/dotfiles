@@ -14,9 +14,11 @@
 #   QEMU at startup (and also runs QEMU's CLI/qcow2/OVMF parsers as UID 0).
 #   Instead, this root pre-flight opens and fstat-validates:
 #     FD 3 -> /dev/tap<ifindex>               (macvtap-keine on enp191s0)
-#     FD 4 -> /var/lib/machines/keine/keine.qcow2   (fdset 1, root:root 0600)
+#     FD 4 -> /var/lib/machines/keine/keine.qcow2   (fdset 1, root:root 0600,
+#             qcow2 header validated on the open FD: no backing/external data)
 #     FD 5 -> /var/lib/machines/keine/OVMF_VARS.fd  (fdset 2, root:root 0600)
 #     FD 6 -> /var/lib/machines/keine/console.sock  (bound+listening, 0600)
+#     FD 7 -> /var/lib/machines/keine/qmp.sock      (bound+listening, 0600)
 #   and drops privileges BEFORE exec'ing QEMU via `/usr/bin/setpriv
 #   --reuid=qemu --regid=qemu --groups=kvm --inh-caps=-all --ambient-caps=-all
 #   --bounding-set=-all --no-new-privs`. QEMU therefore NEVER runs as root,
@@ -248,10 +250,10 @@ ko_vm_setup_macvtap() {
   printf '%s\n' "$tap_dev"
 }
 
-# ko_vm_cleanup <macvtap_iface> <console_sock> <ip_bin>
-# Idempotently deletes macvtap-keine and any stale Unix socket console.sock.
+# ko_vm_cleanup <macvtap_iface> <console_sock> <qmp_sock> <ip_bin>
+# Idempotently deletes macvtap-keine and any stale local Unix sockets.
 ko_vm_cleanup() {
-  local macvtap_iface=$1 console_sock=$2 ip_bin=$3
+  local macvtap_iface=$1 console_sock=$2 qmp_sock=$3 ip_bin=$4
 
   if "$ip_bin" link show dev "$macvtap_iface" >/dev/null 2>&1; then
     "$ip_bin" link del dev "$macvtap_iface" || true
@@ -259,14 +261,125 @@ ko_vm_cleanup() {
   if [ -S "$console_sock" ] && [ ! -L "$console_sock" ]; then
     rm -f -- "$console_sock" || true
   fi
+  if [ -S "$qmp_sock" ] && [ ! -L "$qmp_sock" ]; then
+    rm -f -- "$qmp_sock" || true
+  fi
+}
+
+# ko_vm_graceful_shutdown <python_bin> <qmp_sock> <timeout_sec>
+#                         <expected_uid> <expected_gid>
+# Sends QMP `system_powerdown` over the local root-only 0600 QMP Unix socket
+# and waits for QEMU to exit cleanly (EOF on qmp_sock) up to timeout_sec.
+# Returns 0 on clean exit, absent/closed socket, or timeout (so systemd falls
+# back cleanly to KillSignal=SIGTERM within TimeoutStopSec).
+ko_vm_graceful_shutdown() {
+  local python_bin=$1 qmp_sock=$2 timeout_sec=$3 expected_uid=$4 expected_gid=$5
+
+  "$python_bin" -I -c '
+import json
+import os
+import socket
+import stat
+import sys
+import time
+
+sock_path, timeout_s, uid_s, gid_s = sys.argv[1:5]
+timeout = float(timeout_s)
+expected_uid = int(uid_s)
+expected_gid = int(gid_s)
+deadline = time.monotonic() + timeout
+
+
+def read_json_line(sock, buf):
+    while b"\n" not in buf:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None, buf
+        sock.settimeout(rem)
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None, buf
+        buf += chunk
+    line, buf = buf.split(b"\n", 1)
+    return json.loads(line.decode("utf-8", errors="replace")), buf
+
+
+def send_and_wait_return(sock, cmd, buf):
+    payload = (json.dumps({"execute": cmd}) + "\r\n").encode("utf-8")
+    sock.sendall(payload)
+    while True:
+        msg, buf = read_json_line(sock, buf)
+        if msg is None:
+            return False, buf
+        if "return" in msg:
+            return True, buf
+        if "error" in msg:
+            return False, buf
+
+
+try:
+    parent = os.path.dirname(sock_path)
+    pst = os.lstat(parent)
+    if (
+        not stat.S_ISDIR(pst.st_mode)
+        or pst.st_uid != expected_uid
+        or pst.st_gid != expected_gid
+        or stat.S_IMODE(pst.st_mode) != 0o700
+    ):
+        sys.exit(0)
+    sst = os.lstat(sock_path)
+    if (
+        not stat.S_ISSOCK(sst.st_mode)
+        or sst.st_uid != expected_uid
+        or sst.st_gid != expected_gid
+    ):
+        sys.exit(0)
+except FileNotFoundError:
+    sys.exit(0)
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        sys.exit(0)
+    sock.settimeout(rem)
+    sock.connect(sock_path)
+    buf = b""
+    greeting, buf = read_json_line(sock, buf)
+    if not greeting or "QMP" not in greeting:
+        sys.exit(0)
+    ok, buf = send_and_wait_return(sock, "qmp_capabilities", buf)
+    if not ok:
+        sys.exit(0)
+    ok, buf = send_and_wait_return(sock, "system_powerdown", buf)
+    if not ok:
+        sys.exit(0)
+    # Wait for QEMU to exit (socket EOF) until our bounded deadline.
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        sock.settimeout(rem)
+        try:
+            chunk = sock.recv(4096)
+        except TimeoutError:
+            break
+        if not chunk:
+            break
+except (ConnectionRefusedError, FileNotFoundError, BrokenPipeError, ConnectionResetError, TimeoutError):
+    pass
+finally:
+    sock.close()
+' "$qmp_sock" "$timeout_sec" "$expected_uid" "$expected_gid"
 }
 
 # ko_vm_build_qemu_argv <qemu_bin> <ovmf_code> <vm_mac> <vcpus> <mem>
 # Populates KO_VM_QEMU_ARGV with the strictly isolated headless QEMU 11
-# invocation: Q35 + KVM + OVMF + virtio-blk + virtio-net(macvtap fd=3) +
-# virtio-rng + local Unix serial console (fd=6) + full seccomp sandbox.
-# Zero virtiofs, 9p, USB, TPM, PCI/GPU passthrough, QGA, VNC, SPICE, QMP, or
-# SLIRP user networking.
+# invocation: Q35 + KVM + OVMF + virtio-blk(backing=null) +
+# virtio-net(macvtap fd=3) + virtio-rng + local Unix serial console (fd=6) +
+# local Unix QMP socket (fd=7) + full seccomp sandbox.
+# Zero virtiofs, 9p, USB, TPM, PCI/GPU passthrough, QGA, VNC, SPICE, network
+# QMP, or SLIRP user networking.
 ko_vm_build_qemu_argv() {
   local qemu_bin=$1 ovmf_code=$2 vm_mac=$3 vcpus=$4 mem=$5
 
@@ -290,7 +403,7 @@ ko_vm_build_qemu_argv() {
     -blockdev "driver=raw,node-name=ovmf-vars,file=ovmf-vars-file"
     -add-fd "set=1,fd=4"
     -blockdev "driver=file,node-name=disk-file,filename=/dev/fdset/1,auto-read-only=off,read-only=off,cache.direct=off"
-    -blockdev "driver=qcow2,node-name=disk0,file=disk-file"
+    -blockdev '{"driver":"qcow2","node-name":"disk0","file":"disk-file","backing":null}'
     -device "virtio-blk-pci,drive=disk0,bootindex=1"
     -netdev "tap,id=net0,fd=3"
     -device "virtio-net-pci,netdev=net0,mac=${vm_mac}"
@@ -298,22 +411,26 @@ ko_vm_build_qemu_argv() {
     -device "virtio-rng-pci,rng=rng0"
     -chardev "socket,id=charserial0,fd=6,server=on,wait=off"
     -serial "chardev:charserial0"
+    -chardev "socket,id=charqmp0,fd=7,server=on,wait=off"
+    -object "monitor-qmp,id=qmp0,chardev=charqmp0"
   )
 }
 
 # ko_vm_launch_with_fds <python_bin> <setpriv_bin> <tap_dev> <disk_image>
-#                       <ovmf_vars> <console_sock> <vm_user> <vm_group>
-#                       <kvm_group> <expected_uid> <expected_gid>
+#                       <ovmf_vars> <console_sock> <qmp_sock> <vm_user>
+#                       <vm_group> <kvm_group> <expected_uid> <expected_gid>
 #                       <require_chr> -- <qemu_argv...>
-# Opens and fstat-verifies all privileged files with O_NOFOLLOW, binds a 0600
-# root-owned listening Unix socket at console_sock, dup2s them onto exact FDs
-# 3..6 (inheritable), and execs setpriv to drop to qemu:qemu (groups=kvm,
-# zero capabilities, no_new_privs) before executing QEMU.
+# Opens and fstat-verifies all privileged files with O_NOFOLLOW, validates the
+# qcow2 header directly on the opened disk FD (magic QFI\xfb, version >= 2,
+# no backing file, no external data file), binds 0600 root-owned listening
+# Unix sockets at console_sock and qmp_sock, dup2s them onto exact FDs 3..7
+# (inheritable), and execs setpriv to drop to qemu:qemu (groups=kvm, zero
+# capabilities, no_new_privs) before executing QEMU.
 ko_vm_launch_with_fds() {
   local python_bin=$1 setpriv_bin=$2 tap_dev=$3 disk_image=$4
-  local ovmf_vars=$5 console_sock=$6 vm_user=$7 vm_group=$8 kvm_group=$9
-  local expected_uid=${10} expected_gid=${11} require_chr=${12}
-  shift 12
+  local ovmf_vars=$5 console_sock=$6 qmp_sock=$7 vm_user=$8 vm_group=$9
+  local kvm_group=${10} expected_uid=${11} expected_gid=${12} require_chr=${13}
+  shift 13
   if [ "${1-}" != "--" ]; then
     ko_vm_die "ko_vm_launch_with_fds: missing '--' separator" || return 1
   fi
@@ -324,6 +441,7 @@ import fcntl
 import os
 import socket
 import stat
+import struct
 import sys
 
 (
@@ -332,14 +450,15 @@ import sys
     disk_image,
     ovmf_vars,
     console_sock,
+    qmp_sock,
     vm_user,
     vm_group,
     kvm_group,
     expected_uid_s,
     expected_gid_s,
     require_chr_s,
-) = sys.argv[1:12]
-qemu_argv = sys.argv[12:]
+) = sys.argv[1:13]
+qemu_argv = sys.argv[13:]
 expected_uid = int(expected_uid_s)
 expected_gid = int(expected_gid_s)
 require_chr = require_chr_s == "1"
@@ -364,6 +483,28 @@ def open_verified_reg(path):
     return fd
 
 
+def validate_qcow2_header(fd, path):
+    hdr = os.pread(fd, 104, 0)
+    if len(hdr) < 72:
+        fail(f"{path} is not a valid qcow2 image (header len={len(hdr)} < 72)")
+    if hdr[0:4] != b"QFI\xfb":
+        fail(f"{path} is not a valid qcow2 image (bad magic)")
+    version, backing_offset, backing_size = struct.unpack(">IQI", hdr[4:20])
+    if version < 2:
+        fail(f"{path} unsupported qcow2 version {version} (require >= 2)")
+    if backing_offset != 0 or backing_size != 0:
+        fail(
+            f"{path} refuses qcow2 backing file "
+            f"(offset={backing_offset}, size={backing_size})"
+        )
+    if version >= 3:
+        if len(hdr) < 104:
+            fail(f"{path} qcow2 v{version} header truncated (len={len(hdr)} < 104)")
+        (incompat_features,) = struct.unpack(">Q", hdr[72:80])
+        if incompat_features & (1 << 2):
+            fail(f"{path} refuses qcow2 external data file feature bit")
+
+
 def open_verified_tap(path):
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     st = os.fstat(fd)
@@ -374,7 +515,7 @@ def open_verified_tap(path):
     return fd
 
 
-def bind_verified_console(sock_path):
+def bind_verified_socket(sock_path):
     parent = os.path.dirname(sock_path)
     pst = os.lstat(parent)
     if not stat.S_ISDIR(pst.st_mode):
@@ -402,17 +543,19 @@ def bind_verified_console(sock_path):
 
 raw_tap = open_verified_tap(tap_dev)
 raw_disk = open_verified_reg(disk_image)
+validate_qcow2_header(raw_disk, disk_image)
 raw_ovmf = open_verified_reg(ovmf_vars)
-sock_tmp = bind_verified_console(console_sock)
+console_tmp = bind_verified_socket(console_sock)
+qmp_tmp = bind_verified_socket(qmp_sock)
 
-# Stage all four FDs above 10 first so dup2 onto 3..6 never clobbers another.
+# Stage all five FDs above 10 first so dup2 onto 3..7 never clobbers another.
 staged = []
 for fd in (raw_tap, raw_disk, raw_ovmf):
     staged.append(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10))
     os.close(fd)
-staged.append(sock_tmp)
+staged.extend((console_tmp, qmp_tmp))
 
-for target_fd, src_fd in zip((3, 4, 5, 6), staged):
+for target_fd, src_fd in zip((3, 4, 5, 6, 7), staged):
     os.dup2(src_fd, target_fd, inheritable=True)
     os.close(src_fd)
 
@@ -435,6 +578,7 @@ os.execv(setpriv_bin, exec_argv)
     "$disk_image" \
     "$ovmf_vars" \
     "$console_sock" \
+    "$qmp_sock" \
     "$vm_user" \
     "$vm_group" \
     "$kvm_group" \
@@ -462,6 +606,7 @@ ko_vm_main() {
   local ovmf_vars_tmpl="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
   local ovmf_vars="/var/lib/machines/keine/OVMF_VARS.fd"
   local console_sock="/var/lib/machines/keine/console.sock"
+  local qmp_sock="/var/lib/machines/keine/qmp.sock"
 
   case "$action" in
     start)
@@ -475,20 +620,23 @@ ko_vm_main() {
         /usr/bin/stat /usr/bin/lsattr /usr/bin/install 0 0
 
       local tap_dev=""
-      # Clean up macvtap-keine if anything fails between creation and exec.
-      trap 'ko_vm_cleanup macvtap-keine /var/lib/machines/keine/console.sock /usr/bin/ip' EXIT
+      # Clean up macvtap-keine and sockets if anything fails before exec.
+      trap 'ko_vm_cleanup macvtap-keine /var/lib/machines/keine/console.sock /var/lib/machines/keine/qmp.sock /usr/bin/ip' EXIT
       tap_dev=$(ko_vm_setup_macvtap "$parent_iface" "$macvtap_iface" "$vm_mac" /sys/class/net /dev /usr/bin/ip)
       ko_vm_build_qemu_argv /usr/bin/qemu-system-x86_64 "$ovmf_code" "$vm_mac" 10 32G
       ko_vm_launch_with_fds \
         /usr/bin/python3 /usr/bin/setpriv \
-        "$tap_dev" "$disk_image" "$ovmf_vars" "$console_sock" \
+        "$tap_dev" "$disk_image" "$ovmf_vars" "$console_sock" "$qmp_sock" \
         "$vm_user" "$vm_group" "$kvm_group" 0 0 1 -- "${KO_VM_QEMU_ARGV[@]}"
       ;;
+    shutdown)
+      ko_vm_graceful_shutdown /usr/bin/python3 "$qmp_sock" 25 0 0
+      ;;
     stop)
-      ko_vm_cleanup "$macvtap_iface" "$console_sock" /usr/bin/ip
+      ko_vm_cleanup "$macvtap_iface" "$console_sock" "$qmp_sock" /usr/bin/ip
       ;;
     *)
-      ko_vm_die "usage: $0 {start|stop}" || return 1
+      ko_vm_die "usage: $0 {start|shutdown|stop}" || return 1
       ;;
   esac
 }

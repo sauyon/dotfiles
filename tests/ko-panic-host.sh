@@ -130,7 +130,7 @@ PASS=$((PASS + 10))
 PASS=$((PASS + 1))
 
 printf '=== generated root scripts with absolute fail-closed stubs ===\n'
-mkdir -p "$TMP/systemd/bin" "$TMP/nftables/bin" "$TMP/coreutils/bin"
+mkdir -p "$TMP/systemd/bin" "$TMP/nftables/bin" "$TMP/coreutils/bin" "$TMP/iproute2/bin"
 cp "$ROOT/nix/panic_host_lockdown.nft" "$TMP/nftables/panic_host_lockdown.nft"
 cat > "$TMP/generated-stub" <<'SH'
 #!/bin/bash
@@ -142,7 +142,31 @@ printf '%s %s\n' "$name" "$*" >> "$STUB_GENERATED_LOG"
 case "$name" in
   loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
   nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
-  systemctl) [ "$*" = '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target' ] || exit 1 ;;
+  systemctl)
+    case "$*" in
+      '--no-ask-password is-active ko-vm-keine.service')
+        state="${STUB_VM_STATE:-inactive}"
+        printf '%s\n' "$state"
+        [ "$state" = 'active' ] || exit 3
+        ;;
+      '--no-ask-password kill --signal=SIGKILL ko-vm-keine.service') ;;
+      '--no-ask-password --no-block stop ko-vm-keine.service') ;;
+      '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target') ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  ip)
+    case "$*" in
+      'link show dev macvtap-keine')
+        [ -n "${STUB_MACVTAP_FILE:-}" ] && [ -e "$STUB_MACVTAP_FILE" ]
+        ;;
+      'link del dev macvtap-keine')
+        [ "${STUB_MACVTAP_STICKY:-0}" != "1" ] || exit 1
+        [ -n "${STUB_MACVTAP_FILE:-}" ] && rm -f -- "$STUB_MACVTAP_FILE"
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
   sleep) [ "$*" = '1' ] || exit 1; /usr/bin/sleep "$@" ;;
   *) exit 1 ;;
 esac
@@ -151,9 +175,10 @@ chmod +x "$TMP/generated-stub"
 for cmd in loginctl systemctl; do ln -s "$TMP/generated-stub" "$TMP/systemd/bin/$cmd"; done
 ln -s "$TMP/generated-stub" "$TMP/nftables/bin/nft"
 ln -s "$TMP/generated-stub" "$TMP/coreutils/bin/sleep"
+ln -s "$TMP/generated-stub" "$TMP/iproute2/bin/ip"
 export STUB_GENERATED_LOG="$TMP/generated-events.log"
 : > "$STUB_GENERATED_LOG"
-for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep"; do
+for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep" "$TMP/iproute2/bin/ip"; do
   printf '  generated-script guard: %s\n' "$cmd"
   if "$cmd" >/dev/null 2>&1; then
     printf 'FAIL: generated-script stub %s succeeded by default\n' "$cmd" >&2
@@ -169,6 +194,7 @@ eval_script() {
         systemd = \"$TMP/systemd\";
         nftables = \"$TMP/nftables\";
         coreutils = \"$TMP/coreutils\";
+        iproute2 = \"$TMP/iproute2\";
         writeText = name: text: if name == \"ko-panic-host.nft\" then \"$TMP/nftables/panic_host_lockdown.nft\" else text;
         writeShellScript = name: text: text;
         linkFarm = name: entries: null;
@@ -204,7 +230,38 @@ assert_contains 'nft failure still calls poweroff' "$(cat "$STUB_GENERATED_LOG")
 
 : > "$STUB_GENERATED_LOG"
 STUB_GENERATED_ALLOW=1 "$TMP/noPoweroffScriptText"
-assert_not_contains 'generated no-poweroff script never calls systemctl poweroff' "$(cat "$STUB_GENERATED_LOG")" 'systemctl'
+assert_not_contains 'generated no-poweroff script never calls systemctl poweroff' "$(cat "$STUB_GENERATED_LOG")" 'poweroff.target'
+
+# Verify VM keine + macvtap-keine L2 teardown across ALL panic variants:
+# active VM + present macvtap-keine must SIGKILL + stop ko-vm-keine.service
+# and delete macvtap-keine; inactive/absent must be a clean no-op; persistent
+# macvtap-keine after delete must fail closed (rc=1).
+for attr in poweroffScriptText noPoweroffScriptText deadlineScriptText noPoweroffDeadlineScriptText; do
+  : > "$STUB_GENERATED_LOG"
+  : > "$TMP/macvtap-present"
+  STUB_GENERATED_ALLOW=1 STUB_VM_STATE=active STUB_MACVTAP_FILE="$TMP/macvtap-present" "$TMP/$attr"
+  events="$(cat "$STUB_GENERATED_LOG")"
+  assert_contains "$attr SIGKILLs active ko-vm-keine.service" "$events" 'systemctl --no-ask-password kill --signal=SIGKILL ko-vm-keine.service'
+  assert_contains "$attr stops active ko-vm-keine.service" "$events" 'systemctl --no-ask-password --no-block stop ko-vm-keine.service'
+  assert_contains "$attr deletes macvtap-keine" "$events" 'ip link del dev macvtap-keine'
+  if [ ! -e "$TMP/macvtap-present" ]; then
+    ok "$attr removed macvtap-keine"
+  else
+    fail "$attr left macvtap-keine behind"
+  fi
+done
+
+: > "$STUB_GENERATED_LOG"
+STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive "$TMP/noPoweroffScriptText"
+assert_not_contains 'inactive VM is a clean no-op without kill' "$(cat "$STUB_GENERATED_LOG")" 'kill --signal=SIGKILL ko-vm-keine.service'
+assert_not_contains 'absent macvtap-keine does not call ip link del' "$(cat "$STUB_GENERATED_LOG")" 'ip link del dev macvtap-keine'
+
+: > "$STUB_GENERATED_LOG"
+: > "$TMP/macvtap-sticky"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_MACVTAP_FILE="$TMP/macvtap-sticky" STUB_MACVTAP_STICKY=1 "$TMP/noPoweroffScriptText" || rc=$?
+rm -f -- "$TMP/macvtap-sticky"
+assert_eq 'persistent macvtap-keine fails closed with non-zero rc' "$rc" '1'
 
 : > "$STUB_GENERATED_LOG"
 start=$SECONDS

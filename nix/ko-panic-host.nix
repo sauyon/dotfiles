@@ -7,6 +7,20 @@ let
     set -uo pipefail
     rc=0
     ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
+    vm_state=$(${pkgs.systemd}/bin/systemctl --no-ask-password is-active ko-vm-keine.service 2>/dev/null || true)
+    case "$vm_state" in
+      inactive | failed | unknown) ;;
+      *)
+        ${pkgs.systemd}/bin/systemctl --no-ask-password kill --signal=SIGKILL ko-vm-keine.service || rc=1
+        ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block stop ko-vm-keine.service || rc=1
+        ;;
+    esac
+    if ${pkgs.iproute2}/bin/ip link show dev macvtap-keine >/dev/null 2>&1; then
+      ${pkgs.iproute2}/bin/ip link del dev macvtap-keine || rc=1
+    fi
+    if ${pkgs.iproute2}/bin/ip link show dev macvtap-keine >/dev/null 2>&1; then
+      rc=1
+    fi
     ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
   '';
   poweroffAction = ''

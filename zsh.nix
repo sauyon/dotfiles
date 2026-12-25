@@ -4,6 +4,9 @@
   home,
   xdg,
   isCursorHost,
+  # Passed in from home.nix rather than re-derived from `machine`, so the
+  # `machine.gui or true` default is defined in exactly one place.
+  isDesktop,
   ...
 }:
 {
@@ -180,9 +183,10 @@
       export EDITOR='emacsclient'
     fi
 
+    ${lib.optionalString (!pkgs.stdenv.hostPlatform.isDarwin && isDesktop) ''
     export QT_STYLE_OVERRIDE=gtk
     export GTK_OVERLAY_SCROLLING=0
-    export MOZ_ENABLE_WAYLAND=1
+    ''}
     export BENTOML_HOME="$XDG_CONFIG_HOME/bentoml"
 
     # Ok, fine, sometimes emacs is stupid. But at least it knows it.

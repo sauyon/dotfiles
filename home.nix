@@ -5436,7 +5436,7 @@ in
       // {
         xdg = config.xdg;
         home = config.home.homeDirectory;
-        inherit isCursorHost;
+        inherit isCursorHost isDesktop;
       }
     );
 

@@ -9,3 +9,7 @@
 # The private key stays in /etc/NetworkManager/system-connections/ (0600 root),
 # never in this repo or sops.
 wireguard-tools
+
+# Headless X11 framebuffer for `orca serve` (orca.nix) and Orca's embedded
+# agent-browser: orca-ide --serve spawns `Xvfb :99` with no physical display.
+xorg-server-xvfb

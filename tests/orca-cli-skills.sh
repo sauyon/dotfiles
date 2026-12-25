@@ -313,14 +313,14 @@ done
 
 # Fleet-wide Computer Use CLI helpers (eval-only, --max-jobs 0): desktop Linux
 # Orca hosts need grim (Wayland screenshots) and wl-clipboard (pasteText);
-# orca-serve hosts run under Xvfb (X11) and need xdotool (hotkeys, modified
-# clicks, Unicode typing, window focus) and xclip (pasteText); hosts with both
-# (fujiwara) get both sets; non-Orca hosts get none of them.
+# headless orca-serve hosts (fujiwara) run under Xvfb (X11) and need xdotool
+# (hotkeys, modified clicks, Unicode typing, window focus) and xclip
+# (pasteText); non-Orca hosts get none of them.
 cu_pkgs='[ "grim" "wl-clipboard" "xdotool" "xclip" ]'
 for spec in \
   "utsuho|grim wl-clipboard" \
   "shiori|grim wl-clipboard" \
-  "fujiwara|grim wl-clipboard xdotool xclip" \
+  "fujiwara|xdotool xclip" \
   "chiyari|" \
   "kyuusaku|" \
   "mari|"; do

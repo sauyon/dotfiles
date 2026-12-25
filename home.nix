@@ -371,10 +371,12 @@ let
     else pkgs.btop;
 
   # App-level scaling. Multiplies with laptopScale below, which is the
-  # compositor's; a host wanting both would get the product.
+  # compositor's; a host wanting both would get the product. Gated on isDesktop
+  # so headless hosts (e.g. fujiwara with gui = false) do not export QT_FONT_DPI
+  # or GDK_DPI_SCALE into session environments.
   hidpi = let
     scale = if hostname == "fujiwara" then 1.25 else 1.0;
-    enabled = scale != 1.0;
+    enabled = isDesktop && scale != 1.0;
   in {
     inherit scale enabled;
     qtFontDpi = builtins.floor (96.0 * scale);
@@ -2986,7 +2988,7 @@ in
 
   # Disable the AB13X USB headset adapter on fujiwara — unused, but keeps
   # grabbing default-sink when plugged in.
-  xdg.configFile."wireplumber/wireplumber.conf.d/51-disable-ab13x.conf" = lib.mkIf (hostname == "fujiwara") {
+  xdg.configFile."wireplumber/wireplumber.conf.d/51-disable-ab13x.conf" = lib.mkIf (!isDarwin && isDesktop && hostname == "fujiwara") {
     text = ''
       monitor.alsa.rules = [
         {

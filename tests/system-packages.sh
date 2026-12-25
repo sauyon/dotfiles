@@ -106,6 +106,13 @@ check "host name is used literally, not as a pattern" \
 check "the real shared list wants wireless-regdb" 1 \
   "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx wireless-regdb)"
 
+# Headless orca-serve on fujiwara runs Electron + agent-browser under Xvfb :99;
+# keep xorg-server-xvfb pinned in packages.fujiwara (and off non-fujiwara hosts).
+check "fujiwara wants xorg-server-xvfb for headless orca-serve" 1 \
+  "$(pacman_wants "$(dirname "$LIB")" fujiwara | grep -cx xorg-server-xvfb)"
+check "the real shared list does not pull xorg-server-xvfb" 0 \
+  "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx xorg-server-xvfb)"
+
 # User-level packages belong in home.nix / orca.nix, not system/packages:
 # Orca's Computer Use runtime (PyGObject, GI typelibs, org.a11y.Bus) is
 # self-contained in Nix, bluetui + tpm2-tools are user CLI/TUI tools, and

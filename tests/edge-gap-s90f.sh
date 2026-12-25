@@ -156,13 +156,14 @@ for h in $hosts; do
 done
 
 if command -v Hyprland >/dev/null 2>&1; then
-  hl_fuji=$(nix build --no-link --print-out-paths \
-    "$FLAKE#homeConfigurations.fujiwara.config.xdg.configFile.\"hypr/hyprland.lua\".source")
-  if out=$(XDG_RUNTIME_DIR="$D" Hyprland --verify-config -c "$hl_fuji" 2>&1) \
+  verify_host=$(head -n1 <<<"$hosts")
+  hl_verify=$(nix build --no-link --print-out-paths \
+    "$FLAKE#homeConfigurations.$verify_host.config.xdg.configFile.\"hypr/hyprland.lua\".source")
+  if out=$(XDG_RUNTIME_DIR="$D" Hyprland --verify-config -c "$hl_verify" 2>&1) \
      && grep -q 'config ok' <<<"$out"; then
-    pass "fujiwara hyprland.lua passes Hyprland --verify-config"
+    pass "$verify_host hyprland.lua passes Hyprland --verify-config"
   else
-    fail "fujiwara Hyprland --verify-config" "$out"
+    fail "$verify_host Hyprland --verify-config" "$out"
   fi
 fi
 

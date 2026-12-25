@@ -33,9 +33,9 @@
 # silence this unit exists to remove. So RestartSec is pinned, not left to
 # upstream's omission.
 #
-# The gating cases exist because home.nix serves headless hosts (chiyari,
-# kyuusaku) and a Darwin host (mari). An agent unit on a box where no graphical
-# session ever runs is a unit that fails at every activation.
+# The gating cases exist because home.nix serves headless hosts (fujiwara,
+# chiyari, kyuusaku) and a Darwin host (mari). An agent unit on a box where no
+# graphical session ever runs is a unit that fails at every activation.
 #
 #   ./tests/polkit-agent.sh        # evaluates the flake's home configs
 #
@@ -233,31 +233,10 @@ want "shiori's unit widens the start-limit window so repeated crashes stick" \
 want "shiori's unit pins the start-limit burst the window is sized against" \
   Unit StartLimitBurst "5"
 
-# fujiwara (gui = true, gpu = amd) is the other AMD desktop host alongside
-# utsuho below; chiyari and kyuusaku are headless (gui = false), so they never
-# define the unit at all.
-echo "evaluating fujiwara (gui = true, gpu = amd)"
-present=$(has_unit fujiwara) ||
-  die "could not evaluate systemd.user.services for fujiwara (see the nix error above)"
-if [ "$present" = true ]; then
-  ok "fujiwara (gui = true, gpu = amd) defines the unit"
-  f_unit=$(unit_json fujiwara) ||
-    die "could not evaluate fujiwara's hyprpolkitagent unit"
-  f_exec=$(python3 -c '
-import json,sys
-v=(json.loads(sys.argv[1]).get("Service") or {}).get("ExecStart")
-if isinstance(v,list): v = v[0] if len(v)==1 else ""
-print(v or "")
-' "$f_unit") || die "could not read fujiwara's ExecStart out of the unit JSON"
-  shim_execs_vendor "$f_exec" "nixGLIntel" \
-    "fujiwara (gpu = amd) dispatches to nixGLIntel, the mesa wrapper"
-else
-  no "fujiwara (gui = true, gpu = amd) defines the unit" "no unit on a gui = true host"
-  no "fujiwara (gpu = amd) dispatches to nixGLIntel, the mesa wrapper" "skipped: fujiwara has no unit to read an ExecStart from"
-fi
-
-# utsuho is a gui host that declares a gpu (amd), and glWrapper refuses any
-# gpu it has no mapping for. Note what `has_unit` can and cannot tell us here: it
+# utsuho is the gui host that declares a gpu (amd), and glWrapper refuses any
+# gpu it has no mapping for (fujiwara, chiyari, and kyuusaku are headless with
+# gui = false, so they never define the unit at all). Note what `has_unit` can
+# and cannot tell us here: it
 # is a membership test (`ss ? hyprpolkitagent`) and never forces ExecStart, so a
 # throw from the gpu mapping is invisible to it. Only forcing the unit itself --
 # the unit_json below -- can surface that, which is why this block asserts through
@@ -337,7 +316,7 @@ done
 
 # Gating: no agent on hosts with no graphical session, and none on Darwin,
 # which has no polkit at all.
-for host in chiyari mari; do
+for host in fujiwara chiyari mari; do
   echo "evaluating $host (no graphical session)"
   present=$(has_unit "$host") ||
     die "could not evaluate systemd.user.services for $host (see the nix error above)"

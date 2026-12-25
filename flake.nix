@@ -197,10 +197,13 @@
     };
     homeConfigurations.fujiwara = linuxHome {
       hostname = "fujiwara";
-      gui = true;
+      # Headless server: drop the desktop GUI stack (hyprland, waybar, walker,
+      # kanshi, portals, GUI apps) while keeping gpu = "amd" (btop-rocm; qwen4
+      # uses Nix Mesa RADV independently) and orca-serve = true.
+      gui = false;
       gpu = "amd";
-      # `orca serve` host (orca.nix): runs the serve runtime alongside the
-      # desktop stack. Pairing is advertised on the LAN address
+      # `orca serve` host (orca.nix): headless serve runtime + CLI (under Xvfb),
+      # no desktop app. Pairing is advertised on the LAN address
       # (dotfiles-private: endpoints.serveHosts.fujiwara) for phone clients
       # that are not on the tailnet — orca.nix's pairingAddress.
       orca-serve = true;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cases for zed.nix: Modular provider + MODULAR_API_KEY scoped strictly to
 # work desktop hosts (`utsuho`), removed cleanly from personal desktop hosts
-# (`shiori`, `fujiwara`) while keeping the nixVulkan + nixGL wrapper everywhere.
+# (`shiori`) while keeping the nixVulkan + nixGL wrapper everywhere.
 #
 #   * On work desktop hosts (`utsuho`):
 #       - agent.default_model names Modular / zai-org/glm-5.3, matching
@@ -9,7 +9,7 @@
 #       - The zeditor wrapper exports MODULAR_API_KEY read at launch (not
 #         embedded) and runs under both nixVulkan and nixGL.
 #       - No zedPruneModular activation hook is emitted.
-#   * On personal desktop hosts (`shiori`, `fujiwara`):
+#   * On personal desktop hosts (`shiori`):
 #       - userSettings defines no Modular provider and no Modular default_model.
 #       - The zeditor wrapper references neither MODULAR_API_KEY nor
 #         .config/modular/api-key, while still running under nixVulkan + nixGL.
@@ -17,7 +17,7 @@
 #         Modular keys from settings.json without touching user settings or
 #         non-Modular providers/models.
 #
-#   ./tests/zed-modular.sh            # all Linux desktop hosts (utsuho, shiori, fujiwara)
+#   ./tests/zed-modular.sh            # all Linux desktop hosts (utsuho, shiori)
 #   ./tests/zed-modular.sh utsuho     # single host
 set -u
 cd "$(dirname "$0")/.."
@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 if [ "$#" -ge 1 ]; then
   hosts="$*"
 else
-  hosts="utsuho shiori fujiwara"
+  hosts="utsuho shiori"
 fi
 
 fail=0

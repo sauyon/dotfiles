@@ -8,5 +8,9 @@
   "replay_dir": "/run/ko-sudo",
   "timeout_seconds": 125,
   "secure_path": "/usr/local/sbin:/usr/local/bin:/usr/bin",
-  "env_keep": ["TERM"]
+  "env_keep": ["TERM"],
+  "konmori_approval_enabled": true,
+  "konmori_approval_require": true,
+  "konmori_approval_keys_file": "/etc/ko-sudo/konmori-approval-keys.json",
+  "konmori_approval_origin": "https://secguard.up.railway.app"
 }

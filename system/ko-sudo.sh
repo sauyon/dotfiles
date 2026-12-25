@@ -15,7 +15,7 @@
 #   2. ko_sudo_preflight + ko_sudo_selftest  refuse to change anything unless
 #                          the console fallback (pam_u2f + an enrolled key) and
 #                          the phone path (secret accepted by secguard, pinned
-#                          public key) are both in place.
+#                          public key, KonMori device-approval keys) are in place.
 #   3. ko_sudo_install_helper + `ko-sudo-approve check`.
 #   4. ko_sudo_install_pam  -- while the old NOPASSWD line still exists.
 #   5. ko_sudo_install_sudoers -- each file `visudo -cf`'d before it moves,
@@ -25,11 +25,48 @@
 #                          for sauyon) and the rfkill udev rule.
 #   7. ko_sudo_audit_host  fails deploy on any NOPASSWD/SETENV/exempt/timestamp
 #                          regression, a nix trusted-user, a missing polkit
-#                          rule, or a usable root password.
+#                          rule, a usable root password, or weak/missing
+#                          konmori-approval-keys permissions/config.
 
 KO_SUDO_MANAGED_D="10-wheel 20-ko-sudo 30-ko-nopasswd"
 
 _ko_root() { printf '%s' "${KO_SUDO_ROOT-}"; }
+
+# _ko_konmori_keys_json_ok <file>: strict schema check matching kube
+# hostsudo.ParseDeviceApprovalPolicy / konmoriapprove.ParseKeys.
+_ko_konmori_keys_json_ok() {
+  local f=$1
+  [ -s "$f" ] || return 1
+  ${JQ-jq} -e '
+    type == "object" and (keys == ["keys"]) and
+    (.keys | type == "array" and length > 0) and
+    (([.keys[].id] | length) == ([.keys[].id] | unique | length)) and
+    (.keys | all(
+      type == "object" and
+      ((keys - ["id", "alg", "spki", "pq_spki"]) | length == 0) and
+      (.id | type == "string" and length > 0) and
+      (.spki | type == "string" and length > 0) and
+      (
+        ((.alg == "ecdsa-p256-sha256" or .alg == "ml-dsa-65") and (has("pq_spki") | not)) or
+        (.alg == "ecdsa-p256-sha256+ml-dsa-65" and (.pq_spki | type == "string" and length > 0))
+      )
+    ))
+  ' "$f" >/dev/null 2>&1
+}
+
+# _ko_konmori_config_ok <config.json>: verify device-approval enforcement is
+# enabled, required, and pinned to the root-only keys path and https origin.
+_ko_konmori_config_ok() {
+  local f=$1
+  [ -s "$f" ] || return 1
+  ${JQ-jq} -e '
+    type == "object" and
+    .konmori_approval_enabled == true and
+    .konmori_approval_require == true and
+    .konmori_approval_keys_file == "/etc/ko-sudo/konmori-approval-keys.json" and
+    (.konmori_approval_origin | type == "string" and startswith("https://") and (endswith("/") | not) and length > 8)
+  ' "$f" >/dev/null 2>&1
+}
 
 # ko_sudo_preflight <srcdir> <helper-binary> <user>: 0 if phone mode may be
 # switched on. Prints every unmet requirement, not just the first.
@@ -38,6 +75,17 @@ ko_sudo_preflight() {
   R=$(_ko_root)
   if [ ! -s "$src/host-sudo-pub.b64" ]; then
     echo "ko-sudo: no $src/host-sudo-pub.b64 -- run 'ko-sudo-approve keygen' (runbook step 2) and commit the public key." >&2
+    ok=1
+  fi
+  if [ ! -s "$src/konmori-approval-keys.json" ] || [ -L "$src/konmori-approval-keys.json" ]; then
+    echo "ko-sudo: no $src/konmori-approval-keys.json -- commit the enrolled phone biometric public key(s) before enabling device approval." >&2
+    ok=1
+  elif ! _ko_konmori_keys_json_ok "$src/konmori-approval-keys.json"; then
+    echo "ko-sudo: $src/konmori-approval-keys.json failed schema validation (expected {\"keys\": [{\"id\",\"alg\",\"spki\"}]})." >&2
+    ok=1
+  fi
+  if ! _ko_konmori_config_ok "$src/config.json"; then
+    echo "ko-sudo: $src/config.json must enable and require KonMori device approval pinned to /etc/ko-sudo/konmori-approval-keys.json." >&2
     ok=1
   fi
   if [ ! -x "$bin" ]; then
@@ -82,14 +130,33 @@ ko_sudo_render_config() {
   printf '%s\n' "$out"
 }
 
-# ko_sudo_install_helper <srcdir> <binary>: binary, config, dirs.
+# ko_sudo_install_helper <srcdir> <binary>: binary, config, device-approval keys, dirs.
 ko_sudo_install_helper() {
   local src=$1 bin=$2 R
   R=$(_ko_root)
+  if [ -L "$R/etc/ko-sudo" ] || [ -L "$R/usr/local/libexec" ]; then
+    echo "ko-sudo: $R/etc/ko-sudo and $R/usr/local/libexec must not be symlinks" >&2
+    return 1
+  fi
+  if [ -L "$src/konmori-approval-keys.json" ] || ! _ko_konmori_keys_json_ok "$src/konmori-approval-keys.json"; then
+    echo "ko-sudo: invalid or symlinked $src/konmori-approval-keys.json" >&2
+    return 1
+  fi
   ${INSTALL-install} -d -m 0755 -o root -g root "$R/etc/ko-sudo" "$R/usr/local/libexec"
-  ko_sudo_render_config "$src" > "$R/etc/ko-sudo/config.json.ko-new" || return 1
-  ${INSTALL-install} -m 0644 -o root -g root "$R/etc/ko-sudo/config.json.ko-new" "$R/etc/ko-sudo/config.json"
-  rm -f "$R/etc/ko-sudo/config.json.ko-new"
+  # Tighten an existing /etc/ko-sudo directory: ko-sudo-approve ownerOK refuses
+  # any group/other write bits on the parent of config.json and keys.
+  chown root:root "$R/etc/ko-sudo" && chmod 0755 "$R/etc/ko-sudo"
+  # Stage the pinned KonMori phone approval keys atomically as a root-only
+  # regular file (exact mode 0400, root:root) before config.json points at it.
+  ${INSTALL-install} -m 0400 -o root -g root "$src/konmori-approval-keys.json" \
+    "$R/etc/ko-sudo/konmori-approval-keys.json.ko-new" || return 1
+  mv -f "$R/etc/ko-sudo/konmori-approval-keys.json.ko-new" \
+    "$R/etc/ko-sudo/konmori-approval-keys.json" || return 1
+  ko_sudo_render_config "$src" > "$R/etc/ko-sudo/config.json.ko-new.tmp" || return 1
+  ${INSTALL-install} -m 0644 -o root -g root "$R/etc/ko-sudo/config.json.ko-new.tmp" \
+    "$R/etc/ko-sudo/config.json.ko-new" || { rm -f "$R/etc/ko-sudo/config.json.ko-new.tmp"; return 1; }
+  rm -f "$R/etc/ko-sudo/config.json.ko-new.tmp"
+  mv -f "$R/etc/ko-sudo/config.json.ko-new" "$R/etc/ko-sudo/config.json" || return 1
   # Copy, not symlink: PAM must not depend on a store path staying alive.
   ${INSTALL-install} -m 0755 -o root -g root "$bin" "$R/usr/local/libexec/ko-sudo-approve.ko-new"
   mv -f "$R/usr/local/libexec/ko-sudo-approve.ko-new" "$R/usr/local/libexec/ko-sudo-approve"
@@ -213,6 +280,58 @@ ko_sudo_audit_host() {
     '!'* | '*'*) ;;
     *) echo "ko-sudo: AUDIT FAILED: root has a usable (or empty) password; lock it: passwd -l root" >&2; bad=1 ;;
   esac
+  # KonMori device-approval verification: /etc/ko-sudo must be root:root and
+  # non-group/world-writable; config.json must enable & require device approval;
+  # konmori-approval-keys.json must be a regular root:root file with EXACT mode
+  # 0400 or 0600 (zero execute/group/other/special bits) and valid key schema.
+  local kdir="$R/etc/ko-sudo" kcfg="$R/etc/ko-sudo/config.json" kkeys="$R/etc/ko-sudo/konmori-approval-keys.json"
+  if [ ! -d "$kdir" ] || [ -L "$kdir" ]; then
+    echo "ko-sudo: AUDIT FAILED: $kdir must be a real directory (not a symlink)." >&2
+    bad=1
+  else
+    local dir_ug dir_mode
+    dir_ug=$(stat -c '%u:%g' -- "$kdir" 2>/dev/null)
+    dir_mode=$(stat -c '%a' -- "$kdir" 2>/dev/null)
+    if [ "$dir_ug" != "0:0" ] || [ $(( 0$dir_mode & 0022 )) -ne 0 ]; then
+      echo "ko-sudo: AUDIT FAILED: $kdir must be root:root and not group/world writable (got $dir_ug mode $dir_mode)." >&2
+      bad=1
+    fi
+  fi
+  if [ ! -f "$kcfg" ] || [ -L "$kcfg" ]; then
+    echo "ko-sudo: AUDIT FAILED: $kcfg missing or is a symlink." >&2
+    bad=1
+  else
+    local cfg_ug cfg_mode
+    cfg_ug=$(stat -c '%u:%g' -- "$kcfg" 2>/dev/null)
+    cfg_mode=$(stat -c '%a' -- "$kcfg" 2>/dev/null)
+    if [ "$cfg_ug" != "0:0" ] || [ $(( 0$cfg_mode & 0022 )) -ne 0 ]; then
+      echo "ko-sudo: AUDIT FAILED: $kcfg must be root:root and not group/world writable (got $cfg_ug mode $cfg_mode)." >&2
+      bad=1
+    elif ! _ko_konmori_config_ok "$kcfg"; then
+      echo "ko-sudo: AUDIT FAILED: $kcfg does not enable and require KonMori device approval." >&2
+      bad=1
+    fi
+  fi
+  if [ ! -f "$kkeys" ] || [ -L "$kkeys" ]; then
+    echo "ko-sudo: AUDIT FAILED: $kkeys missing or is a symlink." >&2
+    bad=1
+  else
+    local key_ug key_mode
+    key_ug=$(stat -c '%u:%g' -- "$kkeys" 2>/dev/null)
+    key_mode=$(stat -c '%a' -- "$kkeys" 2>/dev/null)
+    case "$key_ug $key_mode" in
+      '0:0 400' | '0:0 600')
+        if ! _ko_konmori_keys_json_ok "$kkeys"; then
+          echo "ko-sudo: AUDIT FAILED: $kkeys failed schema validation." >&2
+          bad=1
+        fi
+        ;;
+      *)
+        echo "ko-sudo: AUDIT FAILED: $kkeys must be root:root with exact mode 0400 or 0600 (got $key_ug mode $key_mode)." >&2
+        bad=1
+        ;;
+    esac
+  fi
   return "$bad"
 }
 

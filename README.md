@@ -393,7 +393,9 @@ WireGuard PSK preservation, TPM 2.0 rationale, and per-host rollout steps), see
 
 fujiwara has no `NOPASSWD: ALL`. Every `sudo` there rings the owner's phone
 through ko-secguard (`host:sudo`) showing exactly what will run, and is
-verified locally against a pinned ML-DSA-65 key. A deny or bad token fails
+verified locally against BOTH a pinned secguard ML-DSA-65 key and the owner's
+root-only pinned KonMori phone biometric key (`/etc/ko-sudo/konmori-approval-keys.json`,
+mode `0400`). A deny or bad token fails
 outright. Only when secguard is unreachable, and only at a text console that
 first shows the command, does sudo fall back to a hardware-key touch plus the
 password. polkit admin (pkexec, run0, systemctl) is root-only, sysupdate writes

@@ -23,6 +23,10 @@ sed -e '/^root ALL=(ALL:ALL) ALL$/d' -e '/^@includedir/d' "$SRC/sudoers" > "$E/s
 for f in "$SRC"/sudoers.d/*; do sed 's/^%wheel /root /' "$f" >> "$E/sudoers"; done
 chmod 0400 "$E/sudoers"
 printf 'Plugin sudoers_policy sudoers.so sudoers_mode=0400\nPlugin sudoers_io sudoers.so sudoers_mode=0400\nPlugin sudoers_audit sudoers.so sudoers_mode=0400\n' > "$E/sudo.conf"
+# Inside a single-UID/GID user namespace (--uid 0 --gid 0), only gid 0 is
+# mapped, so glibc grantpt() fails with EINVAL when /etc/group maps `tty` to
+# gid 5 under `Defaults use_pty`. Map `tty` to gid 0 inside the test namespace.
+printf 'root:x:0:\ntty:x:0:\n' > "$E/group"
 
 pass=0; fail=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
@@ -31,6 +35,7 @@ sb() {
   bwrap --ro-bind / / --tmpfs /home --tmpfs /run --tmpfs /tmp --dev /dev --proc /proc \
     --unshare-all --die-with-parent --uid 0 --gid 0 \
     --ro-bind "$E/sudoers" /etc/sudoers --ro-bind "$E/sd" /etc/sudoers.d --ro-bind "$E/sudo.conf" /etc/sudo.conf \
+    --ro-bind "$E/group" /etc/group \
     --clearenv --setenv PATH /usr/bin "$@" 2>&1 | grep -v 'sudo.conf is owned'
 }
 

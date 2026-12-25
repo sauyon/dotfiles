@@ -466,8 +466,8 @@ case "$host" in
 fujiwara)
   # The user-owned out-link exists atomically with the build, closing the GC
   # window before the root-owned permanent pin replaces it below.
-  panic_host_stage=$(mktemp -d -t ko-panic-host.XXXXXX)
-  panic_host_out=$(nix build --out-link "$panic_host_stage/result" --print-out-paths --impure --expr "
+  panic_host_stage=$(as_user mktemp -d -t ko-panic-host.XXXXXX)
+  panic_host_out=$(as_user nix build --out-link "$panic_host_stage/result" --print-out-paths --impure --expr "
     let
       flake = builtins.getFlake (toString ./..);
       pkgs = flake.homeConfigurations.${host}.pkgs;
@@ -493,8 +493,8 @@ fujiwara)
   done
   sudo install -Dvm644 "$panic_host_out/50-ko-panic-host.rules" \
     /etc/polkit-1/rules.d/50-ko-panic-host.rules
-  rm -f -- "$panic_host_stage/result" || true
-  rmdir -- "$panic_host_stage" 2>/dev/null || true
+  as_user rm -f -- "$panic_host_stage/result" || true
+  as_user rmdir -- "$panic_host_stage" 2>/dev/null || true
   ;;
 esac
 

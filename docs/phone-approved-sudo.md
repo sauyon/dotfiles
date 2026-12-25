@@ -20,8 +20,10 @@ a text console after the console has shown the exact command.
 The pieces:
 
 - `system/ko-sudo/`: `/etc/sudoers`, `sudoers.d/`, `/etc/pam.d/sudo`, the
-  polkit rules, the rfkill udev rule, the helper's `config.json` template and
-  the helper's pinned sha256. Installed by `system/deploy`, fujiwara only.
+  polkit rules, the rfkill udev rule, the helper's `config.json` template,
+  the pinned phone biometric public keys (`konmori-approval-keys.json`, public
+  keys only — zero secrets), and the helper's pinned sha256. Installed by
+  `system/deploy`, fujiwara only.
 - `system/ko-sudo.sh`: installer (preflight, online self-test, atomic install,
   visudo validation with rollback) and the host audit.
 - `system/sudoers.sh`: the policy gates (NOPASSWD, exempt_group, timestamps,
@@ -84,10 +86,18 @@ did not ask for.
    in no sops file. Agents cannot read it, so they cannot use, exhaust or
    impersonate the host's budget (30 requests per 10 minutes, 3 pending, kept
    apart from every agent request).
-5. The phone rings and the owner taps Approve.
+5. The phone rings and the owner taps Approve. KonMori signs the full prompt
+   digest (`CanonicalHostSudo(sha256(prompt))`), host, requester, session ID,
+   and TTL with its hardware-attested biometric Android Keystore key
+   (`sm-f976u1`, `ecdsa-p256-sha256`, fingerprint `a2f05e761e62bd4d`), and
+   secguard embeds that evidence in the minted token (`ko_dev`).
 6. The helper redeems the session's single token and verifies it locally
-   against the pinned ML-DSA-65 key: issuer, audience, host, session,
-   challenge, lifetime at most 60s, unseen `jti`.
+   against BOTH the pinned secguard ML-DSA-65 key (issuer, audience, host,
+   session, challenge, prompt digest, lifetime at most 60s, unseen `jti`) AND
+   the root-only pinned phone keys in `/etc/ko-sudo/konmori-approval-keys.json`
+   (exact mode `0400`, `root:root`, `konmori_approval_enabled: true`,
+   `konmori_approval_require: true`, `konmori_approval_origin: https://secguard.up.railway.app`,
+   unseen `ko_dev` replay key).
 7. Exit 0 only if all of that passed. Otherwise it revokes the session and
    fails.
 
@@ -305,12 +315,13 @@ waiting for Railway.
 
 ## Crypto
 
-- Approval tokens: **ML-DSA-65** (FIPS 204), verified in-house.
-- Transport to Railway: TLS (Go offers X25519MLKEM768). Classical server
-  authentication is what binds the prompt text the phone shows; the token
-  binds the command (challenge over argv), not the prompt text.
-- Hardening follow-up (not a blocker here): bind the complete rendered prompt,
-  including caller and cwd, into the signed approval rather than relying on TLS
-  alone for those fields.
+- Approval tokens (secguard -> host): **ML-DSA-65** (FIPS 204), verified in-house.
+- Phone biometric approval (`ko_dev`, phone -> host): hardware-attested
+  biometric Android Keystore **`ecdsa-p256-sha256`** (`sm-f976u1`, fingerprint
+  `a2f05e761e62bd4d`, pinned in `/etc/ko-sudo/konmori-approval-keys.json`,
+  `root:root` mode `0400`), binding the complete rendered prompt
+  (`CanonicalHostSudo(sha256(prompt))`), session ID, host, requester, and TTL
+  so a compromised secguard alone cannot forge or alter a `host:sudo` approval.
+- Transport to Railway: TLS (Go offers X25519MLKEM768).
 - Console fallback: `pam_u2f` (FIDO2 ECDSA P-256 / Ed25519), **classical**,
   local only.

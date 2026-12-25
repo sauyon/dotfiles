@@ -68,6 +68,7 @@ assert_contains 'deploy installs each fixed unit by name' "$deploy_text" '"/etc/
 assert_contains 'deploy includes the no-poweroff unit in the install loop' "$deploy_text" 'ko-panic-host-nopoweroff.service'
 assert_contains 'deploy installs both deadline units' "$deploy_text" 'ko-panic-host-deadline-nopoweroff.service'
 assert_contains 'deploy pins an out-link atomically with the build' "$deploy_text" 'nix build --out-link "$panic_host_stage/result"'
+assert_contains 'deploy builds panic-host and cleans staging via as_user' "$deploy_text" 'panic_host_stage=$(as_user mktemp -d -t ko-panic-host.XXXXXX)'
 assert_contains 'deploy installs the polkit rule' "$deploy_text" '/etc/polkit-1/rules.d/50-ko-panic-host.rules'
 assert_contains 'deploy pins the package as a root-owned GC root' "$deploy_text" 'sudo ln -sfn "$panic_host_out" /nix/var/nix/gcroots/ko-panic-host'
 assert_contains 'deploy validates the exact Nix-store output path' "$deploy_text" '^/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-ko-panic-host$'
@@ -256,10 +257,15 @@ done
 printf 'good rule\n' > "$RACE/good/50-ko-panic-host.rules"
 printf 'attacker rule\n' > "$RACE/attacker/50-ko-panic-host.rules"
 awk '
-  /^  panic_host_stage=\$\(mktemp/ { capture=1 }
+  /^  panic_host_stage=\$\(as_user mktemp/ { capture=1 }
   capture && /^  ;;$/ { exit }
   capture { print }
 ' "$DEPLOY" > "$RACE/deploy-block.sh"
+cat > "$RACE/bin/as_user" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+exec "$@"
+SH
 cat > "$RACE/bin/mktemp" <<SH
 #!/usr/bin/env bash
 set -euo pipefail

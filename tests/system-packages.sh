@@ -101,12 +101,6 @@ check "host name is used literally, not as a pattern" \
   "btrfs-progs zsh" \
   "$(pacman_wants "$D/pkgs" '*' | tr '\n' ' ' | sed 's/ $//')"
 
-# The real list, not a fixture: pkgfile backs zsh's command-not-found handler
-# (zsh.nix), which is gated on `exists pkgfile` and so says nothing at all on a
-# host where the package was never installed.
-check "the real shared list wants pkgfile" 1 \
-  "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx pkgfile)"
-
 # Kernel cfg80211 loads /usr/lib/firmware/regulatory.db at boot; without it,
 # hosts stay stuck in world regdomain 00 and cannot honor AP country IEs.
 check "the real shared list wants wireless-regdb" 1 \
@@ -114,9 +108,10 @@ check "the real shared list wants wireless-regdb" 1 \
 
 # User-level packages belong in home.nix / orca.nix, not system/packages:
 # Orca's Computer Use runtime (PyGObject, GI typelibs, org.a11y.Bus) is
-# self-contained in Nix, and bluetui + tpm2-tools are user CLI/TUI tools.
-for p in python-gobject at-spi2-core gtk3 gdk-pixbuf2 bluetui tpm2-tools; do
-  check "the real shared list does not pull user-level $p" 0 \
+# self-contained in Nix, bluetui + tpm2-tools are user CLI/TUI tools, and
+# command-not-found now uses Nix (nix-index-database) instead of Arch pkgfile.
+for p in python-gobject at-spi2-core gtk3 gdk-pixbuf2 bluetui tpm2-tools pkgfile; do
+  check "the real shared list does not pull user-level/obsolete $p" 0 \
     "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx "$p")"
 done
 
@@ -217,20 +212,6 @@ check "a different repo is still unsynced" \
   1 "$(pacman_repo_synced "$D/sync" extra; echo $?)"
 check "a missing sync dir is not fatal" \
   1 "$(pacman_repo_synced "$D/nosuchdir" multilib; echo $?)"
-
-# ── pkgfile_has_db ───────────────────────────────────────────────────────────
-# Installing pkgfile fetches nothing, and its timer does not fire on first
-# enable, so a fresh host has a handler that finds no package for any command
-# until the next daily run. deploy does the first update itself; this is how it
-# knows not to do it again.
-
-mkdir -p "$D/pkgfile"
-check "empty cache dir -> no db" 1 "$(pkgfile_has_db "$D/pkgfile"; echo $?)"
-: > "$D/pkgfile/.db_version"
-check "the version stamp alone is not a db" 1 "$(pkgfile_has_db "$D/pkgfile"; echo $?)"
-: > "$D/pkgfile/core.files"
-check "a .files db -> present" 0 "$(pkgfile_has_db "$D/pkgfile"; echo $?)"
-check "a missing cache dir is not fatal" 1 "$(pkgfile_has_db "$D/nosuchdir"; echo $?)"
 
 printf '\n%d/%d passed\n' "$((n-fails))" "$n"
 [ "$fails" -eq 0 ]

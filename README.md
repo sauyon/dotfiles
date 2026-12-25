@@ -106,7 +106,8 @@ where it gates the build instead of being checked after the fact.
 
 ```bash
 ./tests/hyprlock-faillock.sh     # builds the script, then drives 33 cases
-./tests/system-packages.sh       # sources system/pacman.sh, drives 26 cases
+./tests/system-packages.sh       # sources system/pacman.sh, drives 29 cases
+./tests/nix-command-not-found.sh # nix-index-database + command-not-found across all hosts, plus live zsh/bash handler checks
 ./tests/net-tools.sh             # each net command against the package shipping it, per host
 ./tests/cjk-fonts.sh             # CJK font in every host, and fontconfig sees ja/ko/zh
 ./tests/symbol-fonts.sh          # gap-only Noto Sans Symbols 2 per host: yields to exactly the profile's fonts, covers ⏵, emoji stay colour

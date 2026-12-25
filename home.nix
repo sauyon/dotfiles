@@ -10,6 +10,7 @@
   token-economizer,
   zen-browser,
   rex,
+  nix-index-database,
   dotfiles-private,
   kube,
   machine,
@@ -2559,7 +2560,7 @@ attr=$attr
   '';
 in
 {
-  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./discord-phoenix.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ./ai-usage-report.nix ./rtk.nix ./comfyui.nix ./qwen4.nix ];
+  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default nix-index-database.homeModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./discord-phoenix.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ./ai-usage-report.nix ./rtk.nix ./comfyui.nix ./qwen4.nix ];
 
   home.stateVersion = "26.05";
 
@@ -3669,7 +3670,9 @@ in
 
     claude-agent-acp
     coder
-    comma
+    # `comma` (`,`) comes from `programs.nix-index-database.comma.enable` below
+    # as `comma-with-db` (wrapped with the prebuilt /bin index); listing bare
+    # `pkgs.comma` here would collide in buildEnv.
     cosign
     entire  # git-hook layer checkpointing AI agent sessions alongside commits
     jq
@@ -5137,6 +5140,20 @@ in
       enableZshIntegration = true;
       options = [ "--cmd cd" ];
     };
+
+    # Nix command-not-found backed by the weekly prebuilt nix-index-database
+    # (nix-index-database.homeModules.default supplies `nix-index-with-db` and
+    # symlinks ~/.cache/nix-index/files). Replaces the Arch-only pkgfile
+    # handler in zsh.nix so missing commands suggest Nix packages on every
+    # Linux and macOS host.
+    nix-index = {
+      enable = true;
+      enableZshIntegration = true;
+      enableBashIntegration = true;
+    };
+    # Wraps comma (`, <cmd>`) with nix-index-database's small /bin index;
+    # replaces unwrapped pkgs.comma in home.packages.
+    nix-index-database.comma.enable = true;
 
     fzf.enable = true;
 

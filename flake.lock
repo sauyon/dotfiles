@@ -149,6 +149,26 @@
         "type": "github"
       }
     },
+    "nix-index-database": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797756384,
+        "narHash": "sha256-Bv8nKtl0ILD7Eat593E3jH4DOqHkiimDMb+G9YbQN5A=",
+        "owner": "nix-community",
+        "repo": "nix-index-database",
+        "rev": "4894db370ace3c3b695b176365a012301beff053",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "nix-index-database",
+        "type": "github"
+      }
+    },
     "nixgl": {
       "inputs": {
         "flake-utils": "flake-utils",
@@ -243,6 +263,7 @@
         "kube": "kube",
         "mattpocock-skills": "mattpocock-skills",
         "nix-darwin": "nix-darwin",
+        "nix-index-database": "nix-index-database",
         "nixgl": "nixgl",
         "nixpkgs": "nixpkgs",
         "rex": "rex",

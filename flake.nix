@@ -68,9 +68,16 @@
     # pin a second copy.
     rex.url = "https://pkgs.superlogical.com/rex/nix/stable.tar.gz";
     rex.inputs.nixpkgs.follows = "nixpkgs";
+    # Prebuilt weekly nix-index database for nixpkgs-unstable (plus wrapped
+    # nix-locate / command-not-found.sh and comma-with-db). Replaces Arch's
+    # host-side pkgfile handler so command-not-found suggests Nix packages
+    # across every Linux and macOS host without generating the index locally.
+    # Follows our nixpkgs so flake.lock does not pin a second copy.
+    nix-index-database.url = "github:nix-community/nix-index-database";
+    nix-index-database.inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  outputs = { nixpkgs, home-manager, nix-darwin, sops-nix, walker, nixgl, mattpocock-skills, cloudflare-security-audit-skill, token-economizer, zen-browser, rex, ssh-oidc, dotfiles-private, kube, ... }:
+  outputs = { nixpkgs, home-manager, nix-darwin, sops-nix, walker, nixgl, mattpocock-skills, cloudflare-security-audit-skill, token-economizer, zen-browser, rex, nix-index-database, ssh-oidc, dotfiles-private, kube, ... }:
   let
     # Single overlay applied to every host's `pkgs`: `fj` (forgejo-cli) gets the
     # cross-process flock patch so a bare `fj whoami` can never race the
@@ -159,7 +166,7 @@
     mkHome = system: machine: home-manager.lib.homeManagerConfiguration {
       pkgs = (nixpkgs.legacyPackages.${system}.appendOverlays [ fjOverlay orcaOverlay ]);
       extraSpecialArgs = {
-        inherit sops-nix walker mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex machine;
+        inherit sops-nix walker mattpocock-skills cloudflare-security-audit-skill token-economizer zen-browser rex nix-index-database machine;
         inherit dotfiles-private kube;
         inherit system;
         nixgl = nixgl // {

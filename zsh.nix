@@ -185,24 +185,6 @@
     export MOZ_ENABLE_WAYLAND=1
     export BENTOML_HOME="$XDG_CONFIG_HOME/bentoml"
 
-    # Smart command-not-found with pkgfile
-    if exists pkgfile; then
-      command_not_found_handler() {
-        local pkgs cmd="$1"
-
-        pkgs=(''${(f)"$(pkgfile -b -v -- "$cmd" 2>/dev/null)"})
-        if [[ -n "$pkgs" ]]; then
-          printf '%s may be found in the following packages:\n' "$cmd"
-          printf '  %s\n' $pkgs[@]
-          return 127
-        fi
-
-        printf 'zsh: command not found: %s\n' "$cmd"
-
-        return 127
-      }
-    fi
-
     # Ok, fine, sometimes emacs is stupid. But at least it knows it.
     [[ $TERM == "dumb" ]] && unsetopt zle && PS1='$ '
 

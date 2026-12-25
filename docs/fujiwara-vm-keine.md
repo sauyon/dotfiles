@@ -81,16 +81,16 @@ NixOS RKE2 worker VM `keine` (Kon Item 208). Strictly host-scoped to `fujiwara`
    Because `inet` nftables hooks (`nix/panic_host_lockdown.nft`) do not filter
    macvtap layer-2 traffic bridged directly onto `enp191s0`, every panic lockdown
    unit (`ko-panic-host*.service`: immediate, deadline, and both no-poweroff
-   variants) first creates the root-only `0600` runtime sentinel
-   `/run/ko-panic-host.lockdown` (checked by `ko-vm-keine.service`
-   `ConditionPathExists=!/run/ko-panic-host.lockdown` and by `ko-vm-keine`
-   before creating `macvtap-keine` and again immediately before `execv`),
-   unconditionally runtime-masks `ko-vm-keine.service`, cancels queued start
-   jobs (`systemctl --no-block --job-mode=replace-irreversibly stop`), sends
-   `systemctl kill --kill-who=all --signal=SIGKILL ko-vm-keine.service`, and
-   explicitly deletes `macvtap-keine` via `ip link del dev macvtap-keine`
-   (distinguishing genuine device absence from real netlink/deletion errors and
-   failing closed on any query/deletion error or remaining interface).
+   variants) anchors the deadline clock at script start, immediately writes the
+   root-only `0600` runtime sentinel `/run/ko-panic-host.lockdown` and runtime
+   mask symlink `/run/systemd/system/ko-vm-keine.service -> /dev/null`, loads
+   `nft` drop rules, and cuts `macvtap-keine` via `ip link del dev macvtap-keine`
+   before running bounded (`timeout 5s`) `systemctl` manager calls
+   (`mask --runtime`, `is-enabled` mask verification,
+   `--no-block --job-mode=replace-irreversibly stop`, and
+   `kill --kill-who=all --signal=SIGKILL`), followed by a post-kill
+   `macvtap-keine` verification check (distinguishing genuine device absence
+   from real netlink/deletion errors and failing closed on any error).
 9. **Bootstrap secret hygiene**:
    Zero RKE2 join tokens in QEMU argv, `/proc/cmdline`, Nix store, or
    `sauyon`-readable ISOs. `keine` boots strictly from `keine.qcow2`, and the

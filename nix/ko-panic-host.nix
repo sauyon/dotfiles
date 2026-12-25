@@ -1,4 +1,4 @@
-{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", lockdownFile ? "/run/ko-panic-host.lockdown", ... }:
+{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", lockdownFile ? "/run/ko-panic-host.lockdown", runtimeSystemdDir ? "/run/systemd/system", cmdTimeoutSeconds ? 5, ... }:
 
 let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
@@ -6,51 +6,55 @@ let
   common = ''
     set -uo pipefail
     rc=0
+    cut_macvtap() {
+      local show_err show_rc=0 del_err del_rc=0 verify_err verify_rc=0
+      show_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1) || show_rc=$?
+      if [ "$show_rc" -eq 0 ]; then
+        del_err=$(${pkgs.iproute2}/bin/ip link del dev macvtap-keine 2>&1) || del_rc=$?
+        if [ "$del_rc" -ne 0 ]; then
+          case "$del_err" in
+            *"does not exist"*|*"Cannot find device"*) ;;
+            *) rc=1 ;;
+          esac
+        fi
+        verify_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1) || verify_rc=$?
+        if [ "$verify_rc" -eq 0 ]; then
+          rc=1
+        else
+          case "$verify_err" in
+            *"does not exist"*|*"Cannot find device"*) ;;
+            *) rc=1 ;;
+          esac
+        fi
+      else
+        case "$show_err" in
+          *"does not exist"*|*"Cannot find device"*) ;;
+          *) rc=1 ;;
+        esac
+      fi
+    }
     ${pkgs.coreutils}/bin/install -m 0600 /dev/null ${lockdownFile} || rc=1
+    ${pkgs.coreutils}/bin/mkdir -p ${runtimeSystemdDir} || rc=1
+    ${pkgs.coreutils}/bin/ln -sfn /dev/null ${runtimeSystemdDir}/ko-vm-keine.service || rc=1
     ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
-    ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
-    mask_state=$(${pkgs.systemd}/bin/systemctl --no-ask-password is-enabled ko-vm-keine.service 2>/dev/null || true)
+    cut_macvtap
+    ${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
+    mask_state=$(${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password is-enabled ko-vm-keine.service 2>/dev/null || true)
     case "$mask_state" in
       masked | masked-runtime) ;;
       *) rc=1 ;;
     esac
-    ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service || rc=1
-    kill_err=$(${pkgs.systemd}/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service 2>&1)
-    kill_rc=$?
+    ${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service || rc=1
+    kill_rc=0
+    kill_err=$(${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service 2>&1) || kill_rc=$?
     if [ "$kill_rc" -ne 0 ]; then
       case "$kill_err" in
         *"not active"*|*"not loaded"*|*"not running"*|*"No such process"*) ;;
         *) rc=1 ;;
       esac
     fi
-    show_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1)
-    show_rc=$?
-    if [ "$show_rc" -eq 0 ]; then
-      del_err=$(${pkgs.iproute2}/bin/ip link del dev macvtap-keine 2>&1)
-      del_rc=$?
-      if [ "$del_rc" -ne 0 ]; then
-        case "$del_err" in
-          *"does not exist"*|*"Cannot find device"*) ;;
-          *) rc=1 ;;
-        esac
-      fi
-      verify_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1)
-      verify_rc=$?
-      if [ "$verify_rc" -eq 0 ]; then
-        rc=1
-      else
-        case "$verify_err" in
-          *"does not exist"*|*"Cannot find device"*) ;;
-          *) rc=1 ;;
-        esac
-      fi
-    else
-      case "$show_err" in
-        *"does not exist"*|*"Cannot find device"*) ;;
-        *) rc=1 ;;
-      esac
-    fi
-    ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
+    cut_macvtap
+    ${pkgs.coreutils}/bin/timeout ${toString cmdTimeoutSeconds} ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
   '';
   poweroffAction = ''
     ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target || rc=1
@@ -66,8 +70,8 @@ let
     exit "$rc"
   '';
   deadlineScriptText = ''
-    ${common}
     deadline=$((SECONDS + ${toString deadlineSeconds}))
+    ${common}
     while [ "$SECONDS" -lt "$deadline" ]; do
       [ -d ${finishedFile} ] && [ ! -L ${finishedFile} ] && break
       ${pkgs.coreutils}/bin/sleep 1

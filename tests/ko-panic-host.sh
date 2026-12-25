@@ -145,11 +145,27 @@ case "$name" in
     [ "$1" = '-m' ] && [ "$2" = '0600' ] && [ "$3" = '/dev/null' ] && [ "$#" -eq 4 ] || exit 1
     /usr/bin/install "$@"
     ;;
+  mkdir)
+    [ "$1" = '-p' ] && [ "$#" -eq 2 ] || exit 1
+    /usr/bin/mkdir "$@"
+    ;;
+  ln)
+    [ "$1" = '-sfn' ] && [ "$2" = '/dev/null' ] && [ "$#" -eq 3 ] || exit 1
+    /usr/bin/ln "$@"
+    ;;
+  timeout)
+    [ "$#" -ge 2 ] || exit 1
+    exec /usr/bin/timeout "$@"
+    ;;
   loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
   nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
   systemctl)
     case "$*" in
-      '--no-ask-password mask --runtime ko-vm-keine.service') ;;
+      '--no-ask-password mask --runtime ko-vm-keine.service')
+        if [ -n "${STUB_MASK_SLEEP:-}" ]; then
+          /usr/bin/sleep "$STUB_MASK_SLEEP"
+        fi
+        ;;
       '--no-ask-password is-enabled ko-vm-keine.service')
         mstate="${STUB_MASK_STATE:-masked-runtime}"
         printf '%s\n' "$mstate"
@@ -208,11 +224,11 @@ SH
 chmod +x "$TMP/generated-stub"
 for cmd in loginctl systemctl; do ln -s "$TMP/generated-stub" "$TMP/systemd/bin/$cmd"; done
 ln -s "$TMP/generated-stub" "$TMP/nftables/bin/nft"
-for cmd in sleep install; do ln -s "$TMP/generated-stub" "$TMP/coreutils/bin/$cmd"; done
+for cmd in sleep install mkdir ln timeout; do ln -s "$TMP/generated-stub" "$TMP/coreutils/bin/$cmd"; done
 ln -s "$TMP/generated-stub" "$TMP/iproute2/bin/ip"
 export STUB_GENERATED_LOG="$TMP/generated-events.log"
 : > "$STUB_GENERATED_LOG"
-for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep" "$TMP/coreutils/bin/install" "$TMP/iproute2/bin/ip"; do
+for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep" "$TMP/coreutils/bin/install" "$TMP/coreutils/bin/mkdir" "$TMP/coreutils/bin/ln" "$TMP/coreutils/bin/timeout" "$TMP/iproute2/bin/ip"; do
   printf '  generated-script guard: %s\n' "$cmd"
   if "$cmd" >/dev/null 2>&1; then
     printf 'FAIL: generated-script stub %s succeeded by default\n' "$cmd" >&2
@@ -221,7 +237,7 @@ for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin
 done
 
 eval_script() {
-  local attr="$1"
+  local attr="$1" deadline_s="${2:-1}" cmd_timeout_s="${3:-5}"
   nix eval --raw --impure --expr "
     let
       pkgs = {
@@ -233,7 +249,14 @@ eval_script() {
         writeShellScript = name: text: text;
         linkFarm = name: entries: null;
       };
-      panic = import $MODULE { inherit pkgs; deadlineSeconds = 1; finishedFile = \"$TMP/ko-panic-host-finished\"; lockdownFile = \"$TMP/ko-panic-host.lockdown\"; };
+      panic = import $MODULE {
+        inherit pkgs;
+        deadlineSeconds = ${deadline_s};
+        cmdTimeoutSeconds = ${cmd_timeout_s};
+        finishedFile = \"$TMP/ko-panic-host-finished\";
+        lockdownFile = \"$TMP/ko-panic-host.lockdown\";
+        runtimeSystemdDir = \"$TMP/run-systemd-system\";
+      };
     in panic.$attr
   "
 }
@@ -281,6 +304,19 @@ for attr in poweroffScriptText noPoweroffScriptText deadlineScriptText noPowerof
   fi
   first_event="$(head -n1 "$STUB_GENERATED_LOG")"
   assert_contains "$attr creates lockdown sentinel first" "$first_event" "install -m 0600 /dev/null $TMP/ko-panic-host.lockdown"
+  if [ -L "$TMP/run-systemd-system/ko-vm-keine.service" ] \
+    && [ "$(readlink "$TMP/run-systemd-system/ko-vm-keine.service")" = "/dev/null" ]; then
+    ok "$attr guarantees /run/systemd/system/ko-vm-keine.service -> /dev/null symlink directly"
+  else
+    fail "$attr did not create /run/systemd/system/ko-vm-keine.service -> /dev/null symlink"
+  fi
+  macvtap_del_line=$(grep -n '^ip link del dev macvtap-keine$' "$STUB_GENERATED_LOG" | head -n1 | cut -d: -f1)
+  mask_line=$(grep -n 'systemctl --no-ask-password mask --runtime ko-vm-keine.service' "$STUB_GENERATED_LOG" | head -n1 | cut -d: -f1)
+  if [ -n "$macvtap_del_line" ] && [ -n "$mask_line" ] && [ "$macvtap_del_line" -lt "$mask_line" ]; then
+    ok "$attr cuts macvtap-keine before calling systemctl"
+  else
+    fail "$attr did not cut macvtap-keine before systemctl (del=$macvtap_del_line mask=$mask_line)"
+  fi
   assert_contains "$attr runtime-masks ko-vm-keine.service" "$events" 'systemctl --no-ask-password mask --runtime ko-vm-keine.service'
   assert_contains "$attr verifies effective mask state of ko-vm-keine.service" "$events" 'systemctl --no-ask-password is-enabled ko-vm-keine.service'
   assert_contains "$attr cancels queued start jobs for ko-vm-keine.service" "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service'
@@ -360,6 +396,48 @@ STUB_GENERATED_ALLOW=1 "$TMP/deadlineScriptText"
 assert_contains 'stalled/missing user service still reaches poweroff.target at the deadline' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
 elapsed=$((SECONDS - start))
 if [ "$elapsed" -ge 1 ]; then ok 'missing completion marker cannot stall the fixed deadline'; else fail 'deadline fired before its fixed delay'; fi
+
+# Delayed-setup deadline anchoring test: with deadlineSeconds=3 and a 2s delay
+# in `systemctl mask`, the deadline MUST remain anchored at script start
+# (total runtime >= 3s and <= 4s, never 2s + 3s = 5s).
+printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 3 5)" > "$TMP/deadline3ScriptText"
+chmod +x "$TMP/deadline3ScriptText"
+: > "$STUB_GENERATED_LOG"
+start=$SECONDS
+STUB_GENERATED_ALLOW=1 STUB_MASK_SLEEP=2 "$TMP/deadline3ScriptText"
+elapsed=$((SECONDS - start))
+assert_contains 'delayed setup still reaches poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
+if [ "$elapsed" -ge 3 ] && [ "$elapsed" -le 4 ]; then
+  ok "delayed setup stays anchored to script-start deadline (elapsed=${elapsed}s in [3,4])"
+else
+  fail "delayed setup drifted outside anchored deadline bounds (elapsed=${elapsed}s, want [3,4])"
+fi
+
+# Wedged-systemctl timeout test: with cmdTimeoutSeconds=1 and a 10s hang in
+# `systemctl mask`, `timeout` MUST cut it off cleanly, preserve the direct
+# /run/systemd/system mask symlink, set rc=1, and still reach poweroff.target
+# well within the deadline budget!
+printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 3 1)" > "$TMP/deadlineWedgedScriptText"
+chmod +x "$TMP/deadlineWedgedScriptText"
+: > "$STUB_GENERATED_LOG"
+rm -f -- "$TMP/run-systemd-system/ko-vm-keine.service"
+start=$SECONDS
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_MASK_SLEEP=10 "$TMP/deadlineWedgedScriptText" || rc=$?
+elapsed=$((SECONDS - start))
+assert_eq 'wedged systemctl mask fails closed with rc=1' "$rc" '1'
+assert_contains 'wedged systemctl mask still reaches poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
+if [ -L "$TMP/run-systemd-system/ko-vm-keine.service" ] \
+  && [ "$(readlink "$TMP/run-systemd-system/ko-vm-keine.service")" = "/dev/null" ]; then
+  ok 'wedged systemctl mask still leaves direct /run/systemd/system/ko-vm-keine.service -> /dev/null mask'
+else
+  fail 'wedged systemctl mask lost runtime mask symlink'
+fi
+if [ "$elapsed" -ge 3 ] && [ "$elapsed" -le 4 ]; then
+  ok "wedged systemctl stays bounded inside anchored deadline (elapsed=${elapsed}s in [3,4])"
+else
+  fail "wedged systemctl exceeded bounded deadline (elapsed=${elapsed}s, want [3,4])"
+fi
 
 : > "$STUB_GENERATED_LOG"
 PATH="" STUB_GENERATED_ALLOW=1 /bin/bash "$TMP/deadlineScriptText" > "$TMP/empty-path.out" 2>&1

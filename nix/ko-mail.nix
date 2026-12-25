@@ -21,7 +21,7 @@ pkgs.buildGoModule {
   '';
   modRoot = "mail-gateway";
 
-  vendorHash = "sha256-MckvuVBOn5VGBZBKF+QvwSupR3HCLxpYW6FJvRlx+K0=";
+  vendorHash = "sha256-jfe0uZMWh8MJ7rF15pRCyDJIIZPavIgGkXP5rJADA98=";
 
   subPackages = [ "cmd/ko-mail" ];
 

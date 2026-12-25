@@ -15,7 +15,7 @@ pkgs.buildGoModule {
   # module tree (and not the rest of kube) enters the build input closure.
   src = "${kube}/images/secguard";
 
-  vendorHash = "sha256-LEzsvQR2CcGb3VlVExR9yxI/tFtSqtE3Ybj5tjxzSjw=";
+  vendorHash = "sha256-q9w3/7PTWz3BdrMcuwIDphdctokpmUCyq+NpOwXrMko=";
 
   subPackages = [ "cmd/ko-auth" ];
 
@@ -48,7 +48,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace; do
+    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
       case "$help_out" in
         *"$tok"*) ;;
         *)

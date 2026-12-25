@@ -86,11 +86,6 @@ let
   # it only defines the package; this gates who installs it.
   isCursorHost = hostname == "utsuho";
 
-  # Local Mumble voice server (Murmur; pkgs.murmur): fujiwara only.
-  # Keeps the package, ini file, and systemd user unit under one gate;
-  # tests/mumble-server.sh pins this host scoping and unit/config wiring.
-  isMumbleHost = hostname == "fujiwara";
-
   # The body of every programs.zen-browser.profiles entry (see the profiles
   # attrset merge down in the zen block for why there is more than one).
   zenSharedProfile = {
@@ -3511,95 +3506,6 @@ in
     };
   };
 
-  # ── Mumble server (Murmur) ──────────────────────────────────────────────────
-  # Local/LAN voice server on fujiwara. Murmur auto-generates its self-signed
-  # TLS cert inside the SQLite database on first boot; `bonjour=false` because
-  # avahi-daemon is not active on fujiwara; empty `logfile=` sends logs to
-  # stderr -> journald (run `journalctl --user -u mumble-server` if the
-  # generated SuperUser password is ever needed).
-  #
-  # Bind address (`host=...`) is intentionally omitted from this base ini and
-  # injected at service start from the current global IPv4 of `wlp192s0` so
-  # Murmur listens only on the Wi-Fi LAN (never wildcard 0.0.0.0/:: and never
-  # WireGuard) without hardcoding a DHCP lease.
-  xdg.configFile."mumble-server/mumble-server.ini" = lib.mkIf isMumbleHost {
-    text = ''
-      ; Bind address (host=) is injected at runtime by the mumble-server
-      ; systemd wrapper from the current global IPv4 address of wlp192s0.
-      ; Leaving it out here avoids hardcoding a DHCP IP while preventing any
-      ; wildcard (0.0.0.0 / ::) or WireGuard bind.
-      database=${config.xdg.dataHome}/mumble-server/mumble-server.sqlite
-      port=64738
-      serverpassword=
-      bandwidth=558000
-      users=50
-      welcometext="Welcome to fujiwara Mumble."
-      logfile=
-      bonjour=false
-      allowping=true
-    '';
-  };
-
-  systemd.user.services.mumble-server = lib.mkIf isMumbleHost (
-    let
-      mumbleServerStart = pkgs.writeShellApplication {
-        name = "mumble-server-start";
-        runtimeInputs = [
-          pkgs.iproute2
-          pkgs.gawk
-          pkgs.coreutils
-        ];
-        text = ''
-          iface="wlp192s0"
-          base_ini="${config.xdg.configHome}/mumble-server/mumble-server.ini"
-          runtime_dir="''${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}"
-          runtime_ini="''${runtime_dir}/mumble-server.ini"
-
-          if ! addr_out="$(ip -4 -o addr show dev "$iface" scope global 2>&1)"; then
-            printf 'mumble-server: failed to query IPv4 address on %s: %s\n' "$iface" "$addr_out" >&2
-            exit 1
-          fi
-
-          wifi_ip="$(awk '{ split($4, a, "/"); print a[1]; exit }' <<<"$addr_out")"
-          if [[ -z "$wifi_ip" || "$wifi_ip" == "0.0.0.0" || ! "$wifi_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-            printf 'mumble-server: no global IPv4 address on %s; refusing to bind wildcard\n' "$iface" >&2
-            exit 1
-          fi
-
-          tmp_ini="$(mktemp "''${runtime_dir}/mumble-server.ini.XXXXXX")"
-          trap 'rm -f "$tmp_ini"' EXIT
-          {
-            cat "$base_ini"
-            printf '\nhost=%s\n' "$wifi_ip"
-          } > "$tmp_ini"
-          mv -f "$tmp_ini" "$runtime_ini"
-          trap - EXIT
-
-          exec ${lib.getExe pkgs.murmur} -fg -ini "$runtime_ini"
-        '';
-      };
-    in
-    {
-      Unit = {
-        Description = "Mumble voice server (Murmur)";
-        After = [ "network-online.target" ];
-        Wants = [ "network-online.target" ];
-        X-Restart-Triggers = [
-          config.xdg.configFile."mumble-server/mumble-server.ini".source
-        ];
-      };
-      Service = {
-        Type = "simple";
-        ExecStartPre = "${pkgs.coreutils}/bin/mkdir -p ${config.xdg.dataHome}/mumble-server";
-        ExecStart = lib.getExe mumbleServerStart;
-        ExecReload = "${pkgs.coreutils}/bin/kill -USR1 $MAINPID";
-        Restart = "on-failure";
-        RestartSec = 5;
-      };
-      Install.WantedBy = [ "default.target" ];
-    }
-  );
-
   home.packages = [
     # Unpinned: the fork's focus-steal fixes are not in v0.9.1, but upstream
     # #1621 closed COMPLETED and the pin no longer builds under zig 0.16.
@@ -3849,7 +3755,6 @@ in
   # package list.
   ++ private.waypipe.packages
   ++ lib.optional isCursorHost pkgs.cursor-agent-cli
-  ++ lib.optional isMumbleHost pkgs.murmur
   ++ lib.optionals isGascityHost [
     gascity-pkg
     pkgs.beads

@@ -233,6 +233,39 @@ if [ -e /proc/sys/net/ipv4/conf/all/arp_ignore ]; then
   sudo sysctl -q -p /etc/sysctl.d/90-arp-flux.conf
 fi
 
+# ── fujiwara host tuning: VM watermarks, zswap-off, /tmp aging, cluster cleanup ─
+# Kept under hosts/fujiwara/ rather than etc/ because these settings are specific
+# to fujiwara's 125 GiB unified RAM + 62.5 GiB zram0 + RAM-backed tmpfs /tmp
+# layout and retired RKE2 node state.
+case "$host" in
+fujiwara)
+  sudo install -Dvm644 hosts/fujiwara/etc/sysctl.d/90-vm-tuning.conf \
+    /etc/sysctl.d/90-vm-tuning.conf
+  sudo rm -f /etc/sysctl.d/70-zram-swappiness.conf
+  if [ -e /proc/sys/vm/swappiness ]; then
+    sudo sysctl -q -p /etc/sysctl.d/90-vm-tuning.conf
+  fi
+
+  sudo install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/tmp.conf \
+    /etc/tmpfiles.d/tmp.conf
+  sudo install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/90-disable-zswap.conf \
+    /etc/tmpfiles.d/90-disable-zswap.conf
+  if [ -e /sys/module/zswap/parameters/enabled ]; then
+    sudo systemd-tmpfiles --create /etc/tmpfiles.d/90-disable-zswap.conf
+  fi
+
+  # Persists zswap.enabled=0 into the Arch UKI on the next mkinitcpio run;
+  # 90-disable-zswap.conf enforces it at every boot immediately without needing
+  # to rebuild the signed UKI during deploy.
+  sudo install -Dvm644 hosts/fujiwara/etc/cmdline.d/zswap.conf \
+    /etc/cmdline.d/zswap.conf
+
+  # Remove the retired RKE2 cluster reserve drop-in (CPUQuota=2600%,
+  # MemoryMin=16G); the systemctl daemon-reload below applies the removal.
+  sudo rm -f /etc/systemd/system/user.slice.d/60-workstation-reserve.conf
+  ;;
+esac
+
 # Reload NetworkManager.conf drop-ins (etc/NetworkManager/conf.d/*) without
 # restarting the daemon or dropping active links.
 if systemctl is-active --quiet NetworkManager.service; then

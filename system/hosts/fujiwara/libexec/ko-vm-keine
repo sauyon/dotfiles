@@ -1,0 +1,498 @@
+#!/usr/bin/bash
+# Hardened launcher and lifecycle helper for the fujiwara Clearlake NixOS
+# worker VM `keine` (ko-vm-keine.service, docs/fujiwara-vm-keine.md).
+#
+# Installed to /usr/local/libexec/ko-vm-keine (0755 root:root) by system/deploy
+# on fujiwara ONLY. Never executes anything under /home/sauyon.
+#
+# Privilege model (why setpriv + pre-opened FDs instead of QEMU -run-with):
+#   In QEMU 11 (system/vl.c + system/qemu-seccomp.c), `parse_sandbox` installs
+#   the seccomp filter in `qemu_process_early_options()` BEFORE `os_setup_post()`
+#   calls `change_process_uid()` for `-run-with user=qemu`. Because
+#   `elevateprivileges=deny` blocks setuid/setgid/setgroups, combining
+#   `-sandbox on,...,elevateprivileges=deny` with `-run-with user=qemu` aborts
+#   QEMU at startup (and also runs QEMU's CLI/qcow2/OVMF parsers as UID 0).
+#   Instead, this root pre-flight opens and fstat-validates:
+#     FD 3 -> /dev/tap<ifindex>               (macvtap-keine on enp191s0)
+#     FD 4 -> /var/lib/machines/keine/keine.qcow2   (fdset 1, root:root 0600)
+#     FD 5 -> /var/lib/machines/keine/OVMF_VARS.fd  (fdset 2, root:root 0600)
+#     FD 6 -> /var/lib/machines/keine/console.sock  (bound+listening, 0600)
+#   and drops privileges BEFORE exec'ing QEMU via `/usr/bin/setpriv
+#   --reuid=qemu --regid=qemu --groups=kvm --inh-caps=-all --ambient-caps=-all
+#   --bounding-set=-all --no-new-privs`. QEMU therefore NEVER runs as root,
+#   enforces full `-sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,
+#   resourcecontrol=deny`, and cannot even traverse 0700 /var/lib/machines/keine.
+#
+# Every helper function takes explicit path/binary arguments so
+# tests/fujiwara-vm-keine.sh can source this file and drive every check against
+# isolated temp fixtures without adding any env-var overrides to production.
+
+set -euo pipefail
+
+KO_VM_QEMU_ARGV=()
+
+ko_vm_die() {
+  printf 'ko-vm-keine: ERROR: %s\n' "$*" >&2
+  return 1
+}
+
+# ko_vm_check_network <sysfs_net_dir> <parent_iface> <home_gw> <ip_bin>
+# Away-from-home & wired-LAN guard: refuses to start unless enp191s0 exists, is
+# non-wireless, has carrier=1 and operstate=up, holds a global IPv4 address in
+# 10.0.0.0/16, and has the default IPv4 route via 10.0.0.1 on enp191s0.
+ko_vm_check_network() {
+  local sysfs_net_dir=$1 parent_iface=$2 home_gw=$3 ip_bin=$4
+  local iface_dir="$sysfs_net_dir/$parent_iface"
+  local carrier="" operstate="" addr_out="" route_out=""
+
+  if [ "$parent_iface" != "enp191s0" ]; then
+    ko_vm_die "refusing non-enp191s0 parent interface: $parent_iface" || return 1
+  fi
+  if [ ! -d "$iface_dir" ]; then
+    ko_vm_die "wired interface $parent_iface is absent under $sysfs_net_dir" || return 1
+  fi
+  if [ -e "$iface_dir/wireless" ] || [ -L "$iface_dir/wireless" ] \
+     || [ -e "$iface_dir/phy80211" ] || [ -L "$iface_dir/phy80211" ]; then
+    ko_vm_die "refusing wireless interface $parent_iface" || return 1
+  fi
+
+  if ! IFS= read -r carrier < "$iface_dir/carrier" 2>/dev/null || [ "$carrier" != "1" ]; then
+    ko_vm_die "$parent_iface carrier is not up (carrier=${carrier:-<unreadable>})" || return 1
+  fi
+  if ! IFS= read -r operstate < "$iface_dir/operstate" 2>/dev/null || [ "$operstate" != "up" ]; then
+    ko_vm_die "$parent_iface operstate is not up (operstate=${operstate:-<unreadable>})" || return 1
+  fi
+
+  if ! addr_out=$("$ip_bin" -4 -o addr show dev "$parent_iface" scope global 2>/dev/null); then
+    ko_vm_die "failed to query IPv4 addresses on $parent_iface" || return 1
+  fi
+  local has_home_ip=0 line cidr
+  local -a tokens=()
+  local i
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    cidr=""
+    read -r -a tokens <<<"$line"
+    for (( i = 0; i < ${#tokens[@]} - 1; i++ )); do
+      if [ "${tokens[i]}" = "inet" ]; then
+        cidr=${tokens[i + 1]}
+        break
+      fi
+    done
+    if [[ "$cidr" =~ ^10\.0\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/16$ ]]; then
+      has_home_ip=1
+      break
+    fi
+  done <<<"$addr_out"
+  if [ "$has_home_ip" -ne 1 ]; then
+    ko_vm_die "$parent_iface does not have a global IPv4 address in home LAN 10.0.0.0/16" || return 1
+  fi
+
+  if ! route_out=$("$ip_bin" -4 route show default 2>/dev/null); then
+    ko_vm_die "failed to query IPv4 default routes" || return 1
+  fi
+  local has_home_gw=0 gw dev
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    gw=""
+    dev=""
+    read -r -a tokens <<<"$line"
+    if [ "${tokens[0]-}" = "default" ]; then
+      for (( i = 1; i < ${#tokens[@]} - 1; i++ )); do
+        if [ "${tokens[i]}" = "via" ]; then
+          gw=${tokens[i + 1]}
+        elif [ "${tokens[i]}" = "dev" ]; then
+          dev=${tokens[i + 1]}
+        fi
+      done
+    fi
+    if [ "$gw" = "$home_gw" ] && [ "$dev" = "$parent_iface" ]; then
+      has_home_gw=1
+      break
+    fi
+  done <<<"$route_out"
+  if [ "$has_home_gw" -ne 1 ]; then
+    ko_vm_die "no IPv4 default route via $home_gw on $parent_iface (away from home LAN)" || return 1
+  fi
+}
+
+# ko_vm_check_user <vm_user> <kvm_group> <id_bin>
+# Verifies dedicated unprivileged VM user exists, is non-root, and belongs ONLY
+# to its primary group and supplemental group kvm.
+ko_vm_check_user() {
+  local vm_user=$1 kvm_group=$2 id_bin=$3
+  local uid="" groups="" g has_kvm=0
+
+  if ! uid=$("$id_bin" -u -- "$vm_user" 2>/dev/null) || ! [[ "$uid" =~ ^[1-9][0-9]*$ ]]; then
+    ko_vm_die "unprivileged VM user '$vm_user' is missing or has invalid uid (${uid:-<none>})" || return 1
+  fi
+  if ! groups=$("$id_bin" -nG -- "$vm_user" 2>/dev/null) || [ -z "$groups" ]; then
+    ko_vm_die "failed to read groups for VM user '$vm_user'" || return 1
+  fi
+  for g in $groups; do
+    if [ "$g" = "$kvm_group" ]; then
+      has_kvm=1
+    elif [ "$g" != "$vm_user" ]; then
+      ko_vm_die "VM user '$vm_user' has unexpected extra group '$g' (allowed: $vm_user, $kvm_group)" || return 1
+    fi
+  done
+  if [ "$has_kvm" -ne 1 ]; then
+    ko_vm_die "VM user '$vm_user' is not a member of '$kvm_group'" || return 1
+  fi
+}
+
+# ko_vm_check_storage <vm_dir> <disk_image> <ovmf_code> <ovmf_vars_tmpl>
+#                     <ovmf_vars> <stat_bin> <lsattr_bin> <install_bin>
+#                     <expected_uid> <expected_gid>
+# Verifies root-only 0700 NOCOW storage dir, 0600 disk image, root-owned OVMF
+# firmware code, and initializes 0600 OVMF_VARS.fd from template on first start.
+ko_vm_check_storage() {
+  local vm_dir=$1 disk_image=$2 ovmf_code=$3 ovmf_vars_tmpl=$4 ovmf_vars=$5
+  local stat_bin=$6 lsattr_bin=$7 install_bin=$8 expected_uid=$9 expected_gid=${10}
+  local owner_mode="" want_dir="${expected_uid}:${expected_gid} 700"
+  local want_file="${expected_uid}:${expected_gid} 600"
+  local fstype="" attrs="" code_uid=""
+
+  if [ ! -d "$vm_dir" ] || [ -L "$vm_dir" ]; then
+    ko_vm_die "VM directory missing or is a symlink: $vm_dir" || return 1
+  fi
+  owner_mode=$("$stat_bin" -c '%u:%g %a' -- "$vm_dir" 2>/dev/null || true)
+  if [ "$owner_mode" != "$want_dir" ]; then
+    ko_vm_die "$vm_dir must be $want_dir (got: ${owner_mode:-<unreadable>})" || return 1
+  fi
+
+  fstype=$("$stat_bin" -f -c '%T' -- "$vm_dir" 2>/dev/null || true)
+  if [ "$fstype" = "btrfs" ]; then
+    local lsattr_line=""
+    lsattr_line=$("$lsattr_bin" -d -- "$vm_dir" 2>/dev/null || true)
+    attrs=${lsattr_line%%[[:space:]]*}
+    if [[ "$attrs" != *C* ]]; then
+      ko_vm_die "$vm_dir is on Btrfs without NOCOW (+C) attribute (attrs=${attrs:-<none>})" || return 1
+    fi
+  fi
+
+  if [ ! -f "$disk_image" ] || [ -L "$disk_image" ]; then
+    ko_vm_die "VM disk image missing or is a symlink: $disk_image" || return 1
+  fi
+  owner_mode=$("$stat_bin" -c '%u:%g %a' -- "$disk_image" 2>/dev/null || true)
+  if [ "$owner_mode" != "$want_file" ]; then
+    ko_vm_die "$disk_image must be $want_file (got: ${owner_mode:-<unreadable>})" || return 1
+  fi
+
+  if [ ! -f "$ovmf_code" ] || [ ! -r "$ovmf_code" ]; then
+    ko_vm_die "OVMF firmware code image missing or unreadable: $ovmf_code" || return 1
+  fi
+  code_uid=$("$stat_bin" -Lc '%u' -- "$ovmf_code" 2>/dev/null || true)
+  if [ "$code_uid" != "$expected_uid" ]; then
+    ko_vm_die "OVMF firmware code must be owned by uid $expected_uid (got: ${code_uid:-<none>})" || return 1
+  fi
+
+  if [ ! -e "$ovmf_vars" ] && [ ! -L "$ovmf_vars" ]; then
+    if [ ! -f "$ovmf_vars_tmpl" ] || [ ! -r "$ovmf_vars_tmpl" ]; then
+      ko_vm_die "OVMF_VARS template missing or unreadable: $ovmf_vars_tmpl" || return 1
+    fi
+    local tmpl_uid=""
+    tmpl_uid=$("$stat_bin" -Lc '%u' -- "$ovmf_vars_tmpl" 2>/dev/null || true)
+    if [ "$tmpl_uid" != "$expected_uid" ]; then
+      ko_vm_die "OVMF_VARS template must be owned by uid $expected_uid (got: ${tmpl_uid:-<none>})" || return 1
+    fi
+    if [ "$expected_uid" = "0" ] && [ "$expected_gid" = "0" ]; then
+      "$install_bin" -m 0600 -o root -g root -- "$ovmf_vars_tmpl" "$ovmf_vars" || return 1
+    else
+      "$install_bin" -m 0600 -- "$ovmf_vars_tmpl" "$ovmf_vars" || return 1
+    fi
+  fi
+
+  if [ ! -f "$ovmf_vars" ] || [ -L "$ovmf_vars" ]; then
+    ko_vm_die "OVMF_VARS.fd missing or is a symlink: $ovmf_vars" || return 1
+  fi
+  owner_mode=$("$stat_bin" -c '%u:%g %a' -- "$ovmf_vars" 2>/dev/null || true)
+  if [ "$owner_mode" != "$want_file" ]; then
+    ko_vm_die "$ovmf_vars must be $want_file (got: ${owner_mode:-<unreadable>})" || return 1
+  fi
+}
+
+# ko_vm_setup_macvtap <parent_iface> <macvtap_iface> <vm_mac>
+#                     <sysfs_net_dir> <dev_dir> <ip_bin>
+# Idempotently creates bridge-mode macvtap over enp191s0 with the pinned MAC
+# and prints the resulting /dev/tap<ifindex> path.
+ko_vm_setup_macvtap() {
+  local parent_iface=$1 macvtap_iface=$2 vm_mac=$3
+  local sysfs_net_dir=$4 dev_dir=$5 ip_bin=$6
+  local ifindex="" tap_dev="" i
+
+  if [ "$parent_iface" != "enp191s0" ]; then
+    ko_vm_die "refusing macvtap over non-enp191s0 interface: $parent_iface" || return 1
+  fi
+
+  if "$ip_bin" link show dev "$macvtap_iface" >/dev/null 2>&1; then
+    "$ip_bin" link del dev "$macvtap_iface" || return 1
+  fi
+  "$ip_bin" link add link "$parent_iface" name "$macvtap_iface" address "$vm_mac" type macvtap mode bridge || return 1
+  "$ip_bin" link set dev "$macvtap_iface" up || return 1
+
+  if ! IFS= read -r ifindex < "$sysfs_net_dir/$macvtap_iface/ifindex" 2>/dev/null \
+     || ! [[ "$ifindex" =~ ^[1-9][0-9]*$ ]]; then
+    ko_vm_die "failed to read numeric ifindex for $macvtap_iface" || return 1
+  fi
+
+  tap_dev="$dev_dir/tap${ifindex}"
+  for (( i = 0; i < 40; i++ )); do
+    [ -e "$tap_dev" ] && break
+    sleep 0.05
+  done
+  if [ ! -e "$tap_dev" ]; then
+    ko_vm_die "macvtap device node did not appear: $tap_dev" || return 1
+  fi
+
+  printf '%s\n' "$tap_dev"
+}
+
+# ko_vm_cleanup <macvtap_iface> <console_sock> <ip_bin>
+# Idempotently deletes macvtap-keine and any stale Unix socket console.sock.
+ko_vm_cleanup() {
+  local macvtap_iface=$1 console_sock=$2 ip_bin=$3
+
+  if "$ip_bin" link show dev "$macvtap_iface" >/dev/null 2>&1; then
+    "$ip_bin" link del dev "$macvtap_iface" || true
+  fi
+  if [ -S "$console_sock" ] && [ ! -L "$console_sock" ]; then
+    rm -f -- "$console_sock" || true
+  fi
+}
+
+# ko_vm_build_qemu_argv <qemu_bin> <ovmf_code> <vm_mac> <vcpus> <mem>
+# Populates KO_VM_QEMU_ARGV with the strictly isolated headless QEMU 11
+# invocation: Q35 + KVM + OVMF + virtio-blk + virtio-net(macvtap fd=3) +
+# virtio-rng + local Unix serial console (fd=6) + full seccomp sandbox.
+# Zero virtiofs, 9p, USB, TPM, PCI/GPU passthrough, QGA, VNC, SPICE, QMP, or
+# SLIRP user networking.
+ko_vm_build_qemu_argv() {
+  local qemu_bin=$1 ovmf_code=$2 vm_mac=$3 vcpus=$4 mem=$5
+
+  KO_VM_QEMU_ARGV=(
+    "$qemu_bin"
+    -name "keine,process=qemu-keine"
+    -no-user-config
+    -nodefaults
+    -display none
+    -vga none
+    -enable-kvm
+    -machine "q35,accel=kvm,pflash0=ovmf-code,pflash1=ovmf-vars"
+    -cpu host
+    -smp "$vcpus"
+    -m "$mem"
+    -sandbox "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
+    -blockdev "driver=file,node-name=ovmf-code-file,filename=${ovmf_code},read-only=on"
+    -blockdev "driver=raw,node-name=ovmf-code,file=ovmf-code-file,read-only=on"
+    -add-fd "set=2,fd=5"
+    -blockdev "driver=file,node-name=ovmf-vars-file,filename=/dev/fdset/2,auto-read-only=off,read-only=off,cache.direct=off"
+    -blockdev "driver=raw,node-name=ovmf-vars,file=ovmf-vars-file"
+    -add-fd "set=1,fd=4"
+    -blockdev "driver=file,node-name=disk-file,filename=/dev/fdset/1,auto-read-only=off,read-only=off,cache.direct=off"
+    -blockdev "driver=qcow2,node-name=disk0,file=disk-file"
+    -device "virtio-blk-pci,drive=disk0,bootindex=1"
+    -netdev "tap,id=net0,fd=3"
+    -device "virtio-net-pci,netdev=net0,mac=${vm_mac}"
+    -object "rng-random,id=rng0,filename=/dev/urandom"
+    -device "virtio-rng-pci,rng=rng0"
+    -chardev "socket,id=charserial0,fd=6,server=on,wait=off"
+    -serial "chardev:charserial0"
+  )
+}
+
+# ko_vm_launch_with_fds <python_bin> <setpriv_bin> <tap_dev> <disk_image>
+#                       <ovmf_vars> <console_sock> <vm_user> <vm_group>
+#                       <kvm_group> <expected_uid> <expected_gid>
+#                       <require_chr> -- <qemu_argv...>
+# Opens and fstat-verifies all privileged files with O_NOFOLLOW, binds a 0600
+# root-owned listening Unix socket at console_sock, dup2s them onto exact FDs
+# 3..6 (inheritable), and execs setpriv to drop to qemu:qemu (groups=kvm,
+# zero capabilities, no_new_privs) before executing QEMU.
+ko_vm_launch_with_fds() {
+  local python_bin=$1 setpriv_bin=$2 tap_dev=$3 disk_image=$4
+  local ovmf_vars=$5 console_sock=$6 vm_user=$7 vm_group=$8 kvm_group=$9
+  local expected_uid=${10} expected_gid=${11} require_chr=${12}
+  shift 12
+  if [ "${1-}" != "--" ]; then
+    ko_vm_die "ko_vm_launch_with_fds: missing '--' separator" || return 1
+  fi
+  shift
+
+  exec "$python_bin" -I -c '
+import fcntl
+import os
+import socket
+import stat
+import sys
+
+(
+    setpriv_bin,
+    tap_dev,
+    disk_image,
+    ovmf_vars,
+    console_sock,
+    vm_user,
+    vm_group,
+    kvm_group,
+    expected_uid_s,
+    expected_gid_s,
+    require_chr_s,
+) = sys.argv[1:12]
+qemu_argv = sys.argv[12:]
+expected_uid = int(expected_uid_s)
+expected_gid = int(expected_gid_s)
+require_chr = require_chr_s == "1"
+
+os.umask(0o077)
+
+
+def fail(msg):
+    sys.stderr.write(f"ko-vm-keine: ERROR: {msg}\n")
+    sys.exit(1)
+
+
+def open_verified_reg(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        fail(f"{path} is not a regular file")
+    if st.st_uid != expected_uid or st.st_gid != expected_gid:
+        fail(f"{path} owner mismatch ({st.st_uid}:{st.st_gid})")
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        fail(f"{path} mode must be 0600 (got {stat.S_IMODE(st.st_mode):04o})")
+    return fd
+
+
+def open_verified_tap(path):
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if require_chr and not stat.S_ISCHR(st.st_mode):
+        fail(f"{path} is not a character device")
+    if st.st_uid != expected_uid:
+        fail(f"{path} owner uid mismatch ({st.st_uid})")
+    return fd
+
+
+def bind_verified_console(sock_path):
+    parent = os.path.dirname(sock_path)
+    pst = os.lstat(parent)
+    if not stat.S_ISDIR(pst.st_mode):
+        fail(f"{parent} is not a directory")
+    if pst.st_uid != expected_uid or pst.st_gid != expected_gid:
+        fail(f"{parent} owner mismatch ({pst.st_uid}:{pst.st_gid})")
+    if stat.S_IMODE(pst.st_mode) != 0o700:
+        fail(f"{parent} mode must be 0700 (got {stat.S_IMODE(pst.st_mode):04o})")
+    try:
+        sst = os.lstat(sock_path)
+    except FileNotFoundError:
+        sst = None
+    if sst is not None:
+        if not stat.S_ISSOCK(sst.st_mode) or sst.st_uid != expected_uid:
+            fail(f"refusing to unlink non-socket or foreign path: {sock_path}")
+        os.unlink(sock_path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(sock_path)
+    os.chmod(sock_path, 0o600)
+    sock.listen(1)
+    dup_fd = fcntl.fcntl(sock.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
+    sock.close()
+    return dup_fd
+
+
+raw_tap = open_verified_tap(tap_dev)
+raw_disk = open_verified_reg(disk_image)
+raw_ovmf = open_verified_reg(ovmf_vars)
+sock_tmp = bind_verified_console(console_sock)
+
+# Stage all four FDs above 10 first so dup2 onto 3..6 never clobbers another.
+staged = []
+for fd in (raw_tap, raw_disk, raw_ovmf):
+    staged.append(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10))
+    os.close(fd)
+staged.append(sock_tmp)
+
+for target_fd, src_fd in zip((3, 4, 5, 6), staged):
+    os.dup2(src_fd, target_fd, inheritable=True)
+    os.close(src_fd)
+
+exec_argv = [
+    setpriv_bin,
+    f"--reuid={vm_user}",
+    f"--regid={vm_group}",
+    f"--groups={kvm_group}",
+    "--inh-caps=-all",
+    "--ambient-caps=-all",
+    "--bounding-set=-all",
+    "--no-new-privs",
+    "--",
+    *qemu_argv,
+]
+os.execv(setpriv_bin, exec_argv)
+' \
+    "$setpriv_bin" \
+    "$tap_dev" \
+    "$disk_image" \
+    "$ovmf_vars" \
+    "$console_sock" \
+    "$vm_user" \
+    "$vm_group" \
+    "$kvm_group" \
+    "$expected_uid" \
+    "$expected_gid" \
+    "$require_chr" \
+    "$@"
+}
+
+ko_vm_main() {
+  export PATH=/usr/sbin:/usr/bin
+  umask 0077
+
+  local action=${1-}
+  local parent_iface="enp191s0"
+  local macvtap_iface="macvtap-keine"
+  local vm_mac="52:54:00:07:01:12"
+  local home_gw="10.0.0.1"
+  local vm_user="qemu"
+  local vm_group="qemu"
+  local kvm_group="kvm"
+  local vm_dir="/var/lib/machines/keine"
+  local disk_image="/var/lib/machines/keine/keine.qcow2"
+  local ovmf_code="/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+  local ovmf_vars_tmpl="/usr/share/edk2/x64/OVMF_VARS.4m.fd"
+  local ovmf_vars="/var/lib/machines/keine/OVMF_VARS.fd"
+  local console_sock="/var/lib/machines/keine/console.sock"
+
+  case "$action" in
+    start)
+      if [ "$(/usr/bin/id -u)" -ne 0 ]; then
+        ko_vm_die "must run as root (drops to $vm_user via setpriv before exec'ing QEMU)" || return 1
+      fi
+      ko_vm_check_network /sys/class/net "$parent_iface" "$home_gw" /usr/bin/ip
+      ko_vm_check_user "$vm_user" "$kvm_group" /usr/bin/id
+      ko_vm_check_storage \
+        "$vm_dir" "$disk_image" "$ovmf_code" "$ovmf_vars_tmpl" "$ovmf_vars" \
+        /usr/bin/stat /usr/bin/lsattr /usr/bin/install 0 0
+
+      local tap_dev=""
+      # Clean up macvtap-keine if anything fails between creation and exec.
+      trap 'ko_vm_cleanup macvtap-keine /var/lib/machines/keine/console.sock /usr/bin/ip' EXIT
+      tap_dev=$(ko_vm_setup_macvtap "$parent_iface" "$macvtap_iface" "$vm_mac" /sys/class/net /dev /usr/bin/ip)
+      ko_vm_build_qemu_argv /usr/bin/qemu-system-x86_64 "$ovmf_code" "$vm_mac" 10 32G
+      ko_vm_launch_with_fds \
+        /usr/bin/python3 /usr/bin/setpriv \
+        "$tap_dev" "$disk_image" "$ovmf_vars" "$console_sock" \
+        "$vm_user" "$vm_group" "$kvm_group" 0 0 1 -- "${KO_VM_QEMU_ARGV[@]}"
+      ;;
+    stop)
+      ko_vm_cleanup "$macvtap_iface" "$console_sock" /usr/bin/ip
+      ;;
+    *)
+      ko_vm_die "usage: $0 {start|stop}" || return 1
+      ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  ko_vm_main "$@"
+fi

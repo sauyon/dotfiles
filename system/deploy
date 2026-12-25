@@ -402,6 +402,36 @@ fujiwara)
   ;;
 esac
 
+# ── fujiwara Clearlake worker VM (keine): isolated QEMU/KVM host setup ───────
+# Kept strictly under hosts/fujiwara/ so non-fujiwara hosts receive zero VM
+# user, tmpfiles, module, launcher, or unit drift. Installs and prepares
+# sysusers + NOCOW /var/lib/machines/keine + ko-vm-keine.service without ever
+# enabling or starting the VM (gated on ConditionPathExists=/var/lib/machines/
+# keine/keine.qcow2 and the enp191s0 home-LAN guard). Never adds sauyon to
+# qemu, kvm, or libvirt.
+case "$host" in
+fujiwara)
+  sudo install -Dvm644 hosts/fujiwara/etc/sysusers.d/ko-vm-qemu.conf \
+    /etc/sysusers.d/ko-vm-qemu.conf
+  sudo systemd-sysusers /etc/sysusers.d/ko-vm-qemu.conf
+
+  sudo install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/ko-vm-keine.conf \
+    /etc/tmpfiles.d/ko-vm-keine.conf
+  sudo systemd-tmpfiles --create /etc/tmpfiles.d/ko-vm-keine.conf
+
+  sudo install -Dvm644 hosts/fujiwara/etc/modules-load.d/ko-vm-keine.conf \
+    /etc/modules-load.d/ko-vm-keine.conf
+  if [ ! -d /sys/module/macvtap ]; then
+    sudo modprobe macvtap || echo "system/deploy: modprobe macvtap failed; continuing." >&2
+  fi
+
+  sudo install -Dvm755 -o root -g root hosts/fujiwara/libexec/ko-vm-keine \
+    /usr/local/libexec/ko-vm-keine
+  sudo install -Dvm644 hosts/fujiwara/etc/systemd/system/ko-vm-keine.service \
+    /etc/systemd/system/ko-vm-keine.service
+  ;;
+esac
+
 # Reload NetworkManager.conf drop-ins (etc/NetworkManager/conf.d/*) without
 # restarting the daemon or dropping active links.
 if systemctl is-active --quiet NetworkManager.service; then

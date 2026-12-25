@@ -1,0 +1,47 @@
+[Unit]
+Description=Clearlake NixOS worker VM (keine)
+Documentation=https://forge.ko.ag/sauyon/dotfiles/src/branch/master/docs/fujiwara-vm-keine.md
+After=network-online.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/machines/keine/keine.qcow2
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/ko-vm-keine start
+ExecStopPost=/usr/local/libexec/ko-vm-keine stop
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=no
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+# Root pre-flight validates enp191s0 + home LAN 10.0.0.0/16, creates
+# macvtap-keine, opens root:root 0600 FDs (tap, disk, OVMF_VARS, console.sock),
+# and drops to qemu:qemu (supplementary group kvm ONLY, zero capabilities,
+# no_new_privs) via /usr/bin/setpriv BEFORE exec'ing QEMU.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/machines/keine
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=char-macvtap rw
+
+[Install]
+WantedBy=multi-user.target

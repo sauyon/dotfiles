@@ -113,6 +113,20 @@ check "fujiwara wants xorg-server-xvfb for headless orca-serve" 1 \
 check "the real shared list does not pull xorg-server-xvfb" 0 \
   "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx xorg-server-xvfb)"
 
+# Minimal headless QEMU/KVM + OVMF stack for fujiwara's Clearlake worker VM
+# `keine`: strictly fujiwara-only, and never qemu-base (virtiofsd) or
+# qemu-desktop (GUI/SDL/GTK/SPICE bloat).
+for p in qemu-system-x86 qemu-img edk2-ovmf python; do
+  check "fujiwara wants $p for keine VM runtime" 1 \
+    "$(pacman_wants "$(dirname "$LIB")" fujiwara | grep -cx "$p")"
+  check "the real shared list does not pull $p" 0 \
+    "$(pacman_wants "$(dirname "$LIB")" nosuchhost | grep -cx "$p")"
+done
+for p in qemu-base qemu-desktop qemu-full virtiofsd libvirt; do
+  check "fujiwara does not pull bloated/disallowed virtualization package $p" 0 \
+    "$(pacman_wants "$(dirname "$LIB")" fujiwara | grep -cx "$p")"
+done
+
 # User-level packages belong in home.nix / orca.nix, not system/packages:
 # Orca's Computer Use runtime (PyGObject, GI typelibs, org.a11y.Bus) is
 # self-contained in Nix, bluetui + tpm2-tools are user CLI/TUI tools, and

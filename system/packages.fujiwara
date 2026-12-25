@@ -20,3 +20,15 @@ xorg-server-xvfb
 # enrols the key (docs/phone-approved-sudo.md). system/deploy refuses to switch
 # sudo to phone approval until this module is present and a key is enrolled.
 pam-u2f
+
+# Minimal headless QEMU/KVM + OVMF stack for the dedicated Clearlake NixOS
+# worker VM `keine` (ko-vm-keine.service, docs/fujiwara-vm-keine.md).
+# Deliberately installs qemu-system-x86 + qemu-img + edk2-ovmf instead of
+# qemu-base or qemu-desktop so neither GUI/SDL/GTK/SPICE display drivers nor
+# virtiofsd are pulled onto fujiwara. `python` pins root-owned /usr/bin/python3
+# used by /usr/local/libexec/ko-vm-keine to stage pre-opened FDs (tap, disk,
+# OVMF_VARS, console.sock) before dropping privileges via /usr/bin/setpriv.
+qemu-system-x86
+qemu-img
+edk2-ovmf
+python

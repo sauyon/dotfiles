@@ -3,6 +3,19 @@
 let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
   bounded = "${pkgs.coreutils}/bin/timeout -k ${toString cmdKillAfterSeconds}s ${toString cmdTimeoutSeconds}s";
+  # Worst-case runtime budget before systemd TimeoutStartSec:
+  #   - 5 bounded manager calls in `common` (mask, is-enabled, stop, kill, loginctl)
+  #   - anchored deadline loop (`deadlineSeconds` + up to 1s `sleep 1` poll overshoot)
+  #   - 2 bounded poweroff calls (`start poweroff.target` + `--force --force poweroff`)
+  #   - +15s explicit overhead margin for startup, nft/ip, and scheduling jitter
+  # Defaults (120, 5, 2): max(120 + 1, 5 * 7) + 2 * 7 + 15 = 121 + 14 + 15 = 150s.
+  cmdBudgetSeconds = cmdTimeoutSeconds + cmdKillAfterSeconds;
+  commonMaxSeconds = 5 * cmdBudgetSeconds;
+  waitMaxSeconds =
+    if deadlineSeconds + 1 > commonMaxSeconds then deadlineSeconds + 1 else commonMaxSeconds;
+  poweroffMaxSeconds = 2 * cmdBudgetSeconds;
+  overheadMarginSeconds = 15;
+  timeoutStartSec = builtins.ceil (waitMaxSeconds + poweroffMaxSeconds + overheadMarginSeconds);
 
   common = ''
     set -uo pipefail
@@ -99,7 +112,7 @@ let
     Type=oneshot
     User=root
     ExecStart=${script}
-    TimeoutStartSec=${toString (deadlineSeconds + 15)}
+    TimeoutStartSec=${toString timeoutStartSec}
     NoNewPrivileges=true
     ProtectHome=tmpfs
     PrivateTmp=true
@@ -147,4 +160,5 @@ let
 in {
   inherit package polkitRule poweroffUnit noPoweroffUnit deadlineUnit noPoweroffDeadlineUnit;
   inherit poweroffScriptText noPoweroffScriptText deadlineScriptText noPoweroffDeadlineScriptText;
+  inherit timeoutStartSec;
 }

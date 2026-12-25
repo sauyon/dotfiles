@@ -42,7 +42,16 @@ deploy_text="$(cat "$DEPLOY")"
 assert_contains 'both fixed unit names are present' "$module_text" 'ko-panic-host-nopoweroff.service'
 assert_contains 'units are oneshot' "$module_text" 'Type=oneshot'
 assert_contains 'units run as root' "$module_text" 'User=root'
-assert_contains 'deadline units have a fixed timeout' "$module_text" 'TimeoutStartSec=${toString (deadlineSeconds + 15)}'
+assert_contains 'deadline units have a derived fixed timeout' "$module_text" 'TimeoutStartSec=${toString timeoutStartSec}'
+default_timeout="$(nix eval --raw --impure --expr "
+  let
+    pkgs = {
+      systemd = \"/s\"; nftables = \"/n\"; coreutils = \"/c\"; iproute2 = \"/i\";
+      writeText = _: t: t; writeShellScript = _: t: t; linkFarm = _: _: null;
+    };
+  in toString (import $MODULE { inherit pkgs; }).timeoutStartSec
+")"
+assert_eq 'default TimeoutStartSec includes +15s explicit headroom above 120+1+14 (150s)' "$default_timeout" '150'
 assert_contains 'poweroff bypasses logind inhibitors' "$module_text" '--job-mode=replace-irreversibly start poweroff.target'
 assert_contains 'unit ExecStart uses the generated script' "$module_text" 'ExecStart=${script}'
 assert_contains 'units prevent new privileges' "$module_text" 'NoNewPrivileges=true'
@@ -428,35 +437,53 @@ if [ "$elapsed" -ge 1 ]; then ok 'missing completion marker cannot stall the fix
 
 # Delayed-setup deadline anchoring test: with deadlineSeconds=3 and a 2s delay
 # in `systemctl mask`, the deadline MUST remain anchored at script start
-# (total runtime >= 3s and <= 4s, never 2s + 3s = 5s).
+# (measured with monotonic clock: strictly >= 3.0s and <= 4.0s, never 2+3=5s).
 printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 3 5)" > "$TMP/deadline3ScriptText"
 chmod +x "$TMP/deadline3ScriptText"
 : > "$STUB_GENERATED_LOG"
-start=$SECONDS
-STUB_GENERATED_ALLOW=1 STUB_MASK_SLEEP=2 "$TMP/deadline3ScriptText"
-elapsed=$((SECONDS - start))
+elapsed_ms="$(/usr/bin/python3 -I -c '
+import os, subprocess, sys, time
+env = os.environ.copy()
+env["STUB_GENERATED_ALLOW"] = "1"
+env["STUB_MASK_SLEEP"] = "2"
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1]], env=env)
+dt = int((time.monotonic() - t0) * 1000)
+print(f"{r.returncode} {dt}")
+' "$TMP/deadline3ScriptText")"
+read -r delay_rc delay_ms <<<"$elapsed_ms"
+assert_eq 'delayed setup exits 0' "$delay_rc" '0'
 assert_contains 'delayed setup still reaches poweroff.target' "$(cat "$STUB_GENERATED_LOG")" 'start poweroff.target'
-if [ "$elapsed" -ge 3 ] && [ "$elapsed" -le 4 ]; then
-  ok "delayed setup stays anchored to script-start deadline (elapsed=${elapsed}s in [3,4])"
+if [ "$delay_ms" -ge 2950 ] && [ "$delay_ms" -le 4000 ]; then
+  ok "delayed setup stays anchored to script-start deadline (elapsed=${delay_ms}ms in [2950,4000])"
 else
-  fail "delayed setup drifted outside anchored deadline bounds (elapsed=${elapsed}s, want [3,4])"
+  fail "delayed setup drifted outside strict anchored deadline bounds (elapsed=${delay_ms}ms, want [2950,4000])"
 fi
 
 # Fully wedged systemd manager test: EVERY systemctl manager call (mask,
 # is-enabled, stop, kill, AND final start poweroff.target) plus loginctl hangs
 # for 30s while IGNORING SIGTERM. `timeout -k` MUST SIGKILL each call, keep
 # the direct /run/systemd/system mask symlink intact, fall back to
-# `systemctl --no-ask-password --force --force poweroff`, and complete within
-# the anchored deadline + fallback budget!
+# `systemctl --no-ask-password --force --force poweroff`, and finish strictly
+# within the scaled budget: deadline (4.0s) + max 1.0s poll + 1*(0.3+0.2)s
+# poweroff timeout = 5.5s (zero extra loose second!).
 printf '#!/usr/bin/env bash\n%s' "$(eval_script deadlineScriptText 4 0.3 0.2)" > "$TMP/deadlineWedgedScriptText"
 chmod +x "$TMP/deadlineWedgedScriptText"
 : > "$STUB_GENERATED_LOG"
 rm -f -- "$TMP/run-systemd-system/ko-vm-keine.service"
 : > "$TMP/macvtap-wedged"
-start=$SECONDS
-rc=0
-STUB_GENERATED_ALLOW=1 STUB_STALL_ALL_SYSTEMD=1 STUB_MACVTAP_FILE="$TMP/macvtap-wedged" "$TMP/deadlineWedgedScriptText" || rc=$?
-elapsed=$((SECONDS - start))
+wedged_res="$(/usr/bin/python3 -I -c '
+import os, subprocess, sys, time
+env = os.environ.copy()
+env["STUB_GENERATED_ALLOW"] = "1"
+env["STUB_STALL_ALL_SYSTEMD"] = "1"
+env["STUB_MACVTAP_FILE"] = sys.argv[2]
+t0 = time.monotonic()
+r = subprocess.run([sys.argv[1]], env=env)
+dt = int((time.monotonic() - t0) * 1000)
+print(f"{r.returncode} {dt}")
+' "$TMP/deadlineWedgedScriptText" "$TMP/macvtap-wedged")"
+read -r rc wedged_ms <<<"$wedged_res"
 events="$(cat "$STUB_GENERATED_LOG")"
 assert_eq 'fully wedged systemd manager fails closed with rc=1' "$rc" '1'
 assert_contains 'fully wedged manager still attempts poweroff.target first' "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target'
@@ -473,10 +500,10 @@ if [ -L "$TMP/run-systemd-system/ko-vm-keine.service" ] \
 else
   fail 'fully wedged manager lost runtime mask symlink'
 fi
-if [ "$elapsed" -ge 4 ] && [ "$elapsed" -le 6 ]; then
-  ok "fully wedged SIGTERM-ignoring manager stays bounded inside anchored deadline + fallback (elapsed=${elapsed}s in [4,6])"
+if [ "$wedged_ms" -ge 4000 ] && [ "$wedged_ms" -le 5500 ]; then
+  ok "fully wedged SIGTERM-ignoring manager stays within strict scaled budget (elapsed=${wedged_ms}ms in [4000,5500])"
 else
-  fail "fully wedged SIGTERM-ignoring manager exceeded budget (elapsed=${elapsed}s, want [4,6])"
+  fail "fully wedged SIGTERM-ignoring manager exceeded strict scaled budget (elapsed=${wedged_ms}ms, want [4000,5500])"
 fi
 
 : > "$STUB_GENERATED_LOG"

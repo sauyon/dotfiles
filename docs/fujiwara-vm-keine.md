@@ -92,7 +92,10 @@ NixOS RKE2 worker VM `keine` (Kon Item 208). Strictly host-scoped to `fujiwara`
    post-kill `macvtap-keine` verification check (distinguishing genuine device
    absence from real netlink/deletion errors and failing closed on any error),
    with a bounded `systemctl --force --force poweroff` fallback if the systemd
-   manager is wedged on `start poweroff.target`.
+   manager is wedged on `start poweroff.target` (`TimeoutStartSec` is derived
+   parametrically with +15 s explicit overhead headroom above
+   `max(deadlineSeconds + 1, 5 * (cmdTimeout + cmdKill)) + 2 * (cmdTimeout + cmdKill)`
+   = `150 s` for defaults).
 9. **Bootstrap secret hygiene**:
    Zero RKE2 join tokens in QEMU argv, `/proc/cmdline`, Nix store, or
    `sauyon`-readable ISOs. `keine` boots strictly from `keine.qcow2`, and the

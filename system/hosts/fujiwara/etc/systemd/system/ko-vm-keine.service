@@ -4,6 +4,7 @@ Documentation=https://forge.ko.ag/sauyon/dotfiles/src/branch/master/docs/fujiwar
 After=network-online.target systemd-sysusers.service systemd-tmpfiles-setup.service
 Wants=network-online.target
 ConditionPathExists=/var/lib/machines/keine/keine.qcow2
+ConditionPathExists=!/run/ko-panic-host.lockdown
 
 [Service]
 Type=simple

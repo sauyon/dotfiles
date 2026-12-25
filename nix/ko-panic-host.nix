@@ -1,4 +1,4 @@
-{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", ... }:
+{ pkgs, deadlineSeconds ? 120, finishedFile ? "/run/user/1000/ko-panic-host-finished", lockdownFile ? "/run/ko-panic-host.lockdown", ... }:
 
 let
   rules = pkgs.writeText "ko-panic-host.nft" (builtins.readFile ./panic_host_lockdown.nft);
@@ -6,20 +6,44 @@ let
   common = ''
     set -uo pipefail
     rc=0
+    ${pkgs.coreutils}/bin/install -m 0600 /dev/null ${lockdownFile} || rc=1
     ${pkgs.nftables}/bin/nft -f ${rules} || rc=1
-    vm_state=$(${pkgs.systemd}/bin/systemctl --no-ask-password is-active ko-vm-keine.service 2>/dev/null || true)
-    case "$vm_state" in
-      inactive | failed | unknown) ;;
-      *)
-        ${pkgs.systemd}/bin/systemctl --no-ask-password kill --signal=SIGKILL ko-vm-keine.service || rc=1
-        ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block stop ko-vm-keine.service || rc=1
-        ;;
-    esac
-    if ${pkgs.iproute2}/bin/ip link show dev macvtap-keine >/dev/null 2>&1; then
-      ${pkgs.iproute2}/bin/ip link del dev macvtap-keine || rc=1
+    ${pkgs.systemd}/bin/systemctl --no-ask-password mask --runtime ko-vm-keine.service || rc=1
+    ${pkgs.systemd}/bin/systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service || rc=1
+    kill_err=$(${pkgs.systemd}/bin/systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service 2>&1)
+    kill_rc=$?
+    if [ "$kill_rc" -ne 0 ]; then
+      case "$kill_err" in
+        *"not active"*|*"not loaded"*|*"not running"*|*"No such process"*) ;;
+        *) rc=1 ;;
+      esac
     fi
-    if ${pkgs.iproute2}/bin/ip link show dev macvtap-keine >/dev/null 2>&1; then
-      rc=1
+    show_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1)
+    show_rc=$?
+    if [ "$show_rc" -eq 0 ]; then
+      del_err=$(${pkgs.iproute2}/bin/ip link del dev macvtap-keine 2>&1)
+      del_rc=$?
+      if [ "$del_rc" -ne 0 ]; then
+        case "$del_err" in
+          *"does not exist"*|*"Cannot find device"*) ;;
+          *) rc=1 ;;
+        esac
+      fi
+      verify_err=$(${pkgs.iproute2}/bin/ip link show dev macvtap-keine 2>&1)
+      verify_rc=$?
+      if [ "$verify_rc" -eq 0 ]; then
+        rc=1
+      else
+        case "$verify_err" in
+          *"does not exist"*|*"Cannot find device"*) ;;
+          *) rc=1 ;;
+        esac
+      fi
+    else
+      case "$show_err" in
+        *"does not exist"*|*"Cannot find device"*) ;;
+        *) rc=1 ;;
+      esac
     fi
     ${pkgs.systemd}/bin/loginctl --no-ask-password lock-sessions || rc=1
   '';
@@ -68,6 +92,7 @@ let
     PrivateTmp=true
     PrivateDevices=true
     ProtectSystem=strict
+    ReadWritePaths=/run
     ProtectKernelTunables=true
     ProtectKernelModules=true
     ProtectControlGroups=true

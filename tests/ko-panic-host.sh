@@ -51,6 +51,7 @@ assert_contains 'units use private temporary storage' "$module_text" 'PrivateTmp
 assert_contains 'units restrict sockets to D-Bus and netlink' "$module_text" 'RestrictAddressFamilies=AF_UNIX AF_NETLINK'
 assert_not_contains 'nft must not run in a private network namespace' "$module_text" 'PrivateNetwork=true'
 assert_contains 'units protect the system' "$module_text" 'ProtectSystem=strict'
+assert_contains 'units allow writing the runtime lockdown sentinel under /run' "$module_text" 'ReadWritePaths=/run'
 assert_contains 'units bound capabilities to nft administration' "$module_text" 'CapabilityBoundingSet=CAP_NET_ADMIN'
 assert_contains 'units protect kernel modules' "$module_text" 'ProtectKernelModules=true'
 assert_contains 'units restrict system calls' "$module_text" 'SystemCallFilter=@system-service'
@@ -140,17 +141,26 @@ printf '%s %s\n' "$name" "$*" >> "$STUB_GENERATED_LOG"
 [ "${STUB_GENERATED_ALLOW:-0}" = "1" ] || exit 1
 [ "${STUB_GENERATED_FAIL_NAME:-}" != "$name" ] || exit 1
 case "$name" in
+  install)
+    [ "$1" = '-m' ] && [ "$2" = '0600' ] && [ "$3" = '/dev/null' ] && [ "$#" -eq 4 ] || exit 1
+    /usr/bin/install "$@"
+    ;;
   loginctl) [ "$*" = '--no-ask-password lock-sessions' ] || exit 1 ;;
   nft) [ "$1" = '-f' ] && [ -r "$2" ] && [ "$#" -eq 2 ] || exit 1 ;;
   systemctl)
     case "$*" in
-      '--no-ask-password is-active ko-vm-keine.service')
-        state="${STUB_VM_STATE:-inactive}"
-        printf '%s\n' "$state"
-        [ "$state" = 'active' ] || exit 3
+      '--no-ask-password mask --runtime ko-vm-keine.service') ;;
+      '--no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service') ;;
+      '--no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service')
+        if [ "${STUB_KILL_FAIL:-0}" = "1" ]; then
+          echo "Failed to connect to bus" >&2
+          exit 1
+        fi
+        if [ "${STUB_VM_STATE:-inactive}" != 'active' ]; then
+          echo "Failed to kill unit ko-vm-keine.service: Unit ko-vm-keine.service is not active." >&2
+          exit 1
+        fi
         ;;
-      '--no-ask-password kill --signal=SIGKILL ko-vm-keine.service') ;;
-      '--no-ask-password --no-block stop ko-vm-keine.service') ;;
       '--no-ask-password --no-block --job-mode=replace-irreversibly start poweroff.target') ;;
       *) exit 1 ;;
     esac
@@ -158,11 +168,30 @@ case "$name" in
   ip)
     case "$*" in
       'link show dev macvtap-keine')
-        [ -n "${STUB_MACVTAP_FILE:-}" ] && [ -e "$STUB_MACVTAP_FILE" ]
+        if [ "${STUB_IP_SHOW_ERR:-0}" = "1" ]; then
+          echo "RTNETLINK answers: Operation not permitted" >&2
+          exit 2
+        fi
+        if [ -n "${STUB_MACVTAP_FILE:-}" ] && [ -e "$STUB_MACVTAP_FILE" ]; then
+          exit 0
+        fi
+        echo 'Device "macvtap-keine" does not exist.' >&2
+        exit 1
         ;;
       'link del dev macvtap-keine')
-        [ "${STUB_MACVTAP_STICKY:-0}" != "1" ] || exit 1
-        [ -n "${STUB_MACVTAP_FILE:-}" ] && rm -f -- "$STUB_MACVTAP_FILE"
+        if [ "${STUB_IP_DEL_ERR:-0}" = "1" ]; then
+          echo "RTNETLINK answers: Operation not permitted" >&2
+          exit 2
+        fi
+        if [ "${STUB_MACVTAP_STICKY:-0}" = "1" ]; then
+          exit 0
+        fi
+        if [ -n "${STUB_MACVTAP_FILE:-}" ] && [ -e "$STUB_MACVTAP_FILE" ]; then
+          rm -f -- "$STUB_MACVTAP_FILE"
+          exit 0
+        fi
+        echo 'Cannot find device "macvtap-keine"' >&2
+        exit 1
         ;;
       *) exit 1 ;;
     esac
@@ -174,11 +203,11 @@ SH
 chmod +x "$TMP/generated-stub"
 for cmd in loginctl systemctl; do ln -s "$TMP/generated-stub" "$TMP/systemd/bin/$cmd"; done
 ln -s "$TMP/generated-stub" "$TMP/nftables/bin/nft"
-ln -s "$TMP/generated-stub" "$TMP/coreutils/bin/sleep"
+for cmd in sleep install; do ln -s "$TMP/generated-stub" "$TMP/coreutils/bin/$cmd"; done
 ln -s "$TMP/generated-stub" "$TMP/iproute2/bin/ip"
 export STUB_GENERATED_LOG="$TMP/generated-events.log"
 : > "$STUB_GENERATED_LOG"
-for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep" "$TMP/iproute2/bin/ip"; do
+for cmd in "$TMP/systemd/bin/loginctl" "$TMP/nftables/bin/nft" "$TMP/systemd/bin/systemctl" "$TMP/coreutils/bin/sleep" "$TMP/coreutils/bin/install" "$TMP/iproute2/bin/ip"; do
   printf '  generated-script guard: %s\n' "$cmd"
   if "$cmd" >/dev/null 2>&1; then
     printf 'FAIL: generated-script stub %s succeeded by default\n' "$cmd" >&2
@@ -199,7 +228,7 @@ eval_script() {
         writeShellScript = name: text: text;
         linkFarm = name: entries: null;
       };
-      panic = import $MODULE { inherit pkgs; deadlineSeconds = 1; finishedFile = \"$TMP/ko-panic-host-finished\"; };
+      panic = import $MODULE { inherit pkgs; deadlineSeconds = 1; finishedFile = \"$TMP/ko-panic-host-finished\"; lockdownFile = \"$TMP/ko-panic-host.lockdown\"; };
     in panic.$attr
   "
 }
@@ -232,17 +261,24 @@ assert_contains 'nft failure still calls poweroff' "$(cat "$STUB_GENERATED_LOG")
 STUB_GENERATED_ALLOW=1 "$TMP/noPoweroffScriptText"
 assert_not_contains 'generated no-poweroff script never calls systemctl poweroff' "$(cat "$STUB_GENERATED_LOG")" 'poweroff.target'
 
-# Verify VM keine + macvtap-keine L2 teardown across ALL panic variants:
-# active VM + present macvtap-keine must SIGKILL + stop ko-vm-keine.service
-# and delete macvtap-keine; inactive/absent must be a clean no-op; persistent
-# macvtap-keine after delete must fail closed (rc=1).
+# Verify lockdown sentinel creation, unconditional runtime mask + queued-start
+# cancellation + SIGKILL, and macvtap-keine L2 teardown across ALL panic variants.
 for attr in poweroffScriptText noPoweroffScriptText deadlineScriptText noPoweroffDeadlineScriptText; do
   : > "$STUB_GENERATED_LOG"
+  rm -f -- "$TMP/ko-panic-host.lockdown"
   : > "$TMP/macvtap-present"
   STUB_GENERATED_ALLOW=1 STUB_VM_STATE=active STUB_MACVTAP_FILE="$TMP/macvtap-present" "$TMP/$attr"
   events="$(cat "$STUB_GENERATED_LOG")"
-  assert_contains "$attr SIGKILLs active ko-vm-keine.service" "$events" 'systemctl --no-ask-password kill --signal=SIGKILL ko-vm-keine.service'
-  assert_contains "$attr stops active ko-vm-keine.service" "$events" 'systemctl --no-ask-password --no-block stop ko-vm-keine.service'
+  if [ -f "$TMP/ko-panic-host.lockdown" ] && [ "$(stat -c '%a' -- "$TMP/ko-panic-host.lockdown")" = "600" ]; then
+    ok "$attr created 0600 runtime lockdown sentinel"
+  else
+    fail "$attr did not create 0600 runtime lockdown sentinel"
+  fi
+  first_event="$(head -n1 "$STUB_GENERATED_LOG")"
+  assert_contains "$attr creates lockdown sentinel first" "$first_event" "install -m 0600 /dev/null $TMP/ko-panic-host.lockdown"
+  assert_contains "$attr runtime-masks ko-vm-keine.service" "$events" 'systemctl --no-ask-password mask --runtime ko-vm-keine.service'
+  assert_contains "$attr cancels queued start jobs for ko-vm-keine.service" "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service'
+  assert_contains "$attr SIGKILLs all ko-vm-keine.service processes" "$events" 'systemctl --no-ask-password kill --kill-who=all --signal=SIGKILL ko-vm-keine.service'
   assert_contains "$attr deletes macvtap-keine" "$events" 'ip link del dev macvtap-keine'
   if [ ! -e "$TMP/macvtap-present" ]; then
     ok "$attr removed macvtap-keine"
@@ -251,17 +287,40 @@ for attr in poweroffScriptText noPoweroffScriptText deadlineScriptText noPowerof
   fi
 done
 
+# Queued start / inactive VM: still masks + cancels queued jobs cleanly (rc=0)
+# and tolerates genuine macvtap absence without calling ip link del.
 : > "$STUB_GENERATED_LOG"
 STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive "$TMP/noPoweroffScriptText"
-assert_not_contains 'inactive VM is a clean no-op without kill' "$(cat "$STUB_GENERATED_LOG")" 'kill --signal=SIGKILL ko-vm-keine.service'
-assert_not_contains 'absent macvtap-keine does not call ip link del' "$(cat "$STUB_GENERATED_LOG")" 'ip link del dev macvtap-keine'
+events="$(cat "$STUB_GENERATED_LOG")"
+assert_contains 'inactive/queued VM still gets runtime-masked' "$events" 'systemctl --no-ask-password mask --runtime ko-vm-keine.service'
+assert_contains 'inactive/queued VM still has queued start jobs cancelled' "$events" 'systemctl --no-ask-password --no-block --job-mode=replace-irreversibly stop ko-vm-keine.service'
+assert_not_contains 'absent macvtap-keine does not call ip link del' "$events" 'ip link del dev macvtap-keine'
+
+# Fail-closed checks for ip link query errors, deletion errors, persistent
+# macvtap-keine after delete, and unexpected systemctl kill bus errors.
+: > "$STUB_GENERATED_LOG"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_IP_SHOW_ERR=1 "$TMP/noPoweroffScriptText" || rc=$?
+assert_eq 'ip link show non-absence error fails closed (rc=1)' "$rc" '1'
+
+: > "$STUB_GENERATED_LOG"
+: > "$TMP/macvtap-del-err"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_MACVTAP_FILE="$TMP/macvtap-del-err" STUB_IP_DEL_ERR=1 "$TMP/noPoweroffScriptText" || rc=$?
+rm -f -- "$TMP/macvtap-del-err"
+assert_eq 'ip link del error fails closed (rc=1)' "$rc" '1'
 
 : > "$STUB_GENERATED_LOG"
 : > "$TMP/macvtap-sticky"
 rc=0
 STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_MACVTAP_FILE="$TMP/macvtap-sticky" STUB_MACVTAP_STICKY=1 "$TMP/noPoweroffScriptText" || rc=$?
 rm -f -- "$TMP/macvtap-sticky"
-assert_eq 'persistent macvtap-keine fails closed with non-zero rc' "$rc" '1'
+assert_eq 'persistent macvtap-keine after delete fails closed (rc=1)' "$rc" '1'
+
+: > "$STUB_GENERATED_LOG"
+rc=0
+STUB_GENERATED_ALLOW=1 STUB_VM_STATE=inactive STUB_KILL_FAIL=1 "$TMP/noPoweroffScriptText" || rc=$?
+assert_eq 'unexpected systemctl kill error fails closed (rc=1)' "$rc" '1'
 
 : > "$STUB_GENERATED_LOG"
 start=$SECONDS

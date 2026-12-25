@@ -38,6 +38,15 @@ ko_vm_die() {
   return 1
 }
 
+# ko_vm_check_lockdown <lockdown_sentinel>
+# Fails closed if the host panic lockdown runtime sentinel exists.
+ko_vm_check_lockdown() {
+  local lockdown_sentinel=$1
+  if [ -e "$lockdown_sentinel" ] || [ -L "$lockdown_sentinel" ]; then
+    ko_vm_die "refusing start while panic lockdown sentinel exists: $lockdown_sentinel" || return 1
+  fi
+}
+
 # ko_vm_check_network <sysfs_net_dir> <parent_iface> <home_gw> <ip_bin>
 # Away-from-home & wired-LAN guard: refuses to start unless enp191s0 exists, is
 # non-wireless, has carrier=1 and operstate=up, holds a global IPv4 address in
@@ -252,18 +261,54 @@ ko_vm_setup_macvtap() {
 
 # ko_vm_cleanup <macvtap_iface> <console_sock> <qmp_sock> <ip_bin>
 # Idempotently deletes macvtap-keine and any stale local Unix sockets.
+# Distinguishes genuine device absence from real ip/netlink query or deletion
+# errors, verifies removal afterward, and exits non-zero on failure.
 ko_vm_cleanup() {
   local macvtap_iface=$1 console_sock=$2 qmp_sock=$3 ip_bin=$4
+  local rc=0 show_err="" show_rc=0 del_err="" del_rc=0 verify_err="" verify_rc=0
 
-  if "$ip_bin" link show dev "$macvtap_iface" >/dev/null 2>&1; then
-    "$ip_bin" link del dev "$macvtap_iface" || true
+  show_err=$("$ip_bin" link show dev "$macvtap_iface" 2>&1) || show_rc=$?
+  if [ "$show_rc" -eq 0 ]; then
+    del_err=$("$ip_bin" link del dev "$macvtap_iface" 2>&1) || del_rc=$?
+    if [ "$del_rc" -ne 0 ]; then
+      case "$del_err" in
+        *"does not exist"*|*"Cannot find device"*) ;;
+        *)
+          printf 'ko-vm-keine: ERROR: failed to delete %s: %s\n' "$macvtap_iface" "$del_err" >&2
+          rc=1
+          ;;
+      esac
+    fi
+    verify_err=$("$ip_bin" link show dev "$macvtap_iface" 2>&1) || verify_rc=$?
+    if [ "$verify_rc" -eq 0 ]; then
+      printf 'ko-vm-keine: ERROR: %s still exists after deletion\n' "$macvtap_iface" >&2
+      rc=1
+    else
+      case "$verify_err" in
+        *"does not exist"*|*"Cannot find device"*) ;;
+        *)
+          printf 'ko-vm-keine: ERROR: failed to verify removal of %s: %s\n' "$macvtap_iface" "$verify_err" >&2
+          rc=1
+          ;;
+      esac
+    fi
+  else
+    case "$show_err" in
+      *"does not exist"*|*"Cannot find device"*) ;;
+      *)
+        printf 'ko-vm-keine: ERROR: failed to query %s: %s\n' "$macvtap_iface" "$show_err" >&2
+        rc=1
+        ;;
+    esac
   fi
+
   if [ -S "$console_sock" ] && [ ! -L "$console_sock" ]; then
-    rm -f -- "$console_sock" || true
+    rm -f -- "$console_sock" || rc=1
   fi
   if [ -S "$qmp_sock" ] && [ ! -L "$qmp_sock" ]; then
-    rm -f -- "$qmp_sock" || true
+    rm -f -- "$qmp_sock" || rc=1
   fi
+  return "$rc"
 }
 
 # ko_vm_graceful_shutdown <python_bin> <qmp_sock> <timeout_sec>
@@ -417,20 +462,23 @@ ko_vm_build_qemu_argv() {
 }
 
 # ko_vm_launch_with_fds <python_bin> <setpriv_bin> <tap_dev> <disk_image>
-#                       <ovmf_vars> <console_sock> <qmp_sock> <vm_user>
-#                       <vm_group> <kvm_group> <expected_uid> <expected_gid>
-#                       <require_chr> -- <qemu_argv...>
+#                       <ovmf_vars> <console_sock> <qmp_sock>
+#                       <lockdown_sentinel> <vm_user> <vm_group> <kvm_group>
+#                       <expected_uid> <expected_gid> <require_chr>
+#                       -- <qemu_argv...>
 # Opens and fstat-verifies all privileged files with O_NOFOLLOW, validates the
 # qcow2 header directly on the opened disk FD (magic QFI\xfb, version >= 2,
 # no backing file, no external data file), binds 0600 root-owned listening
 # Unix sockets at console_sock and qmp_sock, dup2s them onto exact FDs 3..7
-# (inheritable), and execs setpriv to drop to qemu:qemu (groups=kvm, zero
-# capabilities, no_new_privs) before executing QEMU.
+# (inheritable), closes ALL unrelated open FDs >= 8, re-checks the panic
+# lockdown sentinel immediately before exec, and execs setpriv to drop to
+# qemu:qemu (groups=kvm, zero capabilities, no_new_privs) before QEMU.
 ko_vm_launch_with_fds() {
   local python_bin=$1 setpriv_bin=$2 tap_dev=$3 disk_image=$4
-  local ovmf_vars=$5 console_sock=$6 qmp_sock=$7 vm_user=$8 vm_group=$9
-  local kvm_group=${10} expected_uid=${11} expected_gid=${12} require_chr=${13}
-  shift 13
+  local ovmf_vars=$5 console_sock=$6 qmp_sock=$7 lockdown_sentinel=$8
+  local vm_user=$9 vm_group=${10} kvm_group=${11} expected_uid=${12}
+  local expected_gid=${13} require_chr=${14}
+  shift 14
   if [ "${1-}" != "--" ]; then
     ko_vm_die "ko_vm_launch_with_fds: missing '--' separator" || return 1
   fi
@@ -439,6 +487,7 @@ ko_vm_launch_with_fds() {
   exec "$python_bin" -I -c '
 import fcntl
 import os
+import resource
 import socket
 import stat
 import struct
@@ -451,14 +500,15 @@ import sys
     ovmf_vars,
     console_sock,
     qmp_sock,
+    lockdown_sentinel,
     vm_user,
     vm_group,
     kvm_group,
     expected_uid_s,
     expected_gid_s,
     require_chr_s,
-) = sys.argv[1:13]
-qemu_argv = sys.argv[13:]
+) = sys.argv[1:14]
+qemu_argv = sys.argv[14:]
 expected_uid = int(expected_uid_s)
 expected_gid = int(expected_gid_s)
 require_chr = require_chr_s == "1"
@@ -541,6 +591,22 @@ def bind_verified_socket(sock_path):
     return dup_fd
 
 
+def close_fds_from(min_fd):
+    try:
+        entries = [int(name) for name in os.listdir("/proc/self/fd")]
+    except OSError:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        max_fd = min(soft if soft > 0 else 65536, 1048576)
+        os.closerange(min_fd, max_fd)
+    else:
+        for fd in entries:
+            if fd >= min_fd:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 raw_tap = open_verified_tap(tap_dev)
 raw_disk = open_verified_reg(disk_image)
 validate_qcow2_header(raw_disk, disk_image)
@@ -558,6 +624,13 @@ staged.extend((console_tmp, qmp_tmp))
 for target_fd, src_fd in zip((3, 4, 5, 6, 7), staged):
     os.dup2(src_fd, target_fd, inheritable=True)
     os.close(src_fd)
+
+# Close every open FD >= 8 so ZERO unrelated inherited FDs leak into setpriv/QEMU.
+close_fds_from(8)
+
+# Re-check panic lockdown sentinel immediately before execing setpriv/QEMU.
+if os.path.lexists(lockdown_sentinel):
+    fail(f"refusing start while panic lockdown sentinel exists: {lockdown_sentinel}")
 
 exec_argv = [
     setpriv_bin,
@@ -579,6 +652,7 @@ os.execv(setpriv_bin, exec_argv)
     "$ovmf_vars" \
     "$console_sock" \
     "$qmp_sock" \
+    "$lockdown_sentinel" \
     "$vm_user" \
     "$vm_group" \
     "$kvm_group" \
@@ -607,17 +681,21 @@ ko_vm_main() {
   local ovmf_vars="/var/lib/machines/keine/OVMF_VARS.fd"
   local console_sock="/var/lib/machines/keine/console.sock"
   local qmp_sock="/var/lib/machines/keine/qmp.sock"
+  local lockdown_sentinel="/run/ko-panic-host.lockdown"
 
   case "$action" in
     start)
       if [ "$(/usr/bin/id -u)" -ne 0 ]; then
         ko_vm_die "must run as root (drops to $vm_user via setpriv before exec'ing QEMU)" || return 1
       fi
+      ko_vm_check_lockdown "$lockdown_sentinel"
       ko_vm_check_network /sys/class/net "$parent_iface" "$home_gw" /usr/bin/ip
       ko_vm_check_user "$vm_user" "$kvm_group" /usr/bin/id
       ko_vm_check_storage \
         "$vm_dir" "$disk_image" "$ovmf_code" "$ovmf_vars_tmpl" "$ovmf_vars" \
         /usr/bin/stat /usr/bin/lsattr /usr/bin/install 0 0
+      # Re-check lockdown sentinel immediately before creating macvtap-keine.
+      ko_vm_check_lockdown "$lockdown_sentinel"
 
       local tap_dev=""
       # Clean up macvtap-keine and sockets if anything fails before exec.
@@ -627,6 +705,7 @@ ko_vm_main() {
       ko_vm_launch_with_fds \
         /usr/bin/python3 /usr/bin/setpriv \
         "$tap_dev" "$disk_image" "$ovmf_vars" "$console_sock" "$qmp_sock" \
+        "$lockdown_sentinel" \
         "$vm_user" "$vm_group" "$kvm_group" 0 0 1 -- "${KO_VM_QEMU_ARGV[@]}"
       ;;
     shutdown)

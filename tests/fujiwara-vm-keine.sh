@@ -97,6 +97,7 @@ fi
 missing_unit=""
 for line in \
   "ConditionPathExists=/var/lib/machines/keine/keine.qcow2" \
+  "ConditionPathExists=!/run/ko-panic-host.lockdown" \
   "ExecStart=/usr/local/libexec/ko-vm-keine start" \
   "ExecStop=/usr/local/libexec/ko-vm-keine shutdown" \
   "ExecStopPost=/usr/local/libexec/ko-vm-keine stop" \
@@ -280,8 +281,15 @@ case "$*" in
     ;;
   "link show dev "*)
     dev=${*: -1}
-    [ -e "$STUB_LINK_DIR/$dev" ]
-    exit $?
+    if [ "${STUB_IP_SHOW_ERR:-0}" = "1" ]; then
+      echo "RTNETLINK answers: Operation not permitted" >&2
+      exit 2
+    fi
+    if [ -e "$STUB_LINK_DIR/$dev" ]; then
+      exit 0
+    fi
+    printf 'Device "%s" does not exist.\n' "$dev" >&2
+    exit 1
     ;;
   "link add link "*)
     # link add link <parent> name <name> address <mac> type macvtap mode bridge
@@ -297,8 +305,19 @@ case "$*" in
     ;;
   "link del dev "*)
     dev=${*: -1}
-    rm -f "$STUB_LINK_DIR/$dev"
-    exit 0
+    if [ "${STUB_IP_DEL_ERR:-0}" = "1" ]; then
+      echo "RTNETLINK answers: Operation not permitted" >&2
+      exit 2
+    fi
+    if [ "${STUB_MACVTAP_STICKY:-0}" = "1" ]; then
+      exit 0
+    fi
+    if [ -e "$STUB_LINK_DIR/$dev" ]; then
+      rm -f "$STUB_LINK_DIR/$dev"
+      exit 0
+    fi
+    printf 'Cannot find device "%s"\n' "$dev" >&2
+    exit 1
     ;;
   *)
     echo "unexpected ip invocation: $*" >&2
@@ -653,6 +672,43 @@ else
   report "ExecStopPost cleanup is idempotent when macvtap and sockets are already gone" no "non-idempotent cleanup"
 fi
 
+# Negative cleanup checks: query error, deletion error, and persistent link MUST fail closed!
+if ! STUB_IP_SHOW_ERR=1 ko_vm_cleanup macvtap-keine "$test_sock" "$test_qmp_sock" "$stub_bin/ip" 2>/dev/null; then
+  report "ExecStopPost cleanup negative: fails closed on ip link show error" ok
+else
+  report "ExecStopPost cleanup negative: fails closed on ip link show error" no "ignored ip link show error"
+fi
+
+: > "$STUB_LINK_DIR/macvtap-keine"
+if ! STUB_IP_DEL_ERR=1 ko_vm_cleanup macvtap-keine "$test_sock" "$test_qmp_sock" "$stub_bin/ip" 2>/dev/null; then
+  report "ExecStopPost cleanup negative: fails closed on ip link del error" ok
+else
+  report "ExecStopPost cleanup negative: fails closed on ip link del error" no "ignored ip link del error"
+fi
+
+if ! STUB_MACVTAP_STICKY=1 ko_vm_cleanup macvtap-keine "$test_sock" "$test_qmp_sock" "$stub_bin/ip" 2>/dev/null; then
+  report "ExecStopPost cleanup negative: fails closed if macvtap-keine persists after delete" ok
+else
+  report "ExecStopPost cleanup negative: fails closed if macvtap-keine persists after delete" no "ignored surviving macvtap-keine"
+fi
+rm -f "$STUB_LINK_DIR/macvtap-keine"
+
+# Panic lockdown sentinel guard tests (ko_vm_check_lockdown):
+lockdown_path="$tmp_dir/ko-panic-host.lockdown"
+rm -f "$lockdown_path"
+if ko_vm_check_lockdown "$lockdown_path" 2>/dev/null; then
+  report "lockdown sentinel guard positive: passes when sentinel is absent" ok
+else
+  report "lockdown sentinel guard positive: passes when sentinel is absent" no "unexpectedly refused"
+fi
+: > "$lockdown_path"
+if ! ko_vm_check_lockdown "$lockdown_path" 2>/dev/null; then
+  report "lockdown sentinel guard negative: refuses start when lockdown sentinel exists" ok
+else
+  report "lockdown sentinel guard negative: refuses start when lockdown sentinel exists" no "accepted start during lockdown"
+fi
+rm -f "$lockdown_path"
+
 # ── 9. QEMU argv security assertions ─────────────────────────────────────────
 ko_vm_build_qemu_argv /usr/bin/qemu-system-x86_64 /usr/share/edk2/x64/OVMF_CODE.4m.fd 52:54:00:07:01:12 10 32G
 argv_joined=$(printf '%s\n' "${KO_VM_QEMU_ARGV[@]}")
@@ -727,11 +783,30 @@ report_path = os.environ["STUB_SETPRIV_REPORT"]
 sock_path = os.environ["STUB_CONSOLE_SOCK"]
 qmp_path = os.environ["STUB_QMP_SOCK"]
 
-# Verify FDs 3..7 are open and inheritable, and FD 6 + FD 7 accept live clients.
+# Verify FDs 3..7 are open and inheritable, FD 6 + FD 7 accept live clients,
+# and NO unrelated inherited FDs >= 8 (e.g. FD 9) survived across exec!
 fd_results = []
 for fd in (3, 4, 5, 6, 7):
     st = os.fstat(fd)
     fd_results.append(f"fd{fd}:ok:mode={stat.S_IFMT(st.st_mode)}")
+
+fd9_state = "open"
+try:
+    os.fstat(9)
+except OSError:
+    fd9_state = "closed"
+
+extra_fds = sorted(
+    int(x) for x in os.listdir("/proc/self/fd") if int(x) >= 8
+)
+# Exclude any transient fd from os.listdir (already closed after return).
+leaked = []
+for x in extra_fds:
+    try:
+        os.fstat(x)
+        leaked.append(str(x))
+    except OSError:
+        pass
 
 def probe_sock(fd, path, payload):
     sst = os.lstat(path)
@@ -755,6 +830,8 @@ qmp_mode, qmp_echo = probe_sock(7, qmp_path, b"qmp")
 with open(report_path, "w") as f:
     f.write("ARGV:\n" + "\n".join(sys.argv[1:]) + "\n")
     f.write("FDS:" + ",".join(fd_results) + "\n")
+    f.write(f"FD9:{fd9_state}\n")
+    f.write("EXTRA_FDS:" + (",".join(leaked) if leaked else "none") + "\n")
     f.write(f"SOCK_MODE:{console_mode}\n")
     f.write(f"SOCK_ECHO:{console_echo}\n")
     f.write(f"QMP_MODE:{qmp_mode}\n")
@@ -762,15 +839,18 @@ with open(report_path, "w") as f:
 EOF
 chmod +x "$stub_bin/setpriv" || die "chmod stub setpriv failed"
 
+leaked_fd_file="$tmp_dir/leaked-secret.txt"
+printf 'DO_NOT_LEAK\n' > "$leaked_fd_file"
 setpriv_report="$tmp_dir/setpriv.report"
 if (
+  exec 9<"$leaked_fd_file"
   STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
   ko_vm_launch_with_fds \
     /usr/bin/python3 "$stub_bin/setpriv" \
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) && grep -Fqx -- "--reuid=qemu" "$setpriv_report" \
   && grep -Fqx -- "--regid=qemu" "$setpriv_report" \
@@ -784,14 +864,36 @@ if (
   && grep -Fq -- "fd5:ok" "$setpriv_report" \
   && grep -Fq -- "fd6:ok" "$setpriv_report" \
   && grep -Fq -- "fd7:ok" "$setpriv_report" \
+  && grep -Fqx -- "FD9:closed" "$setpriv_report" \
+  && grep -Fqx -- "EXTRA_FDS:none" "$setpriv_report" \
   && grep -Fqx -- "SOCK_MODE:0600" "$setpriv_report" \
   && grep -Fqx -- "SOCK_ECHO:ping" "$setpriv_report" \
   && grep -Fqx -- "QMP_MODE:0600" "$setpriv_report" \
   && grep -Fqx -- "QMP_ECHO:qmp" "$setpriv_report"; then
-  report "FD-staging launcher passes verified FDs 3..7, 0600 console.sock + qmp.sock, and drops to qemu:qemu (kvm only) via setpriv" ok
+  report "FD-staging launcher passes verified FDs 3..7, closes inherited FD 9 (zero FDs >= 8), 0600 sockets, and drops via setpriv" ok
 else
-  report "FD-staging launcher passes verified FDs 3..7, 0600 console.sock + qmp.sock, and drops to qemu:qemu (kvm only) via setpriv" no "$(cat "$setpriv_report" 2>/dev/null || echo 'no report')"
+  report "FD-staging launcher passes verified FDs 3..7, closes inherited FD 9 (zero FDs >= 8), 0600 sockets, and drops via setpriv" no "$(cat "$setpriv_report" 2>/dev/null || echo 'no report')"
 fi
+
+# Negative pre-exec lockdown sentinel test: if sentinel appears before execv,
+# launcher MUST refuse to exec setpriv/QEMU!
+: > "$lockdown_path"
+rm -f "$setpriv_report"
+if ! (
+  STUB_SETPRIV_REPORT="$setpriv_report" STUB_CONSOLE_SOCK="$launch_sock" STUB_QMP_SOCK="$launch_qmp" \
+  ko_vm_launch_with_fds \
+    /usr/bin/python3 "$stub_bin/setpriv" \
+    "$tmp_dir/fake-tap" \
+    "$tmp_dir/machines/keine/keine.qcow2" \
+    "$tmp_dir/machines/keine/OVMF_VARS.fd" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
+    qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
+) 2>/dev/null && [ ! -e "$setpriv_report" ]; then
+  report "FD-staging launcher negative: refuses exec when panic lockdown sentinel exists" ok
+else
+  report "FD-staging launcher negative: refuses exec when panic lockdown sentinel exists" no "executed setpriv despite lockdown sentinel"
+fi
+rm -f "$lockdown_path"
 
 # Negative qcow2 header validation tests (all verified on the already-opened O_NOFOLLOW FD):
 # 1. Backing file offset/size present -> MUST refuse
@@ -804,7 +906,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses image with backing file" ok
@@ -822,7 +924,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses image with external data file feature bit" ok
@@ -841,7 +943,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses non-qcow2 header magic" ok
@@ -859,7 +961,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "qcow2 header guard negative: refuses qcow2 version 1" ok
@@ -877,7 +979,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null; then
   report "FD-staging launcher negative: fstat rejects 0644 disk image" ok
@@ -895,7 +997,7 @@ if ! (
     "$tmp_dir/fake-tap" \
     "$tmp_dir/machines/keine/keine.qcow2" \
     "$tmp_dir/machines/keine/OVMF_VARS.fd" \
-    "$launch_sock" "$launch_qmp" \
+    "$launch_sock" "$launch_qmp" "$lockdown_path" \
     qemu qemu kvm "$my_uid" "$my_gid" 0 -- "${KO_VM_QEMU_ARGV[@]}"
 ) 2>/dev/null && [ -f "$launch_sock" ]; then
   report "FD-staging launcher negative: refuses to unlink non-socket regular file at console.sock" ok

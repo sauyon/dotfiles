@@ -8,10 +8,15 @@
 #   system/hosts/fujiwara/etc/tmpfiles.d/tmp.conf
 #     Preserves vendor 10d /tmp and 30d /var/tmp defaults, excludes long-lived
 #     daemon/agent/SSH/tmux/browser runtime paths, and restricts 1d cleanup
-#     strictly to disposable build/cache/review subtrees via `e`.
-#     Verified behaviorally with real `systemd-tmpfiles --root=... --clean`
-#     against aged disposable trees vs aged arbitrary /tmp PID/lock/runtime
-#     files and fresh disposable trees.
+#     strictly to explicit known disposable build/cache/review subtrees via `e`
+#     (never matching generic `mktemp -d` `tmp.*` directories).
+#     Verified behaviorally with real `systemd-tmpfiles --root=... --clean`:
+#       - past 1d / before 10d: disposable build/review/gradle/pytest trees are
+#         cleaned while arbitrary `tmp.XXXXXXXXXX` mktemp dirs, PID/lock files,
+#         and fresh builds are preserved;
+#       - past the global /tmp age: unexcluded stale files are cleaned while
+#         all `x`-excluded dirs, a live Unix domain socket, and an active
+#         `flock`-held lock file are preserved.
 #
 #   system/hosts/fujiwara/etc/tmpfiles.d/90-disable-zswap.conf
 #     Disables zswap at boot and deploy time so zswap does not double-compress
@@ -43,7 +48,16 @@ DEPLOY=./system/deploy
 fails=0; n=0
 
 tmp_dir=$(mktemp -d)
-trap 'rm -rf "$tmp_dir"' EXIT
+bg_pids=()
+cleanup() {
+  local pid
+  for pid in "${bg_pids[@]:-}"; do
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
 
 report() { # report <name> <ok?> <detail>
   n=$((n + 1))
@@ -151,6 +165,12 @@ else
   report "tmp.conf avoids unconditional --remove r/R rules on /tmp" ok
 fi
 
+if grep -Eq '^[[:space:]]*[a-zA-Z]+[[:space:]]+/tmp/tmp\.' "$TMPFILES"; then
+  report "tmp.conf does not match generic mktemp (tmp.*) directories" no "found generic /tmp/tmp.* rule in $TMPFILES"
+else
+  report "tmp.conf does not match generic mktemp (tmp.*) directories" ok
+fi
+
 missing_excl=""
 for excl in \
   "x /tmp/ssh-*" \
@@ -171,7 +191,6 @@ fi
 missing_rules=""
 for rule in \
   "e /tmp/nix-build-* - - - 1d" \
-  "e /tmp/tmp.?????????? - - - 1d" \
   "e /tmp/review-* - - - 1d" \
   "e /tmp/*-gradle-home - - - 1d" \
   "e /tmp/pytest-of-* - - - 1d" \
@@ -179,12 +198,12 @@ for rule in \
   grep -Fqx "$rule" "$TMPFILES" || missing_rules="${missing_rules:+$missing_rules, }$rule"
 done
 if [ -z "$missing_rules" ]; then
-  report "tmp.conf scopes 1d cleanup to disposable build/review/cache subtrees" ok
+  report "tmp.conf scopes 1d cleanup to explicit disposable build/review/cache subtrees" ok
 else
-  report "tmp.conf scopes 1d cleanup to disposable build/review/cache subtrees" no "missing: $missing_rules"
+  report "tmp.conf scopes 1d cleanup to explicit disposable build/review/cache subtrees" no "missing: $missing_rules"
 fi
 
-# ── 4. Behavioral isolated aged-file test with real systemd-tmpfiles ─────────
+# ── 4. Behavioral isolated aged-file tests with real systemd-tmpfiles ────────
 if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
   # 4a. Parse & validate unmodified tmp.conf against an isolated root.
   raw_root="$tmp_dir/raw-root"
@@ -200,37 +219,99 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     report "unmodified tmp.conf emits no duplicate-line warnings" ok
   fi
 
-  # 4b. Behavioral aging check: copy real tmp.conf and scale ONLY duration
-  # tokens (1d -> 1s, 10d -> 10m, 30d -> 30m) so real atime/btime/ctime/mtime
-  # aging runs end-to-end via systemd-tmpfiles --clean after a 2s wait.
-  scaled_conf="$tmp_dir/tmp-scaled.conf"
+  # 4b. Past-1d / before-10d behavioral test: scale ONLY duration tokens
+  # (1d -> 1s, 10d -> 10m, 30d -> 30m) so real atime/btime/ctime/mtime aging
+  # proves disposable build trees are cleaned while arbitrary mktemp -d
+  # directories (tmp.XXXXXXXXXX), PID/lock files, and fresh builds survive.
+  scaled_1d_conf="$tmp_dir/tmp-scaled-1d.conf"
   sed -E \
     -e 's/([[:space:]])1d$/\11s/' \
     -e 's/([[:space:]])10d$/\110m/' \
     -e 's/([[:space:]])30d$/\130m/' \
-    "$TMPFILES" > "$scaled_conf"
+    "$TMPFILES" > "$scaled_1d_conf"
 
   age_root="$tmp_dir/age-root"
   mkdir -p \
     "$age_root/tmp/nix-build-old.drv-0/sub" \
-    "$age_root/tmp/tmp.AbCdEfGhIj/build" \
     "$age_root/tmp/konmori-gradle-home/caches" \
     "$age_root/tmp/review-1234.abcdef/repo" \
     "$age_root/tmp/pytest-of-sauyon/pytest-0" \
+    "$age_root/tmp/tmp.AbCdEfGhIj/state" \
+    "$age_root/tmp/tmp.123456" \
     "$age_root/tmp/app-runtime" \
-    "$age_root/tmp/orca-session" \
     "$age_root/var/tmp"
 
   printf 'old\n' > "$age_root/tmp/nix-build-old.drv-0/sub/artifact"
-  printf 'old\n' > "$age_root/tmp/tmp.AbCdEfGhIj/build/output"
   printf 'old\n' > "$age_root/tmp/konmori-gradle-home/caches/dep.jar"
   printf 'old\n' > "$age_root/tmp/review-1234.abcdef/repo/tree.tar"
   printf 'old\n' > "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log"
+  printf 'keep\n' > "$age_root/tmp/tmp.AbCdEfGhIj/state/daemon.pid"
+  printf 'keep\n' > "$age_root/tmp/tmp.123456/work.lock"
   printf '12345\n' > "$age_root/tmp/custom-daemon.pid"
   printf 'lock\n' > "$age_root/tmp/custom-app.lock"
   printf 'state\n' > "$age_root/tmp/app-runtime/state"
-  printf 'orca\n' > "$age_root/tmp/orca-session/state"
   printf 'notes\n' > "$age_root/tmp/review-notes.md"
+
+  # 4c. Past-global-age behavioral test (set up before the single sleep so both
+  # subtests share one 2s aging window): scale 1d, 10d, and 30d all to 1s to
+  # prove exclusions, a real live Unix domain socket, and a real flock-held
+  # lock file survive even when the global /tmp sweep deletes aged unexcluded
+  # files.
+  scaled_global_conf="$tmp_dir/tmp-scaled-global.conf"
+  sed -E \
+    -e 's/([[:space:]])(1d|10d|30d)$/\11s/' \
+    "$TMPFILES" > "$scaled_global_conf"
+
+  global_root="$tmp_dir/global-root"
+  mkdir -p \
+    "$global_root/tmp/nix-build-global.drv-0/sub" \
+    "$global_root/tmp/orca-session" \
+    "$global_root/tmp/.orca-daemon-1000" \
+    "$global_root/tmp/oacp-1000/run" \
+    "$global_root/tmp/codex-daemon-1000" \
+    "$global_root/tmp/ssh-agent-1234" \
+    "$global_root/tmp/tmux-1000" \
+    "$global_root/tmp/scoped_dirAbC123" \
+    "$global_root/var/tmp"
+
+  printf 'stale\n' > "$global_root/tmp/stale-unexcluded.txt"
+  printf 'old\n' > "$global_root/tmp/nix-build-global.drv-0/sub/obj"
+  printf 'orca\n' > "$global_root/tmp/orca-session/state"
+  printf 'daemon\n' > "$global_root/tmp/.orca-daemon-1000/meta"
+  printf 'oacp\n' > "$global_root/tmp/oacp-1000/run/adb.log"
+  printf 'codex\n' > "$global_root/tmp/codex-daemon-1000/pid"
+  printf 'ssh\n' > "$global_root/tmp/ssh-agent-1234/info"
+  printf 'tmux\n' > "$global_root/tmp/tmux-1000/default"
+  printf 'browser\n' > "$global_root/tmp/scoped_dirAbC123/cache"
+
+  # Hold a real BSD flock on an unexcluded file in /tmp.
+  flock_file="$global_root/tmp/active-flock.lock"
+  : > "$flock_file"
+  have_flock=0
+  if command -v flock >/dev/null 2>&1; then
+    have_flock=1
+    flock "$flock_file" sleep 30 &
+    bg_pids+=("$!")
+  fi
+
+  # Bind a real listening Unix domain socket in /tmp (unexcluded path).
+  live_sock="$global_root/tmp/live-service.sock"
+  have_sock=0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$live_sock" <<'PY' &
+import os, socket, sys, time
+path = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+s.listen(1)
+time.sleep(30)
+PY
+    bg_pids+=("$!")
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      [ -S "$live_sock" ] && { have_sock=1; break; }
+      sleep 0.1
+    done
+  fi
 
   sleep 2
 
@@ -238,44 +319,93 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
   mkdir -p "$age_root/tmp/nix-build-fresh.drv-0"
   printf 'fresh\n' > "$age_root/tmp/nix-build-fresh.drv-0/active"
 
-  if clean_out=$(systemd-tmpfiles --root="$age_root" --clean "$scaled_conf" 2>&1); then
-    report "scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" ok
+  if clean_out=$(systemd-tmpfiles --root="$age_root" --clean "$scaled_1d_conf" 2>&1); then
+    report "1d-vs-10d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" ok
   else
-    report "scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$clean_out"
+    report "1d-vs-10d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$clean_out"
   fi
 
   stale_remaining=""
   for p in \
     "$age_root/tmp/nix-build-old.drv-0/sub/artifact" \
-    "$age_root/tmp/tmp.AbCdEfGhIj/build/output" \
     "$age_root/tmp/konmori-gradle-home/caches/dep.jar" \
     "$age_root/tmp/review-1234.abcdef/repo/tree.tar" \
     "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log"; do
     [ -e "$p" ] && stale_remaining="${stale_remaining:+$stale_remaining, }${p#"$age_root"}"
   done
   if [ -z "$stale_remaining" ]; then
-    report "aged disposable build/review/gradle/pytest trees are cleaned" ok
+    report "aged explicit disposable build/review/gradle/pytest trees are cleaned at 1d" ok
   else
-    report "aged disposable build/review/gradle/pytest trees are cleaned" no "still present: $stale_remaining"
+    report "aged explicit disposable build/review/gradle/pytest trees are cleaned at 1d" no "still present: $stale_remaining"
   fi
 
   missing_preserved=""
   for p in \
+    "$age_root/tmp/tmp.AbCdEfGhIj/state/daemon.pid" \
+    "$age_root/tmp/tmp.123456/work.lock" \
     "$age_root/tmp/custom-daemon.pid" \
     "$age_root/tmp/custom-app.lock" \
     "$age_root/tmp/app-runtime/state" \
-    "$age_root/tmp/orca-session/state" \
     "$age_root/tmp/review-notes.md" \
     "$age_root/tmp/nix-build-fresh.drv-0/active"; do
     [ -e "$p" ] || missing_preserved="${missing_preserved:+$missing_preserved, }${p#"$age_root"}"
   done
   if [ -z "$missing_preserved" ]; then
-    report "aged arbitrary /tmp PID/lock/runtime files, excluded dirs, and fresh builds are preserved" ok
+    report "aged arbitrary mktemp (tmp.*) dirs, PID/lock/runtime files, and fresh builds are preserved at 1d" ok
   else
-    report "aged arbitrary /tmp PID/lock/runtime files, excluded dirs, and fresh builds are preserved" no "unexpectedly removed: $missing_preserved"
+    report "aged arbitrary mktemp (tmp.*) dirs, PID/lock/runtime files, and fresh builds are preserved at 1d" no "unexpectedly removed: $missing_preserved"
+  fi
+
+  if global_out=$(systemd-tmpfiles --root="$global_root" --clean "$scaled_global_conf" 2>&1); then
+    report "past-global-age scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" ok
+  else
+    report "past-global-age scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$global_out"
+  fi
+
+  if [ ! -e "$global_root/tmp/stale-unexcluded.txt" ] && [ ! -e "$global_root/tmp/nix-build-global.drv-0/sub/obj" ]; then
+    report "past global /tmp age: unexcluded stale file and aged disposable build are removed" ok
+  else
+    report "past global /tmp age: unexcluded stale file and aged disposable build are removed" no "stale control files survived global clean"
+  fi
+
+  excl_missing=""
+  for p in \
+    "$global_root/tmp/orca-session/state" \
+    "$global_root/tmp/.orca-daemon-1000/meta" \
+    "$global_root/tmp/oacp-1000/run/adb.log" \
+    "$global_root/tmp/codex-daemon-1000/pid" \
+    "$global_root/tmp/ssh-agent-1234/info" \
+    "$global_root/tmp/tmux-1000/default" \
+    "$global_root/tmp/scoped_dirAbC123/cache"; do
+    [ -e "$p" ] || excl_missing="${excl_missing:+$excl_missing, }${p#"$global_root"}"
+  done
+  if [ -z "$excl_missing" ]; then
+    report "past global /tmp age: all x-excluded daemon/agent/SSH/tmux/browser dirs are preserved" ok
+  else
+    report "past global /tmp age: all x-excluded daemon/agent/SSH/tmux/browser dirs are preserved" no "unexpectedly removed: $excl_missing"
+  fi
+
+  if [ "$have_sock" -eq 1 ]; then
+    if [ -S "$live_sock" ]; then
+      report "past global /tmp age: active listening Unix domain socket is preserved" ok
+    else
+      report "past global /tmp age: active listening Unix domain socket is preserved" no "live Unix socket was removed"
+    fi
+  else
+    echo "skip - python3 unavailable; skipping live Unix socket test"
+  fi
+
+  if [ "$have_flock" -eq 1 ]; then
+    if [ -e "$flock_file" ]; then
+      report "past global /tmp age: active flock-held lock file is preserved" ok
+    else
+      report "past global /tmp age: active flock-held lock file is preserved" no "flock-held lock file was removed"
+    fi
+  else
+    echo "skip - flock unavailable; skipping active flock test"
   fi
 else
-  echo "skip - systemd-tmpfiles not available; skipping isolated aged-file test"
+  echo "skip - systemd-tmpfiles not available; skipping isolated aged-file tests"
 fi
 
 # ── 5. Behavioral host-gate tests on extracted system/deploy block ───────────

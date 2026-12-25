@@ -21,14 +21,14 @@
 
 pkgs.buildGoModule rec {
   pname = "gascity";
-  version = "1.5.1";
-  commit = "4f698fe2a7eefae49e545c5e38189f1b63fb9b39";
+  version = "1.5.3";
+  commit = "586ec41cd57f17de6108a925c30deb3ca81d5366";
 
   src = pkgs.fetchFromGitHub {
     owner = "gastownhall";
     repo = "gascity";
     rev = "v${version}";
-    hash = "sha256-ZvMkHGt6qG2CME1a+cE/lltB9tfG0nsKXpyExgYuiM4=";
+    hash = "sha256-rWZsV9Yugvrkt8thU8dG/gpXjtG9XEJOABTHQOPelEA=";
   };
 
   patches = [
@@ -41,7 +41,7 @@ pkgs.buildGoModule rec {
     ../patches/gascity-no-usage-metrics.patch
   ];
 
-  vendorHash = "sha256-m5hgZE7DLwdpDSgt91A1PgJnRopzBXndppNT5hDywdo=";
+  vendorHash = "sha256-6CBls5FwmII0NHJ/kggBIBsKoQQi44FC2oBfmxQP1yQ=";
 
   subPackages = [ "cmd/gc" ];
 

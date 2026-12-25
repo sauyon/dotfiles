@@ -17,15 +17,15 @@
 # which is a different packaging shape (bundle, not tarball + patchelf); add it
 # the day a darwin host actually wants Delta rather than blind.
 let
-  version = "0.31.3";
+  version = "0.33.0";
 
-  # Upstream did not publish a linux-aarch64 tarball for 0.31.3 (and no host
-  # here is aarch64-linux). Re-add aarch64-linux if/when upstream resumes it.
+  # Upstream stopped publishing linux-aarch64 tarballs (and no host here is
+  # aarch64-linux). Re-add aarch64-linux if/when upstream resumes it.
   platformSpec = system:
     {
       x86_64-linux = {
         arch = "x86_64";
-        hash = "sha256-K6MjmdOk/LP9AqExp3UL1tuWQ3O5ZiHLrRUmdPYrVf8=";
+        hash = "sha256-lZADQhEOUdw2aoD2AzhtepsNyj1Lz11h8A31sk9JM/A=";
       };
     }.${system} or null;
 in

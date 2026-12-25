@@ -20,7 +20,7 @@
 # Linux x86_64 only: Discord is installed only on desktop Linux hosts in
 # home.nix (`!isDarwin && isDesktop`).
 let
-  version = "2.0.101652";
+  version = "2.0.102204";
   channel = "stable";
   appId = "com.discord.libdiscord";
 
@@ -28,7 +28,7 @@ let
     {
       x86_64-linux = {
         arch = "x64";
-        hash = "sha256:517779a5488151314e0a28b02376509be896c05ecbfe235fd062693bf91a64dd";
+        hash = "sha256:5c07dec9a82f8b5510b1d90e95fb71ce053b2c0067a0a7b23f3b4768f601a46b";
       };
     }.${system} or null;
 in

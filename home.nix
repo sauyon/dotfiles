@@ -550,10 +550,10 @@ let
   # on other hosts.
   clawpatrol = pkgs.stdenv.mkDerivation rec {
     pname = "clawpatrol";
-    version = "0.5.15";
+    version = "0.5.16";
     src = pkgs.fetchurl {
       url = "https://github.com/denoland/clawpatrol/releases/download/v${version}/clawpatrol-linux-amd64";
-      sha256 = "dc68ac3f6b610f51804502a9fbe753502498e3e82be381d120df039f262a546c";
+      sha256 = "5338c44dcfe3c059b01e64233fa5bd9440d80aaecd8d28de2b2c61f969267407";
     };
     dontUnpack = true;
     nativeBuildInputs = [ pkgs.autoPatchelfHook ];
@@ -3809,8 +3809,8 @@ in
       # lock froze in 2025-03, so a fresh-looking master commit downgrades every
       # addon. tests/nur-pin.sh checks both the branch and the bitwarden version.
       nur = import (builtins.fetchTarball {
-        url = "https://github.com/nix-community/NUR/archive/933ce2741a9749513f0ecc8f17d739d34fe43fe8.tar.gz";
-        sha256 = "sha256-GjLTHHFPIqJGnZkTgIb6K96BA8BiOjPTSvsRtbEGphk=";
+        url = "https://github.com/nix-community/NUR/archive/9871f0e279ae0d369a871c6d6d8f02927ea16078.tar.gz";
+        sha256 = "sha256-MvCUtqNZRbQH5PRruUmPc5EnKtejnNLQxARkIZZHge8=";
       }) {
         nurpkgs = prev;
         pkgs = prev;
@@ -3927,7 +3927,7 @@ in
       });
     })
     (final: prev: {
-      # Pin coder to match the RDE server (rde.modular.com runs v2.37.4); the
+      # Pin coder to match the RDE server (rde.modular.com runs v2.39.6); the
       # CLI warns on every invocation about a client/server mismatch, in either
       # direction. nixpkgs drifts to both sides of the server — 2.28.6 when this
       # pin was first written, 2.36.6 as of an earlier bump — so the pin stays
@@ -3936,7 +3936,7 @@ in
       # fetches a prebuilt release tarball, so bumping is a version + per-system
       # hash swap (no Go/frontend rebuild).
       coder = prev.coder.overrideAttrs (old: rec {
-        version = "2.37.4";
+        version = "2.39.6";
         # Drop the terraform PATH wrapper: terraform is unfree (never cached) and
         # only wraps coder to run provisioners locally, which the client never does.
         postInstall = "";
@@ -3953,10 +3953,10 @@ in
             in
             "https://github.com/coder/coder/releases/download/v${version}/coder_${version}_${systemName}.${ext}";
           hash = {
-            x86_64-linux = "sha256-57tsCNejf9YciosdZcYS+muE3JWiPx6HwOhEADfssSw=";
-            aarch64-linux = "sha256-ZGUSW1dCPnW/VJNVVpW6SHujC3MWEVgEveXeQRrg8XY=";
-            x86_64-darwin = "sha256-xVPJkWkpsJos1FxQxvCwJuKIx0V3jje8i2miYzOX5Sk=";
-            aarch64-darwin = "sha256-xeO1MB+OesIzXHC8l+jd1em7GjkMn3d1gXEJyQueWHA=";
+            x86_64-linux = "sha256-manECAy5pa/GJiDNMqmUqcW30VW4r5IgbUUEeWUdieA=";
+            aarch64-linux = "sha256-aT3IixTr7JUqLBV1rgJ4HaffNSB/4OX9LpgRCIyDqQw=";
+            x86_64-darwin = "sha256-V65lDDHi7Xwjhxb1KR2MB5NY8gxbsnQWHNfCkCrN790=";
+            aarch64-darwin = "sha256-VrAZyEGiIfuW+QuYWlwVn+tZtYQo4uXbL2E6lVNNgQ0=";
           }.${prev.stdenvNoCC.hostPlatform.system};
         };
       });
@@ -3964,14 +3964,14 @@ in
     (final: prev: {
       claude-agent-acp = (prev.buildNpmPackage.override { nodejs = patchedNodejs_24; }) rec {
         pname = "claude-agent-acp";
-        version = "0.116.0";
+        version = "0.120.0";
         src = prev.fetchFromGitHub {
           owner = "agentclientprotocol";
           repo = "claude-agent-acp";
           rev = "v${version}";
-          hash = "sha256-RurO2ZRMhc2IzMX3065PDXeIlYq9rPnWXbaP/qDDpXo=";
+          hash = "sha256-48Z0QI2tnaaq82ZziqUlNCdk18KjZ6fQklQJTcg2eC0=";
         };
-        npmDepsHash = "sha256-fnUQvu/RwXTw/Q2BE/5YzaJnqdlk8f0c2IdiuxhmnpM=";
+        npmDepsHash = "sha256-VUiPAn0Fm4pYlfWkt5vF9HT/jwOv9sOVfUG0AqQerCM=";
         dontNpmPrune = true;
       };
     })
@@ -4545,10 +4545,8 @@ in
       enable = !isDarwin && isDesktop;
       systemd.enable = !isDarwin && isDesktop;
       # Waybar 0.16.0 (nixpkgs) ships Alexays/waybar PR #5013, the Hyprland
-      # Lua IPC dispatch fix the old master pin existed for; the pin is gone.
-      # cavaSupport=false: we don't use cava, and the subproject resolves
-      # against a libcava that may not match the release's vendored copy.
-      package = pkgs.waybar.override { cavaSupport = false; };
+      # Lua IPC dispatch fix the old master pin existed for; stock pkgs.waybar
+      # matches nixpkgs' libcava and hits cache.nixos.org directly.
       settings = [
         (shared // {
           output = [ "eDP-1" ];

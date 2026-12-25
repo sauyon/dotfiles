@@ -74,8 +74,8 @@ jobs:
           set -eu
           export DRV=$(cat /tmp/drv)
           nix shell \
-            github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b#vulnix \
-            github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b#jq \
+            github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575#vulnix \
+            github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575#jq \
             -c sh -c '
               vulnix --json "$DRV" > vulnix.json || true
               count=$(jq "length" vulnix.json)

@@ -347,6 +347,9 @@ fi
 
 dest_fuji="$D/Kon-fujiwara.nmconnection"
 stage_live "$dest_fuji" "$FAKE_PRIV" "$FAKE_PEER"
+# Seed the stale travel LAN routes on the simulated live profile to prove
+# install_wg_profile strips them rather than carrying them forward.
+printf 'route2=10.0.7.0/24\nroute3=10.0.10.0/24\n' >> "$dest_fuji"
 if install_wg_profile "$FUJI_TEMPLATE" "$dest_fuji" "$D/wg-endpoint" >/dev/null 2>&1 \
    && grep -qF "private-key=$FAKE_PRIV" "$dest_fuji" \
    && grep -qF "[wireguard-peer.$FAKE_PEER]" "$dest_fuji" \
@@ -355,6 +358,50 @@ if install_wg_profile "$FUJI_TEMPLATE" "$dest_fuji" "$D/wg-endpoint" >/dev/null 
   report "Kon-fujiwara splices key/peer/endpoint and sets route-metric=700" ok
 else
   report "Kon-fujiwara splices key/peer/endpoint and sets route-metric=700" no "splice or route-metric failed"
+fi
+
+# fujiwara is on the home 10.0.0.0/16 LAN (enp191s0). Injecting /24 travel LAN
+# routes (10.0.7.0/24, 10.0.10.0/24) beats enp191s0's /16 by longest-prefix
+# match regardless of route-metric=700 and hijacks direct home LAN traffic (e.g.
+# to kujira/mari) over the tunnel. Keep only the WireGuard overlay routes.
+fuji_tmpl_v4=$(awk '/^\[/{sec=$0; next} sec=="[ipv4]" && /^route[0-9]+=/' "$FUJI_TEMPLATE")
+fuji_tmpl_v6=$(awk '/^\[/{sec=$0; next} sec=="[ipv6]" && /^route[0-9]+=/' "$FUJI_TEMPLATE")
+fuji_dest_v4=$(awk '/^\[/{sec=$0; next} sec=="[ipv4]" && /^route[0-9]+=/' "$dest_fuji")
+fuji_dest_v6=$(awk '/^\[/{sec=$0; next} sec=="[ipv6]" && /^route[0-9]+=/' "$dest_fuji")
+
+if [ "$fuji_tmpl_v4" = 'route1=10.9.0.0/24' ] \
+   && [ "$fuji_dest_v4" = 'route1=10.9.0.0/24' ] \
+   && [ "$fuji_tmpl_v6" = 'route1=fd38:b020:137a:f48f::/64' ] \
+   && [ "$fuji_dest_v6" = 'route1=fd38:b020:137a:f48f::/64' ]; then
+  report "Kon-fujiwara routes only the WireGuard overlay (10.9.0.0/24, fd38:b020:137a:f48f::/64)" ok
+else
+  report "Kon-fujiwara routes only the WireGuard overlay (10.9.0.0/24, fd38:b020:137a:f48f::/64)" no \
+    "tmpl v4=[$fuji_tmpl_v4] v6=[$fuji_tmpl_v6]; dest v4=[$fuji_dest_v4] v6=[$fuji_dest_v6]"
+fi
+
+if ! grep -v '^[[:space:]]*#' "$FUJI_TEMPLATE" | grep -qE '(^route[0-9]+=10\.0\.|10\.0\.7\.0/24|10\.0\.10\.0/24)' \
+   && ! grep -v '^[[:space:]]*#' "$dest_fuji" | grep -qE '(^route[0-9]+=10\.0\.|10\.0\.7\.0/24|10\.0\.10\.0/24)'; then
+  report "Kon-fujiwara does not inject home-LAN travel routes (10.0.7.0/24, 10.0.10.0/24)" ok
+else
+  report "Kon-fujiwara does not inject home-LAN travel routes (10.0.7.0/24, 10.0.10.0/24)" no \
+    "found stale 10.0.x.0/24 route in Kon-fujiwara template or installed profile"
+fi
+
+# Kon-shiori (roaming laptop) must keep its travel LAN routes intact alongside
+# the WireGuard overlay routes.
+shiori_tmpl_v4=$(awk '/^\[/{sec=$0; next} sec=="[ipv4]" && /^route[0-9]+=/' "$TEMPLATE")
+shiori_tmpl_v6=$(awk '/^\[/{sec=$0; next} sec=="[ipv6]" && /^route[0-9]+=/' "$TEMPLATE")
+shiori_v4=$(awk '/^\[/{sec=$0; next} sec=="[ipv4]" && /^route[0-9]+=/' "$dest")
+shiori_v6=$(awk '/^\[/{sec=$0; next} sec=="[ipv6]" && /^route[0-9]+=/' "$dest")
+expected_shiori_v4=$(printf '%s\n%s\n%s' 'route1=10.9.0.0/24' 'route2=10.0.7.0/24' 'route3=10.0.10.0/24')
+if [ "$shiori_tmpl_v4" = "$expected_shiori_v4" ] \
+   && [ "$shiori_v4" = "$expected_shiori_v4" ] \
+   && [ "$shiori_tmpl_v6" = 'route1=fd38:b020:137a:f48f::/64' ] \
+   && [ "$shiori_v6" = 'route1=fd38:b020:137a:f48f::/64' ]; then
+  report "Kon-shiori keeps overlay and roaming travel LAN routes untouched" ok
+else
+  report "Kon-shiori keeps overlay and roaming travel LAN routes untouched" no \
+    "tmpl v4=[$shiori_tmpl_v4] v6=[$shiori_tmpl_v6]; dest v4=[$shiori_v4] v6=[$shiori_v6]"
 fi
 
 run_hook() { # run_hook <host> <iface> <action>

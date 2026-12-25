@@ -132,7 +132,7 @@ where it gates the build instead of being checked after the fact.
 ./tests/hyprlock-pending-race.sh # reads the pinned hyprlock source, 5 cases
 ./tests/hyprland-graceful-exit.sh # drives the built script under a stub hyprctl
 ./tests/bootstrap-ssh-finalize.sh # drives install/finalize-ssh.sh, stubbed systemctl
-./tests/kon-wireguard-profile.sh # sources system/network.sh, drives 36 cases incl. PSK carry-over
+./tests/kon-wireguard-profile.sh # sources system/network.sh, drives 39 cases incl. PSK carry-over and route isolation
 ./tests/ssh-pqc.sh               # sshd 05-pqc.conf and evaluated client PQC rules, 15 cases
 ./tests/claude-main-edit-guard.sh # drives the evaluated PreToolUse hook, 19 cases on throwaway repos
 ./tests/nur-pin.sh               # NUR pin is on main, not master; zen bitwarden within 6 months of desktop, per host

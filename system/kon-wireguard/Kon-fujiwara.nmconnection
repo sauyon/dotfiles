@@ -14,9 +14,12 @@
 #   endpoint                  the home server's address, @WG_ENDPOINT@
 #
 # Split tunnel: allowed-ips=0.0.0.0/0;::/0; with ip{4,6}-auto-default-route=false
-# and explicit route= lines for the overlay and cluster subnets. route-metric=700
-# sits above home Ethernet (100) and home Wi-Fi (600) so local LAN traffic stays
-# direct when fujiwara is at home instead of hairpinning through the tunnel.
+# and explicit route= lines for the WireGuard overlay only (10.9.0.0/24 and
+# fd38:b020:137a:f48f::/64). Unlike Kon-shiori (roaming laptop), fujiwara sits
+# on the home 10.0.0.0/16 LAN (enp191s0): adding /24 travel LAN routes
+# (10.0.7.0/24, 10.0.10.0/24) would beat enp191s0's /16 by longest-prefix match
+# regardless of route-metric=700 and hijack direct home LAN traffic (e.g. to
+# kujira/mari) through the tunnel.
 
 [connection]
 id=Kon-fujiwara
@@ -42,8 +45,6 @@ dns-search=ko.ag;
 never-default=true
 route-metric=700
 route1=10.9.0.0/24
-route2=10.0.7.0/24
-route3=10.0.10.0/24
 
 [ipv6]
 method=manual

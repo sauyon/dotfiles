@@ -179,6 +179,48 @@ for tok in -before-sha256 -before-kids -mode -reason; do
   fi
 done
 
+for tok in "node-deploy request" "node-deploy dispatch" "node-deploy status"; do
+  if grep -Fq -- "$tok" <<<"$help_out"; then
+    pass "$host: --help documents $tok"
+  else
+    fail "$host" "--help missing '$tok'"
+  fi
+done
+
+for nd_sub in request dispatch status; do
+  nd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy "$nd_sub" --help 2>&1 || true)
+  if grep -Fq "Usage of node-deploy $nd_sub:" <<<"$nd_out"; then
+    pass "$host: ko-auth node-deploy $nd_sub --help prints usage"
+  else
+    fail "$host" "ko-auth node-deploy $nd_sub --help missing 'Usage of node-deploy $nd_sub:' (got: $nd_out)"
+  fi
+done
+
+nd_req_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy request --help 2>&1 || true)
+for tok in -commit -nodes -action -allow-reboot -modifies-deploy-verifier -reason -ttl; do
+  if grep -Fq -- "$tok" <<<"$nd_req_help"; then
+    pass "$host: ko-auth node-deploy request --help documents $tok"
+  else
+    fail "$host" "ko-auth node-deploy request --help missing '$tok'"
+  fi
+done
+
+nd_disp_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy dispatch --help 2>&1 || true)
+for tok in -rollout -node; do
+  if grep -Fq -- "$tok" <<<"$nd_disp_help"; then
+    pass "$host: ko-auth node-deploy dispatch --help documents $tok"
+  else
+    fail "$host" "ko-auth node-deploy dispatch --help missing '$tok'"
+  fi
+done
+
+nd_stat_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy status --help 2>&1 || true)
+if grep -Fq -- "-rollout" <<<"$nd_stat_help"; then
+  pass "$host: ko-auth node-deploy status --help documents -rollout"
+else
+  fail "$host" "ko-auth node-deploy status --help missing '-rollout'"
+fi
+
 for scope in gcp:admin kms:decrypt; do
   config_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" gcp-config --scope "$scope" \
     --audience //iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/ko-auth/providers/secguard 2>&1)
@@ -314,6 +356,29 @@ check_fail_contains "device-jwks-changed requires a reason before network access
 check_fail_contains "device-jwks-changed rejects invalid mode before network access" 1 \
   "invalid --mode" \
   device-jwks-changed --before-sha256 deadbeef --mode invalid --reason "test JWKS alert"
+
+# node-deploy offline fail-closed validation
+check_fail_contains "node-deploy requires subcommand" 1 \
+  "subcommand required: request, dispatch, or status" \
+  node-deploy
+check_fail_contains "node-deploy request rejects unknown node before network access" 1 \
+  "unknown cluster node" \
+  node-deploy request --commit 0000000000000000000000000000000000000000 --nodes bogus-node --reason "test node-deploy"
+check_fail_contains "node-deploy request rejects malformed commit SHA before network access" 1 \
+  "40 lowercase hex characters" \
+  node-deploy request --commit deadbeef --nodes keine --reason "test node-deploy"
+check_fail_contains "node-deploy request requires reason before network access" 1 \
+  "--reason is required" \
+  node-deploy request --commit 0000000000000000000000000000000000000000 --nodes keine
+check_fail_contains "node-deploy dispatch requires rollout and node" 1 \
+  "--rollout and --node are required" \
+  node-deploy dispatch
+check_fail_contains "node-deploy dispatch rejects unknown node before network access" 1 \
+  "unknown cluster node" \
+  node-deploy dispatch --rollout roll_123 --node bogus-node
+check_fail_contains "node-deploy status requires rollout" 1 \
+  "--rollout is required" \
+  node-deploy status
 
 check_fail_contains "kube-exec kube:view fails closed without cached session" 1 \
   "ko-auth request --target kube --scope kube:view --reason" \

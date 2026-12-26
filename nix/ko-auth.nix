@@ -48,7 +48,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
+    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke "node-deploy request" "node-deploy dispatch" "node-deploy status" kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
       case "$help_out" in
         *"$tok"*) ;;
         *)
@@ -120,6 +120,52 @@ pkgs.buildGoModule {
           ;;
       esac
     done
+
+    for nd_sub in request dispatch status; do
+      nd_out=$("$out/bin/ko-auth" node-deploy "$nd_sub" --help 2>&1 || true)
+      case "$nd_out" in
+        *"Usage of node-deploy $nd_sub:"*) ;;
+        *)
+          echo "ko-auth node-deploy $nd_sub --help missing usage" >&2
+          echo "$nd_out" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    nd_req_help=$("$out/bin/ko-auth" node-deploy request --help 2>&1 || true)
+    for tok in -commit -nodes -action -allow-reboot -modifies-deploy-verifier -reason -ttl; do
+      case "$nd_req_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth node-deploy request --help missing expected token '$tok'" >&2
+          echo "$nd_req_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    nd_disp_help=$("$out/bin/ko-auth" node-deploy dispatch --help 2>&1 || true)
+    for tok in -rollout -node; do
+      case "$nd_disp_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth node-deploy dispatch --help missing expected token '$tok'" >&2
+          echo "$nd_disp_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    nd_stat_help=$("$out/bin/ko-auth" node-deploy status --help 2>&1 || true)
+    case "$nd_stat_help" in
+      *"-rollout"*) ;;
+      *)
+        echo "ko-auth node-deploy status --help missing expected token '-rollout'" >&2
+        echo "$nd_stat_help" >&2
+        exit 1
+        ;;
+    esac
 
     for scope in gcp:admin kms:decrypt; do
       config_out=$("$out/bin/ko-auth" gcp-config --scope "$scope" \
@@ -249,6 +295,26 @@ pkgs.buildGoModule {
     assert_fail_contains "kube-exec kube:breakglass fails closed without cached session" \
       "ko-auth request --target kube --scope kube:breakglass --reason" \
       kube-exec --scope kube:breakglass
+
+    # node-deploy offline fail-closed validation
+    assert_fail_contains "node-deploy requires subcommand" \
+      "subcommand required: request, dispatch, or status" \
+      node-deploy
+    assert_fail_contains "node-deploy request rejects unknown node before network access" \
+      "unknown cluster node" \
+      node-deploy request --commit 0000000000000000000000000000000000000000 --nodes bogus-node --reason installCheck
+    assert_fail_contains "node-deploy request rejects bad commit SHA before network access" \
+      "40 lowercase hex characters" \
+      node-deploy request --commit deadbeef --nodes keine --reason installCheck
+    assert_fail_contains "node-deploy request requires reason before network access" \
+      "--reason is required" \
+      node-deploy request --commit 0000000000000000000000000000000000000000 --nodes keine
+    assert_fail_contains "node-deploy dispatch requires rollout and node" \
+      "--rollout and --node are required" \
+      node-deploy dispatch
+    assert_fail_contains "node-deploy status requires rollout" \
+      "--rollout is required" \
+      node-deploy status
 
     runHook postInstallCheck
   '';

@@ -9,9 +9,11 @@
 #   * Building `ko-auth` for this host produces a working, statically linked
 #     `bin/ko-auth` whose `--help` exposes all subcommands (`request`,
 #     `gcp-exec`, `gcp-config`, `device-jwks-changed`, `kube-exec`, `mail-exec`,
-#     `token`, `status`, `revoke`), each subcommand prints its flag usage
-#     (including GCP admin/KMS decrypt scopes, mail scopes, `-mail-send-file`,
-#     `kube:secrets`, `kube:breakglass`, and `-namespace`), `gcp-config` emits
+#     `token`, `status`, `revoke`, `node-deploy`), each subcommand prints its
+#     flag usage (including approval-window `1m-30m; default 15m` / `default
+#     30m30s`, `node-deploy` `request`/`dispatch`/`status`, GCP admin/KMS
+#     decrypt scopes, mail scopes, `-mail-send-file`, `kube:secrets`,
+#     `kube:breakglass`, and `-namespace`), `gcp-config` emits
 #     keyless external-account JSON without network access,
 #     `kube:secrets` / `--namespace` / `kube:breakglass` validation holds,
 #     `gcp-exec` / `kube-exec` fail closed without a cached session with an
@@ -149,6 +151,39 @@ for sub in request gcp-exec gcp-config device-jwks-changed kube-exec mail-exec t
     pass "$host: ko-auth $sub --help prints usage"
   else
     fail "$host" "ko-auth $sub --help missing 'Usage of $sub:' (got: $sub_out)"
+  fi
+done
+
+request_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" request --help 2>&1 || true)
+for tok in -approval-window "1m-30m; default 15m" "default 30m30s"; do
+  if grep -Fq -- "$tok" <<<"$request_help"; then
+    pass "$host: ko-auth request --help documents $tok"
+  else
+    fail "$host" "ko-auth request --help missing '$tok'"
+  fi
+done
+
+if grep -Fq "node-deploy" <<<"$help_out"; then
+  pass "$host: --help documents subcommand node-deploy"
+else
+  fail "$host" "--help missing subcommand node-deploy"
+fi
+
+for nd_sub in request dispatch status; do
+  nd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy "$nd_sub" --help 2>&1 || true)
+  if grep -Fq "Usage of node-deploy $nd_sub:" <<<"$nd_out"; then
+    pass "$host: ko-auth node-deploy $nd_sub --help prints usage"
+  else
+    fail "$host" "ko-auth node-deploy $nd_sub --help missing 'Usage of node-deploy $nd_sub:' (got: $nd_out)"
+  fi
+done
+
+nd_req_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy request --help 2>&1 || true)
+for tok in -commit -nodes -action "default 30m30s"; do
+  if grep -Fq -- "$tok" <<<"$nd_req_help"; then
+    pass "$host: ko-auth node-deploy request --help documents $tok"
+  else
+    fail "$host" "ko-auth node-deploy request --help missing '$tok'"
   fi
 done
 

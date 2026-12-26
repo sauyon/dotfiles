@@ -48,7 +48,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
+    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke node-deploy kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
       case "$help_out" in
         *"$tok"*) ;;
         *)
@@ -71,6 +71,42 @@ pkgs.buildGoModule {
             ;;
         esac
       done
+    done
+
+    request_help=$("$out/bin/ko-auth" request --help 2>&1 || true)
+    for tok in -approval-window "1m-30m; default 15m" "default 30m30s"; do
+      case "$request_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth request --help missing expected token '$tok'" >&2
+          echo "$request_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    for nd_sub in request dispatch status; do
+      nd_out=$("$out/bin/ko-auth" node-deploy "$nd_sub" --help 2>&1 || true)
+      case "$nd_out" in
+        *"Usage of node-deploy $nd_sub:"*) ;;
+        *)
+          echo "ko-auth node-deploy $nd_sub --help missing usage" >&2
+          echo "$nd_out" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    nd_req_help=$("$out/bin/ko-auth" node-deploy request --help 2>&1 || true)
+    for tok in -commit -nodes -action "default 30m30s"; do
+      case "$nd_req_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth node-deploy request --help missing expected token '$tok'" >&2
+          echo "$nd_req_help" >&2
+          exit 1
+          ;;
+      esac
     done
 
     for sub in gcp-config gcp-exec device-jwks-changed; do

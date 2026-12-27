@@ -175,7 +175,10 @@ cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
        [ -n "$tok" ]
        builtin printf "https://oauth2:%s@forge.ko.ag\n" "$tok" > "$cred"
        unset tok
-       git config --file "$HOME/.gitconfig" credential.https://forge.ko.ag.helper "store --file=$cred"
+       if ! git config --file "$HOME/.gitconfig" credential.https://forge.ko.ag.helper "store --file=$cred"; then
+         shred -u "$cred" 2>/dev/null || rm -f "$cred"
+         exit 1
+       fi
      '
      ```
 
@@ -256,11 +259,10 @@ checksummed mise), so nothing else needs to be installed first.
    `99-bootstrap` sudoers drop-in from step 3.
 
 Then log in again (`exec zsh -l` on a console that predates the switch), sign in
-to Forgejo via `fj -H forge.ko.ag auth login` (Step 0), run the Step 4a cleanup
-commands (`git config --file ~/.gitconfig --unset credential.https://forge.ko.ag.helper 2>/dev/null || true`
-and `shred -u ~/.git-credentials-bootstrap 2>/dev/null || rm -f ~/.git-credentials-bootstrap`)
-and revoke the temporary token in Forgejo (do the same if pre-flight or
-`bootstrap` failed or was abandoned), and `start-hyprland`.
+to Forgejo via `fj -H forge.ko.ag auth login` (Step 0), and — **only if** Step
+4a's temporary Forgejo token setup succeeded — follow the Step 4a cleanup and
+revocation instructions (skip cleanup if you used pre-staged inputs or if Step
+4a setup failed/refused), then `start-hyprland`.
 
 ## 5. Afterwards
 

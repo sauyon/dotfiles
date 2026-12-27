@@ -138,10 +138,50 @@ cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
 4. Add `<host>` to `secretsHosts`, `wifHosts` (and `wifTpmHosts` for a TPM key)
    in `home.nix`, commit and push, then update the checkout on `<host>`
    (`git -C ~/devel/dotfiles pull --ff-only`).
+5. Establish temporary private Forgejo read access (or pre-stage the locked
+   private flake inputs) so Nix can fetch `dotfiles-private` and `kube`
+   (`flake.nix`). A fresh install only has the public `dotfiles` clone, WIF
+   enrollment grants KMS decryption only (not Forgejo Git access), and
+   `git-credential-fj` is not installed until the later Home Manager switch:
+
+   - **Temporary Forgejo credential (recommended):** mint a short-lived,
+     read-only personal access token on `forge.ko.ag` (repository read only)
+     and store it in a `0600` file wired into user git config (not a shell-only
+     environment variable — `system/deploy` runs `nix` under `as_user` with
+     `env -i`, so shell-only env vars do not survive into `system/deploy`, and
+     the credential must also remain readable through the subsequent
+     `home-manager switch`):
+
+     ```bash
+     umask 077
+     printf 'https://oauth2:<SHORT_LIVED_FORGE_TOKEN>@forge.ko.ag\n' \
+       > ~/.git-credentials-bootstrap
+     git config --global credential.https://forge.ko.ag.helper \
+       'store --file ~/.git-credentials-bootstrap'
+     ```
+
+   - **Alternative — pre-stage pinned inputs:** from an already-enrolled host,
+     copy the locked `dotfiles-private` and `kube` store paths into `<host>`'s
+     Nix store with `nix copy` so Nix resolves both inputs locally without
+     authenticating to Forgejo during bootstrap.
+
+6. **Pre-flight check (before arming `bootstrap`'s `EXIT` trap):** as the target
+   user on `<host>`, confirm the flake evaluates with private inputs and
+   resolves `<host>`'s WIF credential path:
+
+   ```bash
+   cd ~/devel/dotfiles
+   nix eval --raw ".#homeConfigurations.<host>.config.sops.environment.GOOGLE_APPLICATION_CREDENTIALS"
+   ```
+
+   This must print a `/nix/store/...-wif-hosts.json` path before you proceed —
+   running `bootstrap` while evaluation still fails will trigger its `EXIT`
+   trap and retire bootstrap SSH and `99-bootstrap`.
 
 ### 4b. Run `bootstrap`
 
-Once `<host>` is enrolled and on the pushed commit, run:
+Once `<host>` is enrolled, on the pushed commit, and the pre-flight `nix eval`
+above succeeds, run:
 
 ```bash
 bootstrap
@@ -178,8 +218,11 @@ checksummed mise), so nothing else needs to be installed first.
    unless a working ssh-oidc gate is installed), then removes the
    `99-bootstrap` sudoers drop-in from step 3.
 
-Then log in again (`exec zsh -l` on a console that predates the switch) and
-`start-hyprland`.
+Then log in again (`exec zsh -l` on a console that predates the switch), sign in
+to Forgejo via `fj -H forge.ko.ag auth login` (Step 0), remove and revoke any
+temporary bootstrap Forgejo credential from Step 4a (`rm -f ~/.git-credentials-bootstrap`
+and `git config --file ~/.gitconfig --unset credential.https://forge.ko.ag.helper`,
+then revoke the token in Forgejo), and `start-hyprland`.
 
 ## 5. Afterwards
 

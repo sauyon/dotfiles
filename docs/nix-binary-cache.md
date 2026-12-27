@@ -79,9 +79,11 @@ rather than assuming one:
   **WIF device identity** against KMS `host-key` (pool `ko-hosts`) and has no
   static decryption key on disk at all. It signs a short-lived JWT with a local
   device key and exchanges it for GCP credentials, so the "credential" is a
-  store path built by the host's home-manager generation. Run `hms` before
-  `./system/deploy` on a fresh machine, or that path will not exist yet and
-  deploy says so.
+  store path built by the host's home-manager generation. When running
+  `./system/deploy` manually on a fresh machine, run `hms` first or that path
+  will not exist yet and deploy says so; the automated `mise run bootstrap`
+  path in [docs/new-host.md](new-host.md) realizes that credential store path
+  before invoking `system/deploy`.
 
 Getting this wrong is not loud: nix *fails open* on a substituter it cannot
 authenticate to, warning and then building locally. `shiori` sat in that state

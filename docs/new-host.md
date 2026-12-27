@@ -101,7 +101,47 @@ Pull the stick and reboot; it asks for the disk passphrase at boot.
 ## 4. Bootstrap
 
 The base install already cloned this repo to `~/devel/dotfiles` and put a
-`bootstrap` command in `/usr/local/bin`. Log in and run it:
+`bootstrap` command in `/usr/local/bin`.
+
+### 4a. Enroll the host's WIF device identity first
+
+Do this **before** running `bootstrap` (while bootstrap SSH and `99-bootstrap`
+are still active — `bootstrap` retires both on exit, even if it fails).
+`bootstrap` does **not** fetch any static GCP service-account key from the
+cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
+`host-key` (WIF pool `ko-hosts`) and never need `nix-key` or
+`~/.config/sops/gcp-key.json`.
+
+1. Log in to `<host>` and install Determinate Nix if it is not installed yet
+   (`install/wif/tpm-keygen.sh` uses Nix to pick matching `openssl`,
+   `tpm2-openssl`, and `python3` from the flake):
+
+   ```bash
+   if [ ! -d /nix/var/nix/profiles/default ]; then
+     curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix \
+       | sudo sh -s -- install --no-confirm
+   fi
+   . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+   ```
+
+2. Generate `<host>`'s device key on `<host>` and copy only the public JWK
+   (`install/wif/out/<host>*.jwk.json`) to the admin machine:
+
+   ```bash
+   cd ~/devel/dotfiles
+   ./install/wif/tpm-keygen.sh   # or ./install/wif/device-keygen.sh if no TPM
+   ```
+
+3. On the admin machine, publish the updated JWKS (passing every currently
+   enrolled host's JWK alongside the new one) with
+   `./install/wif/admin-setup.sh`.
+4. Add `<host>` to `secretsHosts`, `wifHosts` (and `wifTpmHosts` for a TPM key)
+   in `home.nix`, commit and push, then update the checkout on `<host>`
+   (`git -C ~/devel/dotfiles pull --ff-only`).
+
+### 4b. Run `bootstrap`
+
+Once `<host>` is enrolled and on the pushed commit, run:
 
 ```bash
 bootstrap
@@ -112,33 +152,19 @@ clones the repo first and does the same. Either way it runs `mise run bootstrap`
 through the committed `bin/mise` (from `mise generate bootstrap`: a pinned,
 checksummed mise), so nothing else needs to be installed first.
 
-`bootstrap` does **not** fetch any static GCP service-account key from the
-cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
-`host-key` (WIF pool `ko-hosts`) and never need `nix-key` or
-`~/.config/sops/gcp-key.json`. To enroll `<host>` in the secrets fleet:
-
-1. Generate the host's device key on `<host>` (`./install/wif/tpm-keygen.sh` on
-   TPM-equipped Linux hosts, or `./install/wif/device-keygen.sh` where no TPM is
-   present) and copy the public JWK (`install/wif/out/<host>*.jwk.json`) to the
-   admin machine.
-2. On the admin machine, publish the updated JWKS (passing every currently
-   enrolled host's JWK alongside the new one) with
-   `./install/wif/admin-setup.sh`.
-3. Add `<host>` to `secretsHosts`, `wifHosts` (and `wifTpmHosts` for a TPM key)
-   in `home.nix`, commit and push, then run the Home Manager switch so the
-   host's WIF credential config store path exists before `system/deploy`
-   decrypts the attic pull token.
-
 `bootstrap` is idempotent; rerun it if a step fails. In order it:
 
-1. installs Determinate Nix if it's missing;
-2. runs `system/deploy` — any missing packages from `system/packages`, oomd,
-   polkit, the attic netrc, and `tailscaled` — so the next step downloads CI's
-   build (on a newly enrolled WIF host whose credential config store path has
-   not been built yet, run the Home Manager switch first and re-run
-   `system/deploy`);
-3. does the Home Manager switch for `<host>` (via `nix run` the first time);
-4. runs `tailscale up` if it isn't up — Tailscale here is the **work** VPN
+1. installs Determinate Nix if it's missing and loads `nix-daemon.sh`;
+2. evaluates `homeConfigurations.<host>.config.sops.environment.GOOGLE_APPLICATION_CREDENTIALS`
+   and, on a clean Nix store where that `/nix/store/*` WIF credential config is
+   not present yet, realizes just that credential config (and its signer
+   closure) with `nix build --no-link` so `system/deploy` can authenticate
+   before the full Home Manager switch;
+3. runs `system/deploy` — any missing packages from `system/packages`, oomd,
+   polkit, the attic netrc (decrypted via WIF `host-key`), and `tailscaled` —
+   so the next step downloads CI's build;
+4. does the Home Manager switch for `<host>` (via `nix run` the first time);
+5. runs `tailscale up` if it isn't up — Tailscale here is the **work** VPN
    (`tail1beac.ts.net`); the patched systemd unit + the
    `tailscale-ssh-skip-logind-session` patch are a work-VPN concern, not
    anything residential. The personal tailnet (`alai-ionian`) is
@@ -148,7 +174,7 @@ cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
    posture for `shiori`. **mari is not reached over Tailscale** — the builder
    topology is documented in the private companion repo
    (`dotfiles-private/docs/darwin-remote-builder.md`), not here;
-5. on exit, however it exits: runs `install/finalize-ssh.sh` (disables sshd
+6. on exit, however it exits: runs `install/finalize-ssh.sh` (disables sshd
    unless a working ssh-oidc gate is installed), then removes the
    `99-bootstrap` sudoers drop-in from step 3.
 

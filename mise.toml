@@ -174,7 +174,7 @@ ssh -t "${ssh_opts[@]}" "root@${usage_ip}" "${cmd} bash /root/install-base.sh"
 '''
 
 [tasks.bootstrap]
-description = "Set up this host: Determinate Nix, system:deploy, home-manager switch, tailscale. Fresh box: bootstrap or curl -fsSL ko.ag/bootstrap | bash"
+description = "Set up this host: Determinate Nix, WIF credential config, system:deploy, home-manager switch, tailscale. Fresh box: bootstrap or curl -fsSL ko.ag/bootstrap | bash"
 tools = { sops = "3.13.3" }
 run = '''
 #!/usr/bin/env bash
@@ -197,16 +197,42 @@ repo="{{config_root}}"
 # which is the same break-glass the gate itself already assumes.
 trap 'sudo -n "$repo/install/finalize-ssh.sh" || true; sudo -n rm -f /etc/sudoers.d/99-bootstrap 2>/dev/null || true' EXIT
 
-if [ ! -d /nix/var/nix/profiles/default ]; then
+nix_profile="${BOOTSTRAP_NIX_PROFILE:-/nix/var/nix/profiles/default}"
+if [ ! -d "$nix_profile" ]; then
   curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix \
     | sudo sh -s -- install --no-confirm
 fi
 # shellcheck disable=SC1091
-. /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+. "$nix_profile/etc/profile.d/nix-daemon.sh"
 
 # Secrets decryption uses a per-host WIF device identity against KMS host-key
 # (pool ko-hosts; enroll via install/wif/ per docs/new-host.md), not a static
 # GCP service-account key fetched from the cluster.
+#
+# On a clean Nix store, system/deploy refuses if the host's WIF credential
+# store path has not been realized yet. Materialize just that tiny credential
+# config (and its signer closure) before deploy so deploy can decrypt the attic
+# pull token and the full home-manager switch below still pulls from attic.
+if [ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+  cred_attr="$repo#homeConfigurations.$host.config.sops.environment.GOOGLE_APPLICATION_CREDENTIALS"
+  cred_path="$(nix eval --raw "$cred_attr")"
+  [ -n "$cred_path" ] || {
+    echo "bootstrap: empty GOOGLE_APPLICATION_CREDENTIALS for $host" >&2
+    exit 1
+  }
+  case "$cred_path" in
+    "${NIX_STORE_DIR:-/nix/store}"/*)
+      if [ ! -r "$cred_path" ]; then
+        nix build --no-link "$cred_attr"
+      fi
+      ;;
+  esac
+  [ -r "$cred_path" ] || {
+    echo "bootstrap: credential config not readable: $cred_path" >&2
+    echo "bootstrap: enroll $host's WIF device identity first (see docs/new-host.md)." >&2
+    exit 1
+  }
+fi
 
 # system/deploy first: it installs the attic netrc, so the switch below pulls
 # CI's build of this host instead of compiling it.

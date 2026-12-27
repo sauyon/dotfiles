@@ -161,20 +161,30 @@ cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
        set +x +v
        umask 077
        set -o noclobber
-       [ ! -e "$HOME/.git-credentials-bootstrap" ] && [ ! -L "$HOME/.git-credentials-bootstrap" ]
+       cred="$HOME/.git-credentials-bootstrap"
+       if [ -e "$cred" ] || [ -L "$cred" ]; then
+         echo "Refusing existing $cred" >&2
+         exit 1
+       fi
+       if git config --file "$HOME/.gitconfig" --get credential.https://forge.ko.ag.helper >/dev/null 2>&1; then
+         echo "Refusing to overwrite existing credential.https://forge.ko.ag.helper in $HOME/.gitconfig" >&2
+         exit 1
+       fi
        IFS= read -rs -p "Forgejo read-only token: " tok
        printf "\n"
        [ -n "$tok" ]
-       builtin printf "https://oauth2:%s@forge.ko.ag\n" "$tok" > "$HOME/.git-credentials-bootstrap"
+       builtin printf "https://oauth2:%s@forge.ko.ag\n" "$tok" > "$cred"
        unset tok
+       git config --file "$HOME/.gitconfig" credential.https://forge.ko.ag.helper "store --file=$cred"
      '
-     git config --file ~/.gitconfig credential.https://forge.ko.ag.helper \
-       'store --file ~/.git-credentials-bootstrap'
      ```
 
-     Clean up and revoke this temporary credential on **both** normal
-     completion (after `home-manager switch` and `fj -H forge.ko.ag auth login`)
-     and any failure or abandonment (including a failed pre-flight `nix eval`
+     If the setup command above fails or refuses (so no file or helper was
+     created by this attempt), stop without deleting any pre-existing files or
+     git config, and revoke the Forgejo token. Once setup succeeds, clean up
+     the temporary file and helper it created on **both** normal completion
+     (after `home-manager switch` and `fj -H forge.ko.ag auth login`) and any
+     later failure or abandonment (including a failed pre-flight `nix eval`
      below):
 
      ```bash

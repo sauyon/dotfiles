@@ -146,19 +146,46 @@ cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
 
    - **Temporary Forgejo credential (recommended):** mint a short-lived,
      read-only personal access token on `forge.ko.ag` (repository read only)
-     and store it in a `0600` file wired into user git config (not a shell-only
-     environment variable — `system/deploy` runs `nix` under `as_user` with
-     `env -i`, so shell-only env vars do not survive into `system/deploy`, and
-     the credential must also remain readable through the subsequent
-     `home-manager switch`):
+     and store it in a freshly created `0600` file wired into `~/.gitconfig`
+     (not a shell-only environment variable — `system/deploy` runs `nix` under
+     `as_user` with `env -i`, so shell-only env vars do not survive into
+     `system/deploy`, and the credential must remain readable through the
+     subsequent `home-manager switch`). Read the token silently inside a
+     subshell with tracing off, `umask 077`, and `noclobber` so the token never
+     enters shell history (`HISTFILE`), command-line `argv`, or a pre-existing
+     file:
 
      ```bash
-     umask 077
-     printf 'https://oauth2:<SHORT_LIVED_FORGE_TOKEN>@forge.ko.ag\n' \
-       > ~/.git-credentials-bootstrap
-     git config --global credential.https://forge.ko.ag.helper \
+     bash -c '
+       set -euo pipefail
+       set +x +v
+       umask 077
+       set -o noclobber
+       [ ! -e "$HOME/.git-credentials-bootstrap" ] && [ ! -L "$HOME/.git-credentials-bootstrap" ]
+       IFS= read -rs -p "Forgejo read-only token: " tok
+       printf "\n"
+       [ -n "$tok" ]
+       builtin printf "https://oauth2:%s@forge.ko.ag\n" "$tok" > "$HOME/.git-credentials-bootstrap"
+       unset tok
+     '
+     git config --file ~/.gitconfig credential.https://forge.ko.ag.helper \
        'store --file ~/.git-credentials-bootstrap'
      ```
+
+     Clean up and revoke this temporary credential on **both** normal
+     completion (after `home-manager switch` and `fj -H forge.ko.ag auth login`)
+     and any failure or abandonment (including a failed pre-flight `nix eval`
+     below):
+
+     ```bash
+     git config --file ~/.gitconfig --unset credential.https://forge.ko.ag.helper 2>/dev/null || true
+     shred -u ~/.git-credentials-bootstrap 2>/dev/null || rm -f ~/.git-credentials-bootstrap
+     ```
+
+     Because `@home` is btrfs (copy-on-write), `shred -u` is best-effort only
+     (falling back to `rm -f` if `shred` fails or is unavailable) — **always
+     revoke the temporary token in Forgejo** regardless of how the file was
+     deleted.
 
    - **Alternative — pre-stage pinned inputs:** from an already-enrolled host,
      copy the locked `dotfiles-private` and `kube` store paths into `<host>`'s
@@ -219,10 +246,11 @@ checksummed mise), so nothing else needs to be installed first.
    `99-bootstrap` sudoers drop-in from step 3.
 
 Then log in again (`exec zsh -l` on a console that predates the switch), sign in
-to Forgejo via `fj -H forge.ko.ag auth login` (Step 0), remove and revoke any
-temporary bootstrap Forgejo credential from Step 4a (`rm -f ~/.git-credentials-bootstrap`
-and `git config --file ~/.gitconfig --unset credential.https://forge.ko.ag.helper`,
-then revoke the token in Forgejo), and `start-hyprland`.
+to Forgejo via `fj -H forge.ko.ag auth login` (Step 0), run the Step 4a cleanup
+commands (`git config --file ~/.gitconfig --unset credential.https://forge.ko.ag.helper 2>/dev/null || true`
+and `shred -u ~/.git-credentials-bootstrap 2>/dev/null || rm -f ~/.git-credentials-bootstrap`)
+and revoke the temporary token in Forgejo (do the same if pre-flight or
+`bootstrap` failed or was abandoned), and `start-hyprland`.
 
 ## 5. Afterwards
 

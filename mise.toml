@@ -174,7 +174,7 @@ ssh -t "${ssh_opts[@]}" "root@${usage_ip}" "${cmd} bash /root/install-base.sh"
 '''
 
 [tasks.bootstrap]
-description = "Set up this host: Determinate Nix, sops key via Keycloak sign-in (URL + QR), system:deploy, home-manager switch, tailscale. Fresh box: bootstrap or curl -fsSL ko.ag/bootstrap | bash"
+description = "Set up this host: Determinate Nix, system:deploy, home-manager switch, tailscale. Fresh box: bootstrap or curl -fsSL ko.ag/bootstrap | bash"
 tools = { sops = "3.13.3" }
 run = '''
 #!/usr/bin/env bash
@@ -204,49 +204,9 @@ fi
 # shellcheck disable=SC1091
 . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
 
-# sops key. sops-nix, system/deploy and `mise run sops` read
-# ~/.config/sops/gcp-key.json. A new host fetches it from the cluster: a
-# Keycloak device-code sign-in (URL + QR, approve on your phone, nothing to
-# type), then the resulting token reads Secret bootstrap/sops-gcp-key from the
-# apiserver. The Secret is put there once, from a host that has the key:
-#   kubectl create namespace bootstrap
-#   kubectl -n bootstrap create secret generic sops-gcp-key --from-file=gcp-key.json=$HOME/.config/sops/gcp-key.json
-key="$HOME/.config/sops/gcp-key.json"
-if [ ! -s "$key" ]; then
-  nixbin() { echo "$(nix build --no-link --print-out-paths --inputs-from "$repo" "nixpkgs#$1^bin")/bin/$1"; }
-  jq="$(nixbin jq)"; qrencode="$(nixbin qrencode)"
-  issuer="https://keycloak.ko.ag/realms/ko"
-  dev="$(curl -fsS -d client_id=kubectl -d 'scope=openid email profile' "$issuer/protocol/openid-connect/auth/device")"
-  url="$("$jq" -r .verification_uri_complete <<<"$dev")"
-  device_code="$("$jq" -r .device_code <<<"$dev")"
-  interval="$("$jq" -r '.interval // 5' <<<"$dev")"
-  echo
-  echo "Sign in to fetch the sops key: $url"
-  "$qrencode" -t ansiutf8 "$url"
-  echo "Waiting for approval..."
-  while :; do
-    sleep "$interval"
-    tok="$(curl -sS -d client_id=kubectl -d "device_code=$device_code" \
-      -d grant_type=urn:ietf:params:oauth:grant-type:device_code \
-      "$issuer/protocol/openid-connect/token")"
-    case "$("$jq" -r '.error // empty' <<<"$tok")" in
-      "") break ;;
-      authorization_pending) ;;
-      slow_down) interval=$((interval + 5)) ;;
-      *) echo "bootstrap: sign-in failed: $("$jq" -r '.error_description // .error' <<<"$tok")" >&2; exit 1 ;;
-    esac
-  done
-  id_token="$("$jq" -r .id_token <<<"$tok")"
-  mkdir -p "$(dirname "$key")"
-  (
-    umask 077
-    curl -fsS -H "Authorization: Bearer $id_token" \
-      https://k8s.ko.ag/api/v1/namespaces/bootstrap/secrets/sops-gcp-key \
-      | "$jq" -er '.data["gcp-key.json"]' | base64 -d > "$key.tmp"
-  )
-  mv "$key.tmp" "$key"
-  echo "bootstrap: sops key fetched."
-fi
+# Secrets decryption uses a per-host WIF device identity against KMS host-key
+# (pool ko-hosts; enroll via install/wif/ per docs/new-host.md), not a static
+# GCP service-account key fetched from the cluster.
 
 # system/deploy first: it installs the attic netrc, so the switch below pulls
 # CI's build of this host instead of compiling it.

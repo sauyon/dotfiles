@@ -112,24 +112,31 @@ clones the repo first and does the same. Either way it runs `mise run bootstrap`
 through the committed `bin/mise` (from `mise generate bootstrap`: a pinned,
 checksummed mise), so nothing else needs to be installed first.
 
-For sops it needs the GCP key other hosts use, and fetches it from the cluster
-rather than having you copy it: it shows a URL and a QR code for a Keycloak
-sign-in, you approve on your phone (nothing to type), and it reads the key from
-Secret `bootstrap/sops-gcp-key`. Put the key there once, from any host that has
-it and a working `kubectl`:
+`bootstrap` does **not** fetch any static GCP service-account key from the
+cluster: new dotfiles hosts enroll a per-host WIF device identity against KMS
+`host-key` (WIF pool `ko-hosts`) and never need `nix-key` or
+`~/.config/sops/gcp-key.json`. To enroll `<host>` in the secrets fleet:
 
-```bash
-kubectl create namespace bootstrap
-kubectl -n bootstrap create secret generic sops-gcp-key \
-  --from-file=gcp-key.json=$HOME/.config/sops/gcp-key.json
-```
+1. Generate the host's device key on `<host>` (`./install/wif/tpm-keygen.sh` on
+   TPM-equipped Linux hosts, or `./install/wif/device-keygen.sh` where no TPM is
+   present) and copy the public JWK (`install/wif/out/<host>*.jwk.json`) to the
+   admin machine.
+2. On the admin machine, publish the updated JWKS (passing every currently
+   enrolled host's JWK alongside the new one) with
+   `./install/wif/admin-setup.sh`.
+3. Add `<host>` to `secretsHosts`, `wifHosts` (and `wifTpmHosts` for a TPM key)
+   in `home.nix`, commit and push, then run the Home Manager switch so the
+   host's WIF credential config store path exists before `system/deploy`
+   decrypts the attic pull token.
 
 `bootstrap` is idempotent; rerun it if a step fails. In order it:
 
-1. installs Determinate Nix if it's missing, then the sops sign-in above;
+1. installs Determinate Nix if it's missing;
 2. runs `system/deploy` — any missing packages from `system/packages`, oomd,
-   polkit, the attic netrc, the remote-builder key, patched tailscaled — so the
-   next step downloads CI's build;
+   polkit, the attic netrc, and `tailscaled` — so the next step downloads CI's
+   build (on a newly enrolled WIF host whose credential config store path has
+   not been built yet, run the Home Manager switch first and re-run
+   `system/deploy`);
 3. does the Home Manager switch for `<host>` (via `nix run` the first time);
 4. runs `tailscale up` if it isn't up — Tailscale here is the **work** VPN
    (`tail1beac.ts.net`); the patched systemd unit + the

@@ -443,6 +443,11 @@
       pkgs = nixpkgs.legacyPackages.x86_64-linux;
       inherit kube;
     };
+    # shiori only needs the workstation keygen subcommand.
+    packages.aarch64-darwin.ko-sudo-keygen = import ./nix/ko-sudo-keygen.nix {
+      pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      inherit kube;
+    };
     # ko-mail JIT-authorized mail CLI from kube (images/mail-gateway/cmd/ko-mail;
     # see ./nix/ko-mail.nix). Installed across Linux and macOS hosts in
     # home.nix; exposed here so `nix build .#ko-mail` works without evaluating

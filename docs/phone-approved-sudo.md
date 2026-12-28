@@ -205,20 +205,56 @@ The first deploy assumes the request secret is new and unregistered.
 0. **Open a root shell on a text console** (Ctrl+Alt+F3, log in, `sudo -i`) or
    over SSH *from another machine*. Reopen it after the reboot in step 4
    and keep it until step 7 passes. Avoid terminals controlled by agents.
-1. **Generate the signing key on another machine** (not fujiwara), from the
-   dotfiles branch:
+1. **Generate the signing key on shiori** (Apple Silicon macOS) or another
+   trusted x86_64 Linux workstation. Never sign in to Railway on fujiwara.
+   Use a trusted checkout with Nix access to the private kube input, Git,
+   OpenSSL, jq, SSH and the Railway CLI (flags checked with 5.85.0).
+   Run from the dotfiles root with a clean public key path.
 
    ```sh
-   bin=$(nix build --no-link --print-out-paths .#ko-sudo-approve)/bin/ko-sudo-approve
-   ( umask 077; WORK=$(mktemp -d); chmod 700 "$WORK"
-     trap 'shred -u "$WORK"/host-sudo-seed.b64 2>/dev/null; rm -rf "$WORK"' EXIT
-     "$bin" keygen "$WORK"
-     railway variable set --service secguard KO_AUTH_HOST_SUDO_SIGNING_SEED_B64 --stdin < "$WORK/host-sudo-seed.b64"
-     cp "$WORK/host-sudo-pub.b64" system/ko-sudo/host-sudo-pub.b64 )
-   railway variable set --service secguard KO_AUTH_HOST_SUDO_HOSTS=fujiwara
+   scripts/ko-sudo-provision-offhost.sh --dry-run
+   railway login
+   scripts/ko-sudo-provision-offhost.sh --skip-request-secret
    ```
 
-   Note the printed `kid`. Commit and push `system/ko-sudo/host-sudo-pub.b64`.
+   The dry run discards its keypair and contacts neither SSH nor Railway.
+   For first setup, step 5 creates the request secret. Also use
+   `--skip-request-secret` when Railway already has it. **If the file exists
+   and needs uploading**, omit that flag to fetch it via SSH and sudo
+   (optionally `--host user@alias`). Only the SSH target changes. The allowed
+   host remains fujiwara. Every live run generates a **new** signing key.
+
+   The script pins kon-secguard production by ID, stages secguard variables
+   without deploying, then installs only the public key. Record the live
+   `kid` and fingerprint and run the printed Git commands. By default it
+   unlinks the current directory, logs out and checks for an unauthorized
+   response. Use `--keep-railway-login` for a batch including step 2, then
+   unlink and log out yourself. On failure check for partial writes before
+   deploying, and check your login. Use encrypted local storage since zero
+   overwrites cannot guarantee erasure on APFS or SSDs.
+
+   Manual equivalent for the first setup, in Bash on the same workstation
+   after login and with Railway token overrides unset:
+
+   ```bash
+   (
+     set -euo pipefail
+     umask 077
+     WORK=$(mktemp -d /tmp/ko-sudo.XXXXXXXX)
+     trap 'dd if=/dev/zero of="$WORK/host-sudo-seed.b64" bs=44 count=1 conv=notrunc 2>/dev/null || true; rm -f "$WORK/host-sudo-seed.b64" "$WORK/host-sudo-pub.b64"; rmdir "$WORK"' EXIT
+     case $(uname -sm) in
+       'Darwin arm64') "$(nix build --no-link --print-out-paths .#ko-sudo-keygen)/bin/ko-sudo-keygen" "$WORK" ;;
+       'Linux x86_64') "$(nix build --no-link --print-out-paths .#ko-sudo-approve)/bin/ko-sudo-approve" keygen "$WORK" ;;
+       *) exit 1 ;;
+     esac
+     pin=(--project ee28ff13-a863-405f-bcfa-ec68e85d267f --environment 4e98d40d-afdb-4b68-a93b-5e81f6a7f14e)
+     railway variable set "${pin[@]}" --service secguard --skip-deploys KO_AUTH_HOST_SUDO_HOSTS=fujiwara
+     railway variable set "${pin[@]}" --service secguard --skip-deploys KO_AUTH_HOST_SUDO_SIGNING_SEED_B64 --stdin < "$WORK/host-sudo-seed.b64" >/dev/null 2>&1
+     install -m 0644 "$WORK/host-sudo-pub.b64" system/ko-sudo/host-sudo-pub.b64
+   )
+   ```
+
+   Commit and push `system/ko-sudo/host-sudo-pub.b64`.
 2. **Ship ko-secguard.** Run
    `bash ops/railway/deploy.sh --secguard-only` from another machine. Check the
    log shows `host:sudo signer loaded kid=<the kid>` and `/readyz` is
@@ -239,14 +275,24 @@ The first deploy assumes the request secret is new and unregistered.
    master, push, run `mise run system:deploy` from a terminal (NOPASSWD still
    applies; nothing rings). It generates `/etc/ko-sudo/request-secret`, the
    online self-test fails with 401, and it does **not** switch sudo. Then,
-   from another machine:
+   from the trusted workstation, sign back in if necessary. Upload **only**
+   the request secret with Railway token overrides unset:
 
-   ```sh
-   ssh fujiwara sudo cat /etc/ko-sudo/request-secret \
-     | railway variable set --service secguard KO_AUTH_HOST_SUDO_REQUEST_SECRET --stdin
+   ```bash
+   (
+     set -euo pipefail
+     umask 077
+     f=$(mktemp /tmp/ko-request.XXXXXXXX)
+     trap 'dd if=/dev/zero of="$f" bs=64 count=1 conv=notrunc 2>/dev/null || true; rm -f "$f"' EXIT
+     ssh -o BatchMode=no fujiwara sudo cat /etc/ko-sudo/request-secret 2>/dev/null \
+       | jq -Rsej 'select(test("\\A[0-9a-fA-F]{64}\\z"))' > "$f"
+     railway variable set --project ee28ff13-a863-405f-bcfa-ec68e85d267f \
+       --environment 4e98d40d-afdb-4b68-a93b-5e81f6a7f14e --service secguard \
+       --skip-deploys KO_AUTH_HOST_SUDO_REQUEST_SECRET --stdin < "$f" >/dev/null 2>&1
+   )
    ```
 
-   and redeploy secguard (`ops/railway/deploy.sh --secguard-only`).
+   On success, redeploy secguard (`ops/railway/deploy.sh --secguard-only`).
 6. **Second deploy (switches).** `mise run system:deploy` again. The self-test
    now gets 404 (secret accepted), and deploy installs the pinned helper, PAM,
    sudoers, the polkit and udev rules, then runs the audit. Anything missing is

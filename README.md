@@ -396,9 +396,8 @@ through ko-secguard (`host:sudo`) showing exactly what will run, and is
 verified locally against BOTH a pinned secguard ML-DSA-65 key and the owner's
 root-only pinned KonMori phone biometric key (`/etc/ko-sudo/konmori-approval-keys.json`,
 mode `0400`). A deny or bad token fails
-outright. Only when secguard is unreachable, and only at a text console that
-first shows the command, does sudo fall back to a hardware-key touch plus the
-password. polkit admin (pkexec, run0, systemctl) is root-only, sysupdate writes
+outright. Only during a secguard outage does sudo show the command and
+ask for the Linux password on a console or PTY (including SSH). polkit admin (pkexec, run0, systemctl) is root-only, sysupdate writes
 are denied, and agents get no NetworkManager or rfkill control. `system/deploy` asks for root once per
 run, runs a root-owned snapshot of the pushed commit, and fails if any of this
 regresses. Inventory, apply order and recovery:

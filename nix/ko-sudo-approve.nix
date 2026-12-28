@@ -18,8 +18,16 @@ pkgs.buildGoModule {
   env.CGO_ENABLED = "0";
   env.GOTOOLCHAIN = "local";
   ldflags = [ "-s" "-w" ];
-  # The kube repo runs the helper's tests (stub secguard, fake /proc).
-  doCheck = false;
+  patches = [ ../patches/ko-sudo-password-fallback.patch ];
+  # Exercise the patched gate against stub secguard and fake /proc.
+  doCheck = true;
+  # The upstream prompt fixtures assume an FHS root home and executable.
+  preCheck = ''
+    substituteInPlace cmd/ko-sudo-approve/main_test.go \
+      --replace-fail '::/root:' '::/etc:' \
+      --replace-fail 'Cwd: "/root"' 'Cwd: "/etc"' \
+      --replace-fail 'os.Symlink("/usr/bin/true",' 'os.Symlink("${pkgs.coreutils}/bin/true",'
+  '';
 
   doInstallCheck = true;
   installCheckPhase = ''

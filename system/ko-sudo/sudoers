@@ -13,8 +13,8 @@
 ##   30-ko-nopasswd  the only commands that skip authentication: fixed paths,
 ##                   fixed arguments, no shells/editors/interpreters.
 ## Authentication itself is /etc/pam.d/sudo: phone approval via ko-secguard
-## (ko-sudo-approve); hardware key + password only at a text console and
-## only when secguard is unreachable.
+## (ko-sudo-approve). Only a secguard outage permits password authentication
+## on a virtual console or PTY, including interactive SSH.
 
 Defaults env_reset
 ## Exactly what the phone prompt says the command gets (config.json mirrors

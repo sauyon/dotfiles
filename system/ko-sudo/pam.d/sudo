@@ -9,22 +9,17 @@
 #    on approval. success=done: an approval is the whole auth.
 auth      [success=done default=ignore]  pam_exec.so quiet stdout seteuid /usr/local/libexec/ko-sudo-approve
 #
-# 2. Fallback gate. pam_exec reports every non-zero exit the same way, so the
-#    helper leaves a root-only marker for this sudo process ONLY when the phone
-#    path could not complete (secguard unreachable / 5xx / host misconfigured)
-#    AND sudo's terminal is a text console (/dev/tty1..63). The gate then
-#    prints the full command on that console before the touch is asked for.
-#    A deny, an unanswered prompt, a 4xx (refused, rate limited) or a token that
-#    fails verification leaves none, and this requisite line ends the stack:
-#    no key prompt, no password prompt, no faillock count.
+# 2. pam_exec collapses all nonzero exits. Only a secguard outage on a VT
+#    or PTY leaves a single-use marker bound to sudo's PID, start time and
+#    terminal. Denial, timeout, bad configuration and invalid tokens stop here.
 auth      requisite                      pam_exec.so quiet stdout seteuid /usr/local/libexec/ko-sudo-approve fallback-gate
 #
-# 3. Console fallback: hardware key touch FIRST (requisite, so no touch
-#    means no password prompt), then the password. authfile is root-owned, so
-#    nobody enrols a key by editing their home. origin/appid fixed to match
-#    enrolment (pamu2fcfg -o pam://fujiwara -i pam://fujiwara).
-auth      requisite                      pam_u2f.so cue authfile=/etc/ko-sudo/u2f_keys origin=pam://fujiwara appid=pam://fujiwara userpresence=1
-auth      include                        system-auth
+# 3. After the gate shows the command, check the invoking user's password.
+#    Keep failure accounting confined to this path. Success skips authfail.
+auth      requisite                      pam_faillock.so preauth
+auth      [success=1 default=bad]        pam_unix.so
+auth      [default=die]                  pam_faillock.so authfail
+auth      required                       pam_faillock.so authsucc
 account   include                        system-auth
 session   include                        system-auth
 session   optional                       pam_systemd.so class=none

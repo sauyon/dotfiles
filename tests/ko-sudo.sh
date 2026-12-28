@@ -15,7 +15,7 @@
 # namespace; that warning is expected and harmless.
 #
 # The helper itself (request, phone wait, ML-DSA-65 verification, replay and
-# fail-closed cases) is tested in kube: images/secguard/cmd/ko-sudo-approve.
+# fail-closed cases) is tested in the Nix build of the patched kube helper.
 set -uo pipefail
 
 if [ "${KO_SUDO_TEST_SANDBOX:-0}" != 1 ] || [ "$(id -u)" != 0 ] || [ -w /etc ]; then
@@ -101,11 +101,19 @@ mapfile -t auth < <(grep -E '^[[:space:]]*-?auth' "$SRC/pam.d/sudo")
   && ok "auth 1 is the phone approval, sufficient alone (success=done)" || no "auth 1 is the phone approval" "${auth[0]-}"
 [[ "${auth[1]-}" =~ ^auth[[:space:]]+requisite[[:space:]]+pam_exec\.so[[:space:]].*seteuid[[:space:]]/usr/local/libexec/ko-sudo-approve[[:space:]]fallback-gate$ ]] \
   && ok "auth 2 is the requisite fallback gate" || no "auth 2 is the fallback gate" "${auth[1]-}"
-[[ "${auth[2]-}" =~ ^auth[[:space:]]+requisite[[:space:]]+pam_u2f\.so[[:space:]].*authfile=/etc/ko-sudo/u2f_keys ]] \
-  && ok "auth 3 is a requisite hardware-key touch from a root-owned authfile" || no "auth 3 is pam_u2f requisite" "${auth[2]-}"
-[[ "${auth[3]-}" =~ ^auth[[:space:]]+include[[:space:]]+system-auth$ ]] \
-  && ok "auth 4 is the password (system-auth, with faillock)" || no "auth 4 is system-auth" "${auth[3]-}"
-[ "${#auth[@]}" = 4 ] && ok "exactly four auth lines" || no "exactly four auth lines" "${#auth[@]}"
+expected=$(cat <<'PAM'
+auth requisite pam_faillock.so preauth
+auth [success=1 default=bad] pam_unix.so
+auth [default=die] pam_faillock.so authfail
+auth required pam_faillock.so authsucc
+PAM
+)
+actual=$(printf '%s\n' "${auth[@]:2}" | tr -s '[:blank:]' ' ')
+if [ "$actual" = "$expected" ]; then
+  ok "only Unix password and faillock follow the gate"
+else
+  no "password stack" "$actual"
+fi
 refuses "no sufficient/permit/optional auth line could bypass both" "grep -Eq '^[[:space:]]*-?auth[[:space:]]+(sufficient|optional|\[[^]]*success=(ok|done)[^]]*\][[:space:]]+pam_(permit|rootok|succeed_if))' '$SRC/pam.d/sudo'"
 check "pam_exec never exposes the auth token to the helper" "! grep -q expose_authtok '$SRC/pam.d/sudo'"
 
@@ -113,8 +121,8 @@ check "pam_exec never exposes the auth token to the helper" "! grep -q expose_au
 echo "== PAM stack against real libpam (stub modules via pam_exec)"
 # The managed file, with only the module *implementations* swapped for stubs:
 # ko-sudo-approve -> a stub that plays one outcome (and, like the real helper,
-# leaves a fallback marker only for "unreachable"), pam_u2f -> a stub that
-# succeeds only if a touch happened, system-auth -> a stub password check.
+# leaves a fallback marker only for "unreachable"), pam_unix -> a stub
+# password check, pam_faillock -> record each accounting call.
 # Control flags and line order are the real file's, evaluated by libpam.
 if ! command -v gcc >/dev/null || [ ! -e /usr/include/security/pam_appl.h ]; then
   no "libpam harness" "gcc or pam headers missing"
@@ -152,39 +160,37 @@ echo approve >> "$P/calls"
 rm -f "$P/marker"
 case \$(cat "$P/scenario") in
   approve) exit 0 ;;
-  deny|invalid|ratelimited|unanswered) exit 1 ;;
+  deny|invalid|ratelimited|unanswered|misconfigured|no-tty) exit 1 ;;
   unreachable) : > "$P/marker"; exit 2 ;;
 esac
 exit 1
 SH
-  printf '#!/bin/sh\necho u2f >> %s/calls\n[ -e %s/touch ]\n' "$P" "$P" > "$P/u2f"
+  printf '#!/bin/sh\necho "$1" >> %s/calls\n' "$P" > "$P/accounting"
   printf '#!/bin/sh\necho password >> %s/calls\n[ -e %s/password-ok ]\n' "$P" "$P" > "$P/password"
-  chmod +x "$P/approve" "$P/u2f" "$P/password"
+  chmod +x "$P/approve" "$P/accounting" "$P/password"
   sed -e "s|/usr/local/libexec/ko-sudo-approve|$P/approve|" \
-      -e "s|pam_u2f.so .*|pam_exec.so quiet $P/u2f|" "$SRC/pam.d/sudo" > "$P/conf/sudo"
-  printf 'auth required pam_exec.so quiet %s/password\naccount required pam_permit.so\nsession required pam_permit.so\n' "$P" > "$P/conf/system-auth"
+      -e "s|pam_unix.so|pam_exec.so quiet $P/password|" \
+      -e "s|pam_faillock.so|pam_exec.so quiet $P/accounting|" "$SRC/pam.d/sudo" > "$P/conf/sudo"
+  printf 'account required pam_permit.so\nsession required pam_permit.so\n' > "$P/conf/system-auth"
 
-  pamcase() { # pamcase NAME SCENARIO TOUCH(0/1) PASSWORD(0/1) WANT(ok/fail) WANT_CALLS
-    rm -f "$P/calls" "$P/touch" "$P/password-ok" "$P/marker"
+  pamcase() { # pamcase NAME SCENARIO PASSWORD(0/1) WANT(ok/fail) WANT_CALLS
+    rm -f "$P/calls" "$P/password-ok" "$P/marker"
     printf '%s' "$2" > "$P/scenario"
-    [ "$3" = 1 ] && : > "$P/touch"
-    [ "$4" = 1 ] && : > "$P/password-ok"
+    [ "$3" = 1 ] && : > "$P/password-ok"
     local rc calls
     rc=$("$P/h" "$P/conf"); calls=$(tr '\n' ' ' < "$P/calls" 2>/dev/null); calls=${calls% }
-    if { [ "$5" = ok ] && [ "$rc" = 0 ]; } || { [ "$5" = fail ] && [ "$rc" != 0 ] && [ -n "$rc" ]; }; then
-      [ "$calls" = "$6" ] && ok "$1" || no "$1" "modules run: '$calls', want '$6'"
+    if { [ "$4" = ok ] && [ "$rc" = 0 ]; } || { [ "$4" = fail ] && [ "$rc" != 0 ] && [ -n "$rc" ]; }; then
+      [ "$calls" = "$5" ] && ok "$1" || no "$1" "modules run: '$calls', want '$5'"
     else
-      no "$1" "pam_authenticate=$rc (want $5), modules run: '$calls'"
+      no "$1" "pam_authenticate=$rc (want $4), modules run: '$calls'"
     fi
   }
-  pamcase "approve: phone alone is enough, no key, no password" approve 0 0 ok "approve"
-  pamcase "deny: fails outright, never offers the key or password" deny 1 1 fail "approve gate"
-  pamcase "invalid token: fails outright, no fallback" invalid 1 1 fail "approve gate"
-  pamcase "rate limited (agent spamming): no fallback" ratelimited 1 1 fail "approve gate"
-  pamcase "unanswered prompt: no fallback" unanswered 1 1 fail "approve gate"
-  pamcase "unreachable -> key touch -> password: succeeds" unreachable 1 1 ok "approve gate u2f password"
-  pamcase "unreachable, no touch: fails before the password (no faillock)" unreachable 0 1 fail "approve gate u2f"
-  pamcase "unreachable, touch, wrong password: fails" unreachable 1 0 fail "approve gate u2f password"
+  pamcase "phone alone is enough" approve 0 ok "approve"
+  for scenario in deny invalid ratelimited unanswered misconfigured no-tty; do
+    pamcase "$scenario stops before password or faillock" "$scenario" 1 fail "approve gate"
+  done
+  pamcase "outage and correct password" unreachable 1 ok "approve gate preauth password authsucc"
+  pamcase "outage and wrong password" unreachable 0 fail "approve gate preauth password authfail"
 fi
 
 
@@ -261,7 +267,6 @@ e=$(grep -n 'exec sudo -- ' "$D" | head -1 | cut -d: -f1)
 [ -n "$g" ] && [ -n "$e" ] && [ "$g" -lt "$e" ] && ok "the raw-disk guard runs before the one sudo" || no "the raw-disk guard runs before the one sudo" "guard=$g sudo=$e"
 check "the root phase guards the deploying user, not root" "grep -q 'assert_no_raw_disk_access \"\$deploy_user\" /dev' '$D'"
 check "sops/nix run as the user in the root phase" "grep -q 'SOPS=\"as_user sops\"' '$D' && grep -q 'NIX=\"as_user nix\"' '$D'"
-check "pam-u2f is in fujiwara's package list" "grep -qx 'pam-u2f' '$ROOT/system/packages.fujiwara'"
 check "deploy never builds, links, or runs a user-supplied tailscale-patched path" "! grep -Eq 'as_user nix build.*tailscale-patched|ln -sfn.*tailscale-patched' '$D' && ! grep -q '/nix/var/nix/gcroots/tailscale-patched' '$ROOT/system/etc/systemd/system/tailscaled.service' && grep -q '^ExecStart=/usr/bin/tailscaled ' '$ROOT/system/etc/systemd/system/tailscaled.service'"
 check "runbook has no stale RKE2 side door for fujiwara" "! grep -q 'RKE2' '$ROOT/docs/phone-approved-sudo.md'"
 check "runbook documents KonMori phone biometric full-prompt signing" "grep -q 'konmori-approval-keys.json' '$ROOT/docs/phone-approved-sudo.md' && grep -q 'complete rendered prompt' '$ROOT/docs/phone-approved-sudo.md'"
@@ -284,7 +289,7 @@ export KO_SUDO_ROOT=$R
 
 refuses "preflight refuses with nothing in place" "ko_sudo_preflight '$T/src' '$T/helper' sauyon"
 out=$(ko_sudo_preflight "$T/src" "$T/helper" sauyon 2>&1)
-for want in host-sudo-pub.b64 request-secret pam_u2f.so "no hardware key"; do
+for want in host-sudo-pub.b64 request-secret pam_unix.so pam_faillock.so; do
   [[ "$out" == *"$want"* ]] && ok "preflight names: $want" || no "preflight names: $want" "$out"
 done
 check "audit flags today's NOPASSWD: ALL" "! ko_sudo_audit_host sauyon"
@@ -292,11 +297,11 @@ check "audit flags today's NOPASSWD: ALL" "! ko_sudo_audit_host sauyon"
 # Meet every requirement.
 head -c 1952 /dev/urandom | base64 -w0 > "$T/src/host-sudo-pub.b64"
 printf 'x%.0s' $(seq 64) > "$R/etc/ko-sudo/request-secret"; chmod 0600 "$R/etc/ko-sudo/request-secret"
-printf 'sauyon:cred,pub,es256,+presence\n' > "$R/etc/ko-sudo/u2f_keys"
-: > "$R/usr/lib/security/pam_u2f.so"
-printf 'sauyon:hw\n' > "$R/etc/ko-sudo/u2f_keys"
-refuses "preflight refuses a key enrolled for someone else" "ko_sudo_preflight '$T/src' '$T/helper' alice"
-check "preflight passes once break-glass and phone path exist" "ko_sudo_preflight '$T/src' '$T/helper' sauyon"
+: > "$R/usr/lib/security/pam_unix.so"
+: > "$R/usr/lib/security/pam_faillock.so"
+refuses "preflight refuses a missing local password" "ko_sudo_preflight '$T/src' '$T/helper' alice"
+refuses "preflight refuses a locked local password" "ko_sudo_preflight '$T/src' '$T/helper' root"
+check "preflight passes with phone and password paths ready" "ko_sudo_preflight '$T/src' '$T/helper' sauyon"
 
 # Preflight must refuse missing, symlinked, or invalid konmori-approval-keys.json
 # and any config.json that disables or relaxes device-approval enforcement.

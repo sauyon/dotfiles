@@ -4,16 +4,16 @@ fujiwara is unattended and every Orca agent runs on it as `sauyon`, a `wheel`
 member. Until this change `/etc/sudoers:128` (hand-edited 2026-05-25, never
 managed) read `%wheel ALL=(ALL:ALL) NOPASSWD: ALL`, so every agent had root.
 
-Now there is no root without either a phone approval of the exact command, or,
-only when secguard cannot be reached, a hardware-key touch plus the password at
-a text console after the console has shown the exact command.
+Normal sudo requires phone approval of the exact command and no password.
+During a secguard outage, an interactive terminal can use the invoking user's
+Linux password after the helper shows the command.
 
 | Path to root | What it takes |
 | --- | --- |
 | `sudo <cmd>` | The owner taps **Approve sudo (1x)** on `oriko`. The phone shows exactly what will run (below). One approval, one invocation. |
 | `sudo -n <cmd>` | Fails at once with `a password is required`. Never pages the phone. |
 | A deny, no answer, a refused request, a token that fails verification | Nothing. sudo fails outright. |
-| secguard unreachable (no HTTP response, or 5xx), sudo typed on `/dev/tty1..63` | The console shows the command; then a touch of an enrolled key, then the password. From any other terminal (GUI, Orca, SSH): nothing. |
+| secguard unreachable (transport failure or 5xx) | A console or PTY, including interactive SSH, shows the command and asks for the Linux password. Without a controlling terminal, fallback fails. |
 | `pkexec`, `run0`, `systemd-run`, `systemctl` as admin, `machinectl shell root@`, `su` | Nothing. polkit's only admin is root and root's password is locked. Use `sudo`. |
 | `30-ko-nopasswd` rules | None today. See "Inventory". |
 
@@ -29,7 +29,8 @@ The pieces:
 - `system/sudoers.sh`: the policy gates (NOPASSWD, exempt_group, timestamps,
   SETENV, includes, narrow-rule lint).
 - `nix/ko-sudo-approve.nix`: builds the PAM helper from kube
-  `images/secguard/cmd/ko-sudo-approve`. Protocol and threat model: kube
+  `images/secguard/cmd/ko-sudo-approve` with
+  `patches/ko-sudo-password-fallback.patch` and runs its Go tests. Protocol and threat model: kube
   `docs/ko-auth.md`, "host:sudo".
 - Tests: `tests/ko-sudo.sh` (sandbox; see its header), `tests/ko-sudo-env.sh`
   (real sudo against the policy, builds its own sandbox),
@@ -113,18 +114,17 @@ re-rings) are unchanged.
 | Refused by the helper (options, `VAR=`, too long, unknown binary) | fail |
 | Token fails verification, including a rotated or mismatched key | fail |
 | secguard answers 4xx (wrong request secret, 429, too many pending) | fail |
-| No HTTP response or a 5xx, **on a text console** | fallback |
-| Host helper config broken, **on a text console** | fallback |
-| Either of the two above, from a pty (GUI terminal, Orca, SSH) | fail |
+| Transport failure or 5xx on a Linux virtual console or Unix98 PTY | password fallback |
+| Same outage without a controlling terminal | fail |
+| Missing or broken helper configuration | fail |
 
-pam_exec reports every non-zero exit the same way, so the helper writes a
-root-only marker `/run/ko-sudo/fallback/<sudo pid>` for the fallback rows. It
-records sudo's start time and tty **as read when the helper started**, so a
-reused pid cannot inherit it. The next PAM line, `ko-sudo-approve
-fallback-gate`, needs that marker, the same start time, and a virtual console;
-it then prints the full description on the console with "Touch your hardware
-key ONLY if this is what you meant to run", and only then does `pam_u2f` ask
-for the touch, followed by the password.
+`pam_exec` reports every nonzero exit the same way. Only a secguard outage
+(exit 2) on an eligible terminal creates a root-only marker under
+`/run/ko-sudo/fallback/<sudo pid>`. The helper records the start time and
+controlling terminal from `/proc` at entry. The requisite `fallback-gate`
+consumes the marker, checks its age and the same PID, start time and terminal,
+then displays the full command. Only then does `pam_unix.so` check the
+invoking user's password. `pam_faillock.so` tracks failures on this path alone.
 
 What an agent can still do about it:
 
@@ -135,9 +135,13 @@ What an agent can still do about it:
   to `sauyon` (`11-ko-no-network-control.rules`), and `/dev/rfkill` no longer
   carries the seat `uaccess` tag. (Group `network` no longer matters: no rule
   grants it anything.)
-- Even with an outage, the fallback only works on a VT where the owner is
-  physically typing, and shows the command before the touch. A `sudo` shim in
-  an agent-writable shell rc would show up there as the real command.
+- A PTY does not prove human presence. An agent or GUI terminal can allocate
+  one too. During an outage it still needs the password. Use a trusted SSH
+  client or console and verify the command before typing it. Never enter the
+  password in an agent-controlled terminal or provide it to an agent.
+- `sudo -n` skips authentication and fails for commands requiring approval.
+  The helper refuses `-S` and `-A`. A headless command can still request
+  phone approval, but it cannot use the outage password path.
 
 ## Root-equivalent side doors
 
@@ -196,12 +200,11 @@ them. Prefer a fixed root unit with a polkit start-only rule, as
 
 ## Apply (owner), in this order
 
-Steps 1–5 change nothing about how sudo behaves. About 45 minutes, most of it
-waiting for Railway.
+The first deploy assumes the request secret is new and unregistered.
 
 0. **Open a root shell on a text console** (Ctrl+Alt+F3, log in, `sudo -i`) or
-   over SSH *from another machine*, and keep it until step 7 passes. Not in a
-   GUI terminal or Orca: anything running as `sauyon` can type into those.
+   over SSH *from another machine*. Reopen it after the reboot in step 4
+   and keep it until step 7 passes. Avoid terminals controlled by agents.
 1. **Generate the signing key on another machine** (not fujiwara), from the
    dotfiles branch:
 
@@ -216,19 +219,17 @@ waiting for Railway.
    ```
 
    Note the printed `kid`. Commit and push `system/ko-sudo/host-sudo-pub.b64`.
-2. **Ship ko-secguard.** Merge kube `phone-approved-sudo`, run
-   `bash ops/railway/deploy.sh --secguard-only` from another machine, check the
+2. **Ship ko-secguard.** Run
+   `bash ops/railway/deploy.sh --secguard-only` from another machine. Check the
    log shows `host:sudo signer loaded kid=<the kid>` and `/readyz` is
    `ko_auth_operational: true`.
-3. **Install pam-u2f and enrol both keys, at the console:**
-
-   ```sh
-   sudo pacman -S pam-u2f
-   pamu2fcfg -u sauyon -o pam://fujiwara -i pam://fujiwara > /tmp/u2f    # touch key 1
-   pamu2fcfg -n -o pam://fujiwara -i pam://fujiwara >> /tmp/u2f           # touch key 2
-   tr -d '\n' < /tmp/u2f > /tmp/u2f.1 && echo >> /tmp/u2f.1
-   sudo install -D -m 0644 -o root -g root /tmp/u2f.1 /etc/ko-sudo/u2f_keys && rm /tmp/u2f /tmp/u2f.1
-   ```
+3. **Verify both paths before switching.** Check the enrolled phone's public
+   key in `system/ko-sudo/konmori-approval-keys.json` and the signing public key
+   from step 1. Run `bash tests/ko-sudo-pin.sh`. Confirm `passwd -S sauyon`
+   reports an active local password and verify it in a separate trusted login.
+   Preflight requires an unlocked password in `/etc/shadow`, `pam_unix.so` and
+   `pam_faillock.so`. Arrange out-of-band recovery before the reboot
+   in step 4 and verify access before deploying.
 4. **Lock root's password and close the disk side door.** Run
    `sudo passwd -l root`. Then `homectl inspect sauyon` and
    `homectl update sauyon --member-of=<the list without disk>` (classic
@@ -254,36 +255,31 @@ waiting for Railway.
 7. **Verify** (keep the step-0 shell):
    1. `sudo -k; sudo -n true` prints `a password is required`, no push.
    2. `sudo true` rings `[ko-auth SUDO] root on fujiwara`; the body shows
-      `Runs: "/usr/bin/true"`. Approve: it succeeds.
-   3. `sudo true` again, Deny: fails at once, no key or password prompt;
+      `Runs: "/usr/bin/true"`. Approve with biometrics. It succeeds without a password.
+   3. `sudo true` again, Deny: fails at once, no password prompt;
       `faillock --user sauyon` shows nothing new.
    4. `sudo LD_PRELOAD=/tmp/x.so true` and `sudo -E true` are refused.
    5. `pkexec true` and `run0 true` fail without offering your password.
    6. `nmcli networking off` from a GUI terminal is refused.
-   7. Fallback, at the console (Ctrl+Alt+F3): cause a deliberate outage
-      (unplug the cable, or `nmcli networking off` in the step-0 root shell;
-      `nmcli` no longer works for `sauyon`), then `sudo true`. Expect `secguard unreachable`, the command
-      shown on screen, then the key prompt. Touch, enter the password: it
-      succeeds. Repeat without touching: it fails with no password prompt.
-   8. Run the same from a GUI terminal while offline: it fails, no key prompt.
+   7. During a controlled secguard outage, keep SSH and the recovery shell
+      connected. Do **not** disable networking on a remote server. From a
+      trusted client, run `ssh -t fujiwara sudo true`. Check the displayed
+      command. A wrong password must fail and the correct password on a fresh
+      invocation must succeed. Repeat on a virtual console if available.
+   8. During the same outage, `ssh -T fujiwara sudo true` and
+      `ssh -t fujiwara sudo -n true` must fail without a password prompt.
+      Restore secguard and repeat the approval and denial checks.
    9. `nix store info` says `Trusted: 0`.
 8. Close the root shell.
 
 ## Recovery
 
-- **Secguard or the network is down and you are at the machine.** Switch to a
-  text console, run `sudo`, read the command it shows, touch the key, enter the
-  password.
-- **Secguard is up but sudo always fails** (rotated key not yet deployed, wrong
-  request secret, clock skew, issuer mismatch). These are not outages, so
-  there is no fallback. At the console, force one: unplug the network, then
-  use the fallback above to repair. Or use the step-0 style root shell if one
-  is open.
-- **The phone is lost or dead, secguard up.** Same: force an outage at the
-  console.
-- **Only SSH, secguard down.** No fallback over SSH, by design (the touch must
-  be local, and the console must show the command). Wait, or get to the
-  console.
+- **Secguard outage.** Use a trusted interactive SSH session
+  (`ssh -t fujiwara`) or a text console, read the command and enter your
+  Linux password. Keep networking up for remote access.
+- **Secguard answers but sudo fails, the phone is unavailable, or local
+  configuration is broken.** There is no password fallback. Use the retained
+  root shell or out-of-band recovery to repair the phone or configuration.
 - **Rolling back to password sudo.** From a root shell:
 
   ```sh
@@ -292,15 +288,14 @@ waiting for Railway.
   ```
 
   then revert the change in git.
-- **Both keys lost and secguard down.** Boot the Arch ISO, unlock LUKS with the
+- **Both authentication paths unavailable.** Boot the Arch ISO, unlock LUKS with the
   passphrase or recovery key, `arch-chroot`, restore `/etc/pam.d/sudo` as above.
 - **Rotating the signing key.** Generate a new seed (step 1), set it on
   Railway, redeploy secguard, then commit the new public key and run deploy in
   the same sitting. In between, every sudo **fails outright** (the token does
   not verify against the old pinned key; that is not an outage). Do it with a
-  console root shell open, or force an outage at the console to use the
-  fallback.
-- **Updating the helper.** After bumping the kube input, run
+  recovery root shell open.
+- **Updating the helper.** After changing the kube input or local helper patch, run
   `tests/ko-sudo-pin.sh --update`, review, commit. deploy refuses any helper
   binary that does not match the pin.
 
@@ -323,5 +318,5 @@ waiting for Railway.
   (`CanonicalHostSudo(sha256(prompt))`), session ID, host, requester, and TTL
   so a compromised secguard alone cannot forge or alter a `host:sudo` approval.
 - Transport to Railway: TLS (Go offers X25519MLKEM768).
-- Console fallback: `pam_u2f` (FIDO2 ECDSA P-256 / Ed25519), **classical**,
-  local only.
+- Outage fallback uses the local Linux password. For remote use, SSH protects
+  the terminal connection.

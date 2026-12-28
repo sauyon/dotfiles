@@ -13,7 +13,7 @@
 #   1. ko_sudo_pinned_copy the user-built helper is used only if its sha256
 #                          matches the pin in the root-fetched snapshot.
 #   2. ko_sudo_preflight + ko_sudo_selftest  refuse to change anything unless
-#                          the console fallback (pam_u2f + an enrolled key) and
+#                          the password fallback (local account and PAM modules) and
 #                          the phone path (secret accepted by secguard, pinned
 #                          public key, KonMori device-approval keys) are in place.
 #   3. ko_sudo_install_helper + `ko-sudo-approve check`.
@@ -74,7 +74,7 @@ ko_sudo_preflight() {
   local src=$1 bin=$2 user=$3 R ok=0
   R=$(_ko_root)
   if [ ! -s "$src/host-sudo-pub.b64" ]; then
-    echo "ko-sudo: no $src/host-sudo-pub.b64 -- run 'ko-sudo-approve keygen' (runbook step 2) and commit the public key." >&2
+    echo "ko-sudo: no $src/host-sudo-pub.b64 -- run 'ko-sudo-approve keygen' (runbook step 1) and commit the public key." >&2
     ok=1
   fi
   if [ ! -s "$src/konmori-approval-keys.json" ] || [ -L "$src/konmori-approval-keys.json" ]; then
@@ -93,23 +93,18 @@ ko_sudo_preflight() {
     ok=1
   fi
   if [ ! -s "$R/etc/ko-sudo/request-secret" ]; then
-    echo "ko-sudo: $R/etc/ko-sudo/request-secret missing (deploy generates it; see runbook step 2)." >&2
+    echo "ko-sudo: $R/etc/ko-sudo/request-secret missing (deploy generates it; see runbook step 5)." >&2
     ok=1
   fi
-  local u2f
-  for u2f in "$R/usr/lib/security/pam_u2f.so" "$R/usr/lib64/security/pam_u2f.so"; do
-    [ -e "$u2f" ] && break
+  local module
+  for module in pam_unix.so pam_faillock.so; do
+    if [ ! -f "$R/usr/lib/security/$module" ] && [ ! -f "$R/usr/lib64/security/$module" ]; then
+      echo "ko-sudo: missing $module for password fallback" >&2
+      ok=1
+    fi
   done
-  if [ ! -e "$u2f" ]; then
-    echo "ko-sudo: pam_u2f.so is not installed (pacman package pam-u2f, in packages.fujiwara) -- the break-glass would not load." >&2
-    ok=1
-  fi
-  local keys="$R/etc/ko-sudo/u2f_keys"
-  if [ ! -s "$keys" ] || ! grep -q "^$user:" "$keys"; then
-    echo "ko-sudo: no hardware key enrolled for $user in $keys -- enrol at the console first (runbook step 4)." >&2
-    ok=1
-  elif [ -z "$R" ] && { [ "$(stat -c %u "$keys")" != 0 ] || [ $(( 0$(stat -c %a "$keys") & 022 )) -ne 0 ]; }; then
-    echo "ko-sudo: $keys must be root-owned and not group/other writable" >&2
+  if ! awk -F: -v user="$user" '$1 == user && $2 ~ /^[^!*]/ { found=1 } END { exit !found }' "$R/etc/shadow"; then
+    echo "ko-sudo: $user needs a nonempty, unlocked local password for outage fallback" >&2
     ok=1
   fi
   return "$ok"

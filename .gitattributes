@@ -1,0 +1,2 @@
+# Unified diff context prefixes a space to Go's tab indentation.
+patches/ko-sudo-password-fallback.patch whitespace=-space-before-tab

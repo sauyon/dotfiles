@@ -20,7 +20,10 @@ pkgs.buildGoModule rec {
     hash = "sha256-iNs+CHesKRh7amzpXQhjMApH4EyMeMhua79ethEKm9g=";
   };
 
-  vendorHash = "sha256-Wd6CsoG4rWnyTACeukHGrlJmWy5AXuapcIr6JE3iOWk=";
+  # Backport dependency security updates while upstream still ships the old
+  # module graph in v1.0.13. Remove when a release includes these fixes.
+  patches = [ ../patches/jetkvm-cli-go-security.patch ];
+  vendorHash = "sha256-pAqGsj8jBDdUvoPNSECf5qjqQM6kHp/Jun3TRe37grY=";
 
   subPackages = [ "cmd/jetkvm" ];
 

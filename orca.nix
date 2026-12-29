@@ -72,6 +72,20 @@ let
     appExecutable = "${orcaGui}/bin/orca-ide-app";
   };
 
+  # Expose only bin/Xvfb into home.packages on desktop serve hosts (utsuho) so
+  # it never collides with xwayland's lib/xorg/protocol.txt in
+  # home-manager-path's buildEnv (Hyprland already pulls in xwayland). Keeps
+  # Xvfb on PATH for manual `orca-ide serve` runs (e.g. pairing), while
+  # orcaServeBin also prepends `${pkgs.xvfb}/bin` explicitly.
+  xvfbBin = pkgs.runCommand "xvfb-bin-${pkgs.xvfb.version}" {
+    pname = "xvfb";
+    version = pkgs.xvfb.version;
+    meta.mainProgram = "Xvfb";
+  } ''
+    mkdir -p $out/bin
+    ln -s ${pkgs.xvfb}/bin/Xvfb $out/bin/Xvfb
+  '';
+
   # On desktop serve hosts (utsuho), Xvfb comes from Nix (`pkgs.xvfb`) rather
   # than a host pacman package so `hms` alone deploys it without requiring root
   # `system/deploy`. Prepending `${pkgs.xvfb}/bin` to PATH inside a plain `exec`
@@ -298,7 +312,7 @@ in
   home.packages =
     lib.optionals (!isDarwin && isDesktop) [ orcaGui pkgs.grim ]
     ++ lib.optionals isServeHost [ pkgs.xdotool pkgs.xclip ]
-    ++ lib.optionals isDesktopServeHost [ pkgs.xvfb ]
+    ++ lib.optionals isDesktopServeHost [ xvfbBin ]
     ++ lib.optionals hasOrca [ orcaCli ];
 
   home.file = lib.mkIf hasOrca (

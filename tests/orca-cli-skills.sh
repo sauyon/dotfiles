@@ -326,8 +326,20 @@ for h in utsuho shiori fujiwara chiyari kyuusaku mari; do
   present=$(jq -r '.present' <<<"$info")
   has_xvfb_pkg=$(jq -r '.hasXvfbPkg' <<<"$info")
   if [ "$h" = "utsuho" ]; then
-    if [ "$has_xvfb_pkg" = "true" ]; then pass "utsuho installs Nix pkgs.xvfb in home.packages"
-    else fail "utsuho pkgs.xvfb" "missing xvfb in home.packages"; fi
+    if [ "$has_xvfb_pkg" = "true" ]; then
+      pass "utsuho installs Nix xvfb wrapper in home.packages"
+      xvfb_drv=$(nix eval --raw "$FLAKE#homeConfigurations.utsuho.config.home.packages" \
+        --apply 'ps: (builtins.head (builtins.filter (p: (p.pname or "") == "xvfb") ps)).drvPath' 2>/dev/null || true)
+      xvfb_pkg=""
+      [ -n "$xvfb_drv" ] && xvfb_pkg=$(nix-store --realise "$xvfb_drv" 2>/dev/null | tail -1 || true)
+      if [ -n "$xvfb_pkg" ] && [ -x "$xvfb_pkg/bin/Xvfb" ] && [ ! -e "$xvfb_pkg/lib/xorg/protocol.txt" ] && [ ! -L "$xvfb_pkg/lib/xorg/protocol.txt" ]; then
+        pass "utsuho xvfb package provides bin/Xvfb without lib/xorg/protocol.txt (no xwayland buildEnv collision)"
+      else
+        fail "utsuho xvfb package layout" "pkg='${xvfb_pkg:-missing}' bin/Xvfb=$([ -x "${xvfb_pkg:-}/bin/Xvfb" ] && echo yes || echo no) protocol.txt=$([ -e "${xvfb_pkg:-}/lib/xorg/protocol.txt" ] || [ -L "${xvfb_pkg:-}/lib/xorg/protocol.txt" ] && echo present || echo absent)"
+      fi
+    else
+      fail "utsuho pkgs.xvfb" "missing xvfb in home.packages"
+    fi
   else
     if [ "$has_xvfb_pkg" = "false" ]; then pass "$h omits Nix pkgs.xvfb from home.packages"
     else fail "$h pkgs.xvfb" "unexpected xvfb in home.packages"; fi

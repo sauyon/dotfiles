@@ -638,8 +638,24 @@ fi
 # user-home file may supply builders to the root nix-daemon: a builder can run a
 # malicious derivation and turn that input into root. Remote builders therefore
 # require a reviewed commit here, not a dotfiles-private/home-manager splice.
+#
+# fujiwara was decommissioned from RKE2/Cilium and is a plain WireGuard client
+# with no route or CNI translation for ClusterIP CIDR 10.43.0.0/16, so it uses
+# the existing HTTPS endpoint (https://attic.ko.ag/kube) with a matching netrc
+# machine entry while other hosts and in-cluster CI keep their existing settings.
+case "$host" in
+fujiwara)
+  nix_custom_conf=hosts/fujiwara/nix-conf/nix.custom.conf
+  attic_netrc_host=attic.ko.ag
+  ;;
+*)
+  nix_custom_conf=nix-conf/nix.custom.conf
+  attic_netrc_host=attic.attic.svc.cluster.local
+  ;;
+esac
+
 . ./nix-conf.sh
-if install_nix_conf nix-conf/nix.custom.conf /etc/nix/nix.custom.conf; then
+if install_nix_conf "$nix_custom_conf" /etc/nix/nix.custom.conf; then
   :
 else
   echo "system/deploy: nix.custom.conf not installed; continuing." >&2
@@ -649,8 +665,8 @@ if ! sudo grep -qF 'nix.custom.conf' /etc/nix/nix.conf 2>/dev/null; then
   echo '!include nix.custom.conf' | sudo tee -a /etc/nix/nix.conf >/dev/null
 fi
 
-install_secret ../secrets.yaml atticPullToken /etc/determinate/netrc.custom 'machine attic.attic.svc.cluster.local password '
-install_secret ../secrets.yaml atticPullToken /etc/nix/netrc 'machine attic.attic.svc.cluster.local password '
+install_secret ../secrets.yaml atticPullToken /etc/determinate/netrc.custom "machine ${attic_netrc_host} password "
+install_secret ../secrets.yaml atticPullToken /etc/nix/netrc "machine ${attic_netrc_host} password "
 
 # The old remote builder is disabled with its user-supplied configuration; do
 # not leave its root SSH credential provisioned either.

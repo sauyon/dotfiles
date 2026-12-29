@@ -29,17 +29,21 @@ cache, not a particular hostname. Build/server side lives in the `kube` repo
 
 Three pieces, all applied by `./system/deploy` (sudo).
 
-**Transport.** `extra-substituters` points at the cluster's in-cluster Service,
-`http://attic.attic.svc.cluster.local/kube` — the same URL the CI workflows
-already use. Boxes reach the cluster's network either directly (LAN) or through
-WireGuard: shiori tunnels via the `kon-wireguard` profile installed by
-`system/deploy`; the others carry the same tunnel out-of-band. **The public
-`https://attic.ko.ag/kube` is no longer a substituter** for the boxes: routing
-through Cloudflare is what produced the 307 / 601 s stream-error class, and the
-fix is to keep Cloudflare out of the path. CI likewise avoids it
-(`.forgejo/workflows/nix-home.yml`); the boxes are now consistent.
+**Transport.** Default Linux templates point `extra-substituters` at the cluster's
+in-cluster Service, `http://attic.attic.svc.cluster.local/kube` — the same URL
+the in-cluster CI workflows use (`.forgejo/workflows/nix-home.yml`).
 
-1. `system/nix-conf/nix.custom.conf` → `/etc/nix/nix.custom.conf`
+- **Exception (`fujiwara`):** `fujiwara` was decommissioned from RKE2/Cilium
+  (2026-11-24) and is a plain WireGuard client with no CNI or route to ClusterIP
+  CIDR `10.43.0.0/16`, so `attic.attic.svc.cluster.local` is unreachable from it.
+  `system/deploy` therefore installs
+  `system/hosts/fujiwara/nix-conf/nix.custom.conf` (`https://attic.ko.ag/kube`)
+  and renders `machine attic.ko.ag password <token>` into netrc on `fujiwara`
+  only, preserving the public signing key and keeping in-cluster CI and unrelated
+  hosts untouched.
+
+1. `system/nix-conf/nix.custom.conf` (or `system/hosts/fujiwara/nix-conf/nix.custom.conf`
+   on `fujiwara`) → `/etc/nix/nix.custom.conf`
    Determinate `!include`s this from `/etc/nix/nix.conf`. Adds the in-cluster
    substituter and trusted key with the **`extra-`** forms (append, don't
    replace — keeps `cache.nixos.org` and FlakeHub). The file is installed
@@ -63,10 +67,11 @@ fix is to keep Cloudflare out of the path. CI likewise avoids it
 3. `/etc/determinate/netrc.custom` (root, `0600`) — **rendered at deploy time**,
    never committed. `system/deploy` decrypts `atticPullToken` from `secrets.yaml`
    (GCP KMS, as the user) and `sudo install`s `machine
-   attic.attic.svc.cluster.local password <token>` to `/etc`. The machine name
-   has to match `extra-substituters`' host — netrc matches on host, and a
-   stale `attic.ko.ag` line there silently auths the wrong URL after this
-   swap. `system/deploy` then `sudo systemctl restart nix-daemon`.
+   <substituter-host> password <token>` (`attic.ko.ag` on `fujiwara`,
+   `attic.attic.svc.cluster.local` on other Linux hosts) to `/etc`. The machine
+   name has to match `extra-substituters`' host — netrc matches on host, and a
+   mismatched hostname silently fails auth. `system/deploy` then
+   `sudo systemctl restart nix-daemon`.
 
 To apply on a machine: `./system/deploy` (needs your sudo password, plus
 whatever credential that host decrypts with).
@@ -137,6 +142,11 @@ re-run `./system/deploy` (Linux) / `darwin-rebuild switch` (mari).
 ## Verify
 
 ```sh
+# Other Linux hosts / in-cluster:
 nix config show | grep attic.attic.svc.cluster.local                 # substituter is active
 nix store info --store http://attic.attic.svc.cluster.local/kube     # prints Store URL = auth OK (was 401)
+
+# fujiwara:
+nix config show | grep attic.ko.ag                                   # substituter is active
+nix store info --store https://attic.ko.ag/kube                      # prints Store URL = auth OK (was 401)
 ```

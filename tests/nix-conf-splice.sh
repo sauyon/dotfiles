@@ -108,5 +108,49 @@ else
   report "the nix trusted-user grant is not re-added" no "trusted-users grants a login root-equivalent access"
 fi
 
+# ── fujiwara host-scoped Attic HTTPS template ────────────────────────────────
+FUJI_TEMPLATE=./system/hosts/fujiwara/nix-conf/nix.custom.conf
+if [ -f "$FUJI_TEMPLATE" ]; then
+  report "fujiwara root-owned template exists" ok
+else
+  report "fujiwara root-owned template exists" no "$FUJI_TEMPLATE is missing"
+fi
+if ! grep -q '@NIX_BUILDERS@' "$FUJI_TEMPLATE" \
+   && ! grep -qE '^[[:space:]]*(builders|builders-use-substitutes)[[:space:]]*=' "$FUJI_TEMPLATE" \
+   && ! grep -qE '^[[:space:]]*(extra-)?trusted-users[[:space:]]*=.*(sauyon|@wheel|\*)' "$FUJI_TEMPLATE"; then
+  report "fujiwara template keeps builders and trusted-users absent" ok
+else
+  report "fujiwara template keeps builders and trusted-users absent" no "disallowed setting present in $FUJI_TEMPLATE"
+fi
+if grep -qE '^extra-substituters = https://attic\.ko\.ag/kube$' "$FUJI_TEMPLATE" \
+   && grep -qF 'extra-trusted-public-keys = kube:YLRejBKnIVKqvZRXBvFR4KmosPZPg9phiM+pRlhbQ+c=' "$FUJI_TEMPLATE"; then
+  report "fujiwara template uses https://attic.ko.ag/kube with kube signing key" ok
+else
+  report "fujiwara template uses https://attic.ko.ag/kube with kube signing key" no "missing expected substituter or signing key"
+fi
+fuji_dest="$D/nix.custom.fujiwara.conf"
+if install_nix_conf "$FUJI_TEMPLATE" "$fuji_dest" >/dev/null 2>&1 \
+   && cmp -s "$FUJI_TEMPLATE" "$fuji_dest" \
+   && [ "$(stat -c '%a' "$fuji_dest")" = 644 ]; then
+  report "fujiwara template installs verbatim mode 644 via install_nix_conf" ok
+else
+  report "fujiwara template installs verbatim mode 644 via install_nix_conf" no "install_nix_conf failed for $FUJI_TEMPLATE"
+fi
+if grep -q 'nix_custom_conf=hosts/fujiwara/nix-conf/nix.custom.conf' system/deploy \
+   && grep -q 'attic_netrc_host=attic.ko.ag' system/deploy \
+   && grep -q 'nix_custom_conf=nix-conf/nix.custom.conf' system/deploy \
+   && grep -q 'attic_netrc_host=attic.attic.svc.cluster.local' system/deploy \
+   && grep -qF 'install_secret ../secrets.yaml atticPullToken /etc/determinate/netrc.custom "machine ${attic_netrc_host} password "' system/deploy \
+   && grep -qF 'install_secret ../secrets.yaml atticPullToken /etc/nix/netrc "machine ${attic_netrc_host} password "' system/deploy; then
+  report "system/deploy scopes Attic HTTPS and netrc host to fujiwara while preserving other hosts" ok
+else
+  report "system/deploy scopes Attic HTTPS and netrc host to fujiwara while preserving other hosts" no "missing host-scoped Attic dispatch in system/deploy"
+fi
+if grep -qE '^extra-substituters = http://attic\.attic\.svc\.cluster\.local/kube$' "$TEMPLATE"; then
+  report "default template preserves in-cluster Attic endpoint for other hosts" ok
+else
+  report "default template preserves in-cluster Attic endpoint for other hosts" no "default template endpoint changed"
+fi
+
 printf '\n%d case(s), %d failure(s)\n' "$n" "$fails"
 [ "$fails" -eq 0 ]

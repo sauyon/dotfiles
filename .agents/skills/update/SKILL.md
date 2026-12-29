@@ -97,8 +97,7 @@ since concurrent local builds can saturate and lock up the host:
      fontconfig/systemd/coredumpctl, so run it on the desktop host after
      `hms` if needed rather than inside `hmeval --tests`).
    - Include any other `tests/*.sh` covering bumped components
-     (`tests/agent-clis.sh`, `tests/gascity-packages.sh`,
-     `tests/zed-modular.sh`, etc.).
+     (`tests/agent-clis.sh`, `tests/gascity-packages.sh`, etc.).
 
 ## 4. Commit & Push to `master`
 

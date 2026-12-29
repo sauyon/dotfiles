@@ -68,7 +68,7 @@ let
   isArchHost = !isDarwin && builtins.elem hostname archHosts;
 
   # The employer-owned boxes. Anything that exists only to reach the work
-  # world (the Slack desktop app, Modular API key and omp/Zed Modular models,
+  # world (the Slack desktop app, Modular API key and omp Modular models,
   # the work Zen profile) gates on this so it never lands on a personal host.
   # shiori still gets at work Slack, but through the work-slack waypipe forward
   # (private.waypipe), which runs the app on utsuho -- nothing work-side is
@@ -2552,7 +2552,7 @@ attr=$attr
   '';
 in
 {
-  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default nix-index-database.homeModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./discord-phoenix.nix ./zed.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ./ai-usage-report.nix ./rtk.nix ./comfyui.nix ./qwen4.nix ];
+  imports = [ sops-nix.homeManagerModules.sops walker.homeManagerModules.default zen-browser.homeModules.default rex.homeManagerModules.default nix-index-database.homeModules.default ./antigravity.nix ./omp.nix ./freehand.nix ./cursor-agent.nix ./kimi-code.nix ./delta.nix ./discord-phoenix.nix ./orca.nix ./gwscli.nix ./rex.nix ./bitwarden-agent-access.nix ./ai-usage-report.nix ./rtk.nix ./comfyui.nix ./qwen4.nix ];
 
   home.stateVersion = "26.05";
 
@@ -2655,7 +2655,7 @@ in
       mode = "0600";
     };
   } // lib.optionalAttrs isWorkHost {
-    # ── Modular API (omp, zed; work hosts only) ────────────────────────────────
+    # ── Modular API (omp; work hosts only) ─────────────────────────────────────
     modularApiKey = {
       path = "${config.home.homeDirectory}/.config/modular/api-key";
       mode = "0600";
@@ -3966,7 +3966,6 @@ in
     (final: prev: {
       asar = prev.asar.override { nodejs = patchedNodejs_24; };
       signal-desktop = prev.signal-desktop.override { nodejs_24 = patchedNodejs_24; };
-      zed-editor = prev.zed-editor.override { nodejs = patchedNodejs_24; };
     })
     # Newer claude-code than nixpkgs carries (2.1.311 at e62746b), pulled in
     # with the node bump above. The manifest is upstream's

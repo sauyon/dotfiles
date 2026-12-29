@@ -185,6 +185,11 @@
       hostname = "utsuho";
       gui = true;
       gpu = "amd";
+      # Always-on headless `orca serve` runtime alongside the Hyprland desktop
+      # stack (orca.nix): advertises the Kon WireGuard overlay address
+      # (dotfiles-private: endpoints.serveHosts.utsuho), clears Hyprland/Wayland
+      # env so Orca spawns its own Nix Xvfb, and preserves gnome-keyring-tpm.
+      orca-serve = true;
     };
     homeConfigurations.kyuusaku = linuxHome {
       hostname = "kyuusaku";

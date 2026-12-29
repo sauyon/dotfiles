@@ -47,13 +47,14 @@ let
       import "${dotfiles-private}/waypipe.nix" { inherit pkgs lib hostname; };
   };
   # Secret Service provider, keyed off one axis so the two halves cannot drift:
-  # desktop-only hosts get gnome-keyring, while headless and `orca-serve` hosts
-  # get pass-secret-service (see services.pass-secret-service below) so
-  # libsecret stays unlocked without a graphical login and live serve/agent
-  # credentials keep working alongside a desktop session. Gating both halves on
-  # this single predicate ensures every Linux host gets exactly one provider —
-  # neither "both" nor "neither" is representable.
-  gnomeKeyringHost = !isDarwin && isDesktop && !(machine.orca-serve or false);
+  # desktop Linux hosts get gnome-keyring-tpm (including desktop hosts that also
+  # run `orca-serve`, such as utsuho: gnome-keyring-tpm unseals from the TPM via
+  # D-Bus activation or gnome-keyring.service without a graphical login, and
+  # keeps live login.keyring credentials intact), while headless Linux hosts get
+  # pass-secret-service (see services.pass-secret-service below). Gating both
+  # halves on this single predicate ensures every Linux host gets exactly one
+  # provider — neither "both" nor "neither" is representable.
+  gnomeKeyringHost = !isDarwin && isDesktop;
 
   # Hosts whose OS is ours to manage: the Arch boxes, the same four system/deploy
   # converges pacman on. `!isDarwin` is NOT this predicate -- kyuusaku is a Linux
@@ -4198,11 +4199,11 @@ in
       enable = true;
     };
 
-    # Headless and orca-serve hosts (such as fujiwara, which runs orca-serve
-    # outside a graphical session even when gui = true) use pass-secret-service
-    # instead of gnome-keyring: it backs libsecret onto a GPG-encrypted `pass`
-    # store (~/.password-store, key in ~/.gnupg), so it works in any tty/SSH or
-    # serve session with no graphical unlock as well as under Hyprland.
+    # Headless Linux hosts (such as fujiwara, chiyari, and kyuusaku) use
+    # pass-secret-service instead of gnome-keyring: it backs libsecret onto a
+    # GPG-encrypted `pass` store (~/.password-store, key in ~/.gnupg), so it
+    # works in any tty/SSH or serve session with no graphical unlock. Desktop
+    # hosts (including utsuho, which also runs orca-serve) keep gnome-keyring-tpm.
     # NOTE: services.gnome-keyring is deliberately NOT used. Its unit runs
     # `gnome-keyring-daemon --start` with no stdin, and the login collection can
     # only be unlocked at daemon startup -- so there is nowhere for the module to

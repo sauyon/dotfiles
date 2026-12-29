@@ -265,30 +265,154 @@ for spec in \
   fi
 done
 
-# Fleet-wide orca-serve switch method (eval-only, --max-jobs 0): every host
-# defining systemd.user.services.orca-serve must set X-SwitchMethod=keep-old so
-# hms/sd-switch does not stop a running Orca server (and kill active sessions or
-# itself) when the unit changes.
-serve_hosts=0
+# Fleet-wide orca-serve unit invariants (eval-only, --max-jobs 0):
+#   - Exactly utsuho and fujiwara define systemd.user.services.orca-serve.
+#   - Every serve host sets X-SwitchMethod=keep-old (so hms/sd-switch does not
+#     stop a running Orca server and kill active sessions or itself),
+#     Restart=on-failure, RestartSec=10, RestartPreventExitStatus=3,
+#     KillMode=process, After/Wants=network-online.target, and advertises its
+#     own dotfiles-private endpoints.serveHosts.<host> pairing address.
+#   - Desktop serve hosts (utsuho) additionally unset Hyprland/Wayland/XWayland
+#     vars (so Orca spawns its own Xvfb), pull in gnome-keyring.service +
+#     ExecStartPre keyring wait, and ship Nix pkgs.xvfb; headless fujiwara does
+#     not, keeping fujiwara's derivation untouched.
+serve_hosts_got=""
+want_serve_hosts="utsuho fujiwara"
+want_unset_env='[ "DISPLAY" "WAYLAND_DISPLAY" "WAYLAND_SOCKET" "HYPRLAND_INSTANCE_SIGNATURE" "XDG_CURRENT_DESKTOP" "XDG_SESSION_TYPE" "QT_QPA_PLATFORM" "QT_WAYLAND_DISABLE_WINDOWDECORATION" "MOZ_ENABLE_WAYLAND" "GDK_BACKEND" ]'
+utsuho_pair=""
+fujiwara_pair=""
 for h in utsuho shiori fujiwara chiyari kyuusaku mari; do
-  method=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.$h.config.systemd.user.services" --apply '
-    s: if s ? orca-serve then (s.orca-serve.Unit."X-SwitchMethod" or "unset") else "none"
-  ' 2>/dev/null) || { fail "$h orca-serve X-SwitchMethod" "eval failed"; continue; }
-  case "$method" in
-    none) ;;
-    keep-old)
-      serve_hosts=$((serve_hosts+1))
-      pass "$h orca-serve uses X-SwitchMethod=keep-old" ;;
-    *)
-      serve_hosts=$((serve_hosts+1))
-      fail "$h orca-serve X-SwitchMethod" "got '$method', want 'keep-old'" ;;
-  esac
+  info=$(nix eval --max-jobs 0 --json "$FLAKE#homeConfigurations.$h" --apply "
+    cfg: let
+      s = cfg.config.systemd.user.services;
+      pkgs = cfg.config.home.packages;
+      hasXvfbPkg = builtins.any (p: (p.pname or \"\") == \"xvfb\") pkgs;
+    in if !(s ? orca-serve) then {
+      present = false;
+      inherit hasXvfbPkg;
+    } else let
+      u = s.orca-serve.Unit;
+      svc = s.orca-serve.Service;
+      toList = v: if v == null then [] else if builtins.isList v then v else [ v ];
+      ep = import \"\${cfg._module.specialArgs.dotfiles-private}/endpoints.nix\";
+      wantAddr = ep.serveHosts.${h} or \"\";
+      execList = toList (svc.ExecStart or null);
+      execStart = if execList == [] then \"\" else builtins.head execList;
+      wantFlag = \" serve --port 6768 --pairing-address \${wantAddr} --supervise --no-pairing\";
+      hasAddr = wantAddr != \"\" && cfg.pkgs.lib.hasSuffix wantFlag execStart;
+      unset = toList (svc.UnsetEnvironment or null);
+      wantUnset = $want_unset_env;
+      missingUnset = builtins.filter (x: !(builtins.elem x unset)) wantUnset;
+      after = toList (u.After or null);
+      wants = toList (u.Wants or null);
+      preList = toList (svc.ExecStartPre or null);
+    in {
+      present = true;
+      inherit hasXvfbPkg wantAddr hasAddr;
+      switchMethod = u.\"X-SwitchMethod\" or \"unset\";
+      restart = svc.Restart or \"unset\";
+      restartSec = svc.RestartSec or null;
+      preventExit = svc.RestartPreventExitStatus or null;
+      killMode = svc.KillMode or \"unset\";
+      hasNetOnline = (builtins.elem \"network-online.target\" after) && (builtins.elem \"network-online.target\" wants);
+      hasKeyringDep = (builtins.elem \"gnome-keyring.service\" after) && (builtins.elem \"gnome-keyring.service\" wants);
+      hasExecStartPre = preList != [];
+      timeoutStartSec = svc.TimeoutStartSec or null;
+      unsetCount = builtins.length unset;
+      missingUnset = missingUnset;
+    }
+  " 2>/dev/null) || { fail "$h orca-serve eval" "eval failed"; continue; }
+
+  present=$(jq -r '.present' <<<"$info")
+  has_xvfb_pkg=$(jq -r '.hasXvfbPkg' <<<"$info")
+  if [ "$h" = "utsuho" ]; then
+    if [ "$has_xvfb_pkg" = "true" ]; then pass "utsuho installs Nix pkgs.xvfb in home.packages"
+    else fail "utsuho pkgs.xvfb" "missing xvfb in home.packages"; fi
+  else
+    if [ "$has_xvfb_pkg" = "false" ]; then pass "$h omits Nix pkgs.xvfb from home.packages"
+    else fail "$h pkgs.xvfb" "unexpected xvfb in home.packages"; fi
+  fi
+
+  [ "$present" = "true" ] || continue
+  serve_hosts_got="${serve_hosts_got:+$serve_hosts_got }$h"
+
+  method=$(jq -r '.switchMethod' <<<"$info")
+  if [ "$method" = "keep-old" ]; then pass "$h orca-serve uses X-SwitchMethod=keep-old"
+  else fail "$h orca-serve X-SwitchMethod" "got '$method', want 'keep-old'"; fi
+
+  if jq -e '.restart == "on-failure" and .restartSec == 10 and .preventExit == 3 and .killMode == "process" and .hasNetOnline == true' <<<"$info" >/dev/null; then
+    pass "$h orca-serve pins Restart=on-failure, RestartSec=10, RestartPreventExitStatus=3, KillMode=process, network-online"
+  else
+    fail "$h orca-serve lifecycle" "$(jq -c '{restart,restartSec,preventExit,killMode,hasNetOnline}' <<<"$info")"
+  fi
+
+  addr=$(jq -r '.wantAddr' <<<"$info")
+  if [ "$(jq -r '.hasAddr' <<<"$info")" = "true" ]; then
+    pass "$h orca-serve ExecStart uses dotfiles-private serveHosts.$h pairing address"
+  else
+    fail "$h orca-serve pairing-address" "ExecStart did not match serveHosts.$h"
+  fi
+  [ "$h" = "utsuho" ] && utsuho_pair="$addr"
+  [ "$h" = "fujiwara" ] && fujiwara_pair="$addr"
+
+  if [ "$h" = "utsuho" ]; then
+    missing_unset=$(jq -r '.missingUnset | join(",")' <<<"$info")
+    if [ -z "$missing_unset" ]; then
+      pass "utsuho orca-serve UnsetEnvironment clears Hyprland/Wayland/XWayland vars"
+    else
+      fail "utsuho orca-serve UnsetEnvironment" "missing: $missing_unset"
+    fi
+    if jq -e '.hasKeyringDep == true and .hasExecStartPre == true and .timeoutStartSec == 20' <<<"$info" >/dev/null; then
+      pass "utsuho orca-serve orders after gnome-keyring.service with ExecStartPre keyring wait and TimeoutStartSec=20"
+    else
+      fail "utsuho orca-serve keyring ordering" "$(jq -c '{hasKeyringDep,hasExecStartPre,timeoutStartSec}' <<<"$info")"
+    fi
+  else
+    if jq -e '.unsetCount == 0 and .hasKeyringDep == false and .hasExecStartPre == false and .timeoutStartSec == null' <<<"$info" >/dev/null; then
+      pass "$h orca-serve omits desktop-only UnsetEnvironment, TimeoutStartSec, and keyring hooks"
+    else
+      fail "$h orca-serve desktop leakage" "$(jq -c '{unsetCount,hasKeyringDep,hasExecStartPre,timeoutStartSec}' <<<"$info")"
+    fi
+  fi
 done
-if [ "$serve_hosts" -gt 0 ]; then
-  pass "at least one host defines orca-serve ($serve_hosts)"
+if [ "$serve_hosts_got" = "$want_serve_hosts" ]; then
+  pass "exact orca-serve host set: $serve_hosts_got"
 else
-  fail "orca-serve hosts" "no host defines systemd.user.services.orca-serve"
+  fail "orca-serve host set" "got '${serve_hosts_got:-none}', want '$want_serve_hosts'"
 fi
+if [ -n "$utsuho_pair" ] && [ -n "$fujiwara_pair" ] && [ "$utsuho_pair" != "$fujiwara_pair" ]; then
+  pass "utsuho and fujiwara advertise distinct per-host pairing addresses"
+else
+  fail "per-host pairing addresses" "utsuho='${utsuho_pair:-empty}' fujiwara='${fujiwara_pair:-empty}'"
+fi
+
+# Fleet-wide Secret Service invariant (eval-only, --max-jobs 0): desktop Linux
+# hosts (shiori, utsuho — even with orca-serve = true) keep gnome-keyring-tpm
+# and never flip to pass-secret-service; headless Linux hosts (fujiwara,
+# chiyari, kyuusaku) use pass-secret-service; darwin (mari) defines neither.
+for spec in \
+  "utsuho|gnome-keyring" \
+  "shiori|gnome-keyring" \
+  "fujiwara|pass-secret-service" \
+  "chiyari|pass-secret-service" \
+  "kyuusaku|pass-secret-service" \
+  "mari|none"; do
+  h=${spec%%|*}; want_ss=${spec#*|}
+  got_ss=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.$h.config" --apply '
+    c: let
+      gk = c.systemd.user.services ? gnome-keyring;
+      pss = c.services.pass-secret-service.enable or false;
+    in if gk && pss then "both"
+       else if gk then "gnome-keyring"
+       else if pss then "pass-secret-service"
+       else "none"
+  ' 2>/dev/null) || { fail "$h secret service" "eval failed"; continue; }
+  if [ "$got_ss" = "$want_ss" ]; then
+    pass "$h secret service: $got_ss"
+  else
+    fail "$h secret service" "got '$got_ss', want '$want_ss'"
+  fi
+done
 
 # Fleet-wide orca-serve relay/push environment (eval-only, --max-jobs 0): every
 # host defining systemd.user.services.orca-serve must point at the self-hosted
@@ -313,12 +437,12 @@ done
 
 # Fleet-wide Computer Use CLI helpers (eval-only, --max-jobs 0): desktop Linux
 # Orca hosts need grim (Wayland screenshots) and wl-clipboard (pasteText);
-# headless orca-serve hosts (fujiwara) run under Xvfb (X11) and need xdotool
+# orca-serve hosts (fujiwara, utsuho) run under Xvfb (X11) and need xdotool
 # (hotkeys, modified clicks, Unicode typing, window focus) and xclip
-# (pasteText); non-Orca hosts get none of them.
+# (pasteText); hosts with both (utsuho) get both sets; non-Orca hosts get none.
 cu_pkgs='[ "grim" "wl-clipboard" "xdotool" "xclip" ]'
 for spec in \
-  "utsuho|grim wl-clipboard" \
+  "utsuho|grim wl-clipboard xdotool xclip" \
   "shiori|grim wl-clipboard" \
   "fujiwara|xdotool xclip" \
   "chiyari|" \
@@ -395,6 +519,305 @@ for spec in \
     fail "$h AT-SPI user bus" "got '$got', want '$want_a11y'"
   fi
 done
+
+# Isolated regression tests for utsuho's ExecStartPre keyring-wait script
+# (orca-serve-wait-keyring): runs against an isolated dbus-run-session +
+# gnome-keyring-daemon and a stalled mock Unix socket (never touches the host
+# keyring or session bus).
+wait_keyring_drv=$(nix eval --raw "$FLAKE#homeConfigurations.utsuho.config.systemd.user.services.orca-serve.Service.ExecStartPre" --apply '
+  pre: let
+    p = if builtins.isList pre then builtins.head pre else pre;
+  in builtins.head (builtins.attrNames (builtins.getContext p))
+' 2>/dev/null || true)
+wait_keyring=""
+if [ -n "$wait_keyring_drv" ]; then
+  wait_keyring=$(nix-store --realise "$wait_keyring_drv" 2>/dev/null | tail -1 || true)
+fi
+if [ -n "$wait_keyring" ] && [ -x "$wait_keyring" ]; then
+  pass "utsuho orca-serve-wait-keyring builds and is executable"
+
+  # Helper to time a command with sub-second monotonic precision (prints
+  # "<rc> <elapsed_s>" on stdout; command output in "$out_file"). An outer
+  # safety timeout reports rc=999 so it never aliases coreutils timeout's 124.
+  cat > "$T/run-timed.py" <<'EOF'
+import subprocess, sys, time
+out_file = sys.argv[1]
+max_wait = float(sys.argv[2])
+cmd = sys.argv[3:]
+t0 = time.monotonic()
+try:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=max_wait)
+    rc = proc.returncode
+    out = proc.stdout
+except subprocess.TimeoutExpired as exc:
+    rc = 999
+    out = (exc.stdout or b"") + b"\n<outer test timeout>"
+dt = time.monotonic() - t0
+with open(out_file, "wb") as f:
+    f.write(out)
+print(f"{rc} {dt:.3f}")
+EOF
+  within_budget() { # within_budget <elapsed_s> <max_s>
+    "$py_host" -c 'import sys; sys.exit(0 if float(sys.argv[1]) <= float(sys.argv[2]) else 1)' "$1" "$2"
+  }
+
+  # (a) Unset DBUS_SESSION_BUS_ADDRESS fails fast with exit 1 (not 3).
+  read -r rc dt < <("$py_host" "$T/run-timed.py" "$T/unset.out" 5 env -u DBUS_SESSION_BUS_ADDRESS "$wait_keyring")
+  unset_err=$(cat "$T/unset.out")
+  if [ "$rc" -eq 1 ] && within_budget "$dt" 1.0; then
+    pass "orca-serve-wait-keyring fails fast (exit $rc in ${dt}s) when DBUS_SESSION_BUS_ADDRESS is unset"
+  else
+    fail "orca-serve-wait-keyring unset bus" "exit=$rc dt=${dt}s err='$unset_err'"
+  fi
+
+  # (b), (c), & (d) Isolated gnome-keyring-daemon: unlocked succeeds promptly,
+  # locked fails (non-zero, not 3) within the 6s budget, and an unlock delayed
+  # past 6s (6.15s) fails the first preflight at ~6.0s and then succeeds on a
+  # subsequent preflight once unlocked.
+  dbus_out=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.utsuho.pkgs.dbus^out" 2>/dev/null | tail -1 || true)
+  gkd_out=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.utsuho.pkgs.gnome-keyring^out" 2>/dev/null | tail -1 || true)
+  if [ -x "$dbus_out/bin/dbus-run-session" ] && [ -x "$gkd_out/bin/gnome-keyring-daemon" ]; then
+    mkdir -p "$T/kr-home" "$T/kr-data" "$T/kr-run"
+    chmod 700 "$T/kr-run"
+
+    cat > "$T/run-unlocked.sh" <<'EOF'
+#!/usr/bin/env bash
+set -u
+gkd=$1; wait_script=$2
+printf '%s' "test-passphrase-1234" | "$gkd" --unlock --foreground --components=secrets >/dev/null 2>&1 &
+gkd_pid=$!
+trap 'kill "$gkd_pid" 2>/dev/null || true; wait "$gkd_pid" 2>/dev/null || true' EXIT
+"$wait_script"
+EOF
+    chmod +x "$T/run-unlocked.sh"
+    read -r rc dt < <("$py_host" "$T/run-timed.py" "$T/unlocked.out" 12 \
+      env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="/usr/bin:/bin" \
+      "$dbus_out/bin/dbus-run-session" -- "$T/run-unlocked.sh" "$gkd_out/bin/gnome-keyring-daemon" "$wait_keyring")
+    unlocked_err=$(cat "$T/unlocked.out")
+    if [ "$rc" -eq 0 ] && within_budget "$dt" 3.0; then
+      pass "orca-serve-wait-keyring exits 0 promptly (${dt}s) when default collection is unlocked"
+    else
+      fail "orca-serve-wait-keyring unlocked collection" "exit=$rc dt=${dt}s err='$unlocked_err'"
+    fi
+
+    cat > "$T/run-locked.sh" <<'EOF'
+#!/usr/bin/env bash
+set -u
+gkd=$1; wait_script=$2
+"$gkd" --start --foreground --components=secrets >/dev/null 2>&1 &
+gkd_pid=$!
+trap 'kill "$gkd_pid" 2>/dev/null || true; wait "$gkd_pid" 2>/dev/null || true' EXIT
+"$wait_script"
+EOF
+    chmod +x "$T/run-locked.sh"
+    read -r rc dt < <("$py_host" "$T/run-timed.py" "$T/locked.out" 12 \
+      env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="/usr/bin:/bin" \
+      "$dbus_out/bin/dbus-run-session" -- "$T/run-locked.sh" "$gkd_out/bin/gnome-keyring-daemon" "$wait_keyring")
+    locked_err=$(cat "$T/locked.out")
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ "$rc" -ne 999 ] && within_budget "$dt" 6.3 && grep -q 'default Secret Service collection is locked' <<<"$locked_err"; then
+      pass "orca-serve-wait-keyring fails within 6s budget (exit $rc in ${dt}s) when default collection is locked"
+    else
+      fail "orca-serve-wait-keyring locked collection" "exit=$rc dt=${dt}s err='$locked_err'"
+    fi
+
+    cat > "$T/late-unlock.py" <<'EOF'
+import signal, subprocess, sys, time
+gkd = sys.argv[1]
+delay = float(sys.argv[2])
+wait_script = sys.argv[3]
+result_file = sys.argv[4]
+
+# Spawn delayed unlock in a child that sleeps `delay` seconds before starting
+# gnome-keyring-daemon --unlock. Do not kill it until after the second preflight.
+unlocker = subprocess.Popen([
+    sys.executable, "-c",
+    "import subprocess, sys, time; "
+    "time.sleep(float(sys.argv[2])); "
+    "p = subprocess.Popen([sys.argv[1], '--unlock', '--foreground', '--components=secrets'], "
+    "stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+    "p.stdin.write(b'test-passphrase-1234'); p.stdin.close(); p.wait()",
+    gkd, str(delay),
+], start_new_session=True)
+
+try:
+    t0 = time.monotonic()
+    p1 = subprocess.run([wait_script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
+    dt1 = time.monotonic() - t0
+
+    # Let the delayed unlock arrive past 6.15s, then confirm a retry succeeds.
+    t1 = time.monotonic()
+    p2 = subprocess.run([wait_script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
+    dt2 = time.monotonic() - t1
+
+    with open(result_file, "w") as f:
+        f.write(f"{p1.returncode} {dt1:.3f} {p2.returncode} {dt2:.3f}\n")
+finally:
+    try:
+        import os
+        os.killpg(unlocker.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        unlocker.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            import os
+            os.killpg(unlocker.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+EOF
+    env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="/usr/bin:/bin" \
+      "$dbus_out/bin/dbus-run-session" -- "$py_host" "$T/late-unlock.py" "$gkd_out/bin/gnome-keyring-daemon" 6.15 "$wait_keyring" "$T/late.res" >/dev/null 2>&1
+    if [ -s "$T/late.res" ]; then
+      read -r rc1 dt1 rc2 dt2 < "$T/late.res"
+      if [ "$rc1" -ne 0 ] && [ "$rc1" -ne 3 ] && within_budget "$dt1" 6.3 && [ "$rc2" -eq 0 ] && within_budget "$dt2" 3.0; then
+        pass "orca-serve-wait-keyring fails first preflight (exit $rc1 in ${dt1}s) on 6.15s late unlock and succeeds on retry (exit $rc2 in ${dt2}s)"
+      else
+        fail "orca-serve-wait-keyring late unlock" "first=(exit=$rc1 dt=${dt1}s) retry=(exit=$rc2 dt=${dt2}s)"
+      fi
+    else
+      fail "orca-serve-wait-keyring late unlock" "fixture produced no result"
+    fi
+  else
+    fail "isolated keyring test deps" "missing dbus-run-session or gnome-keyring-daemon"
+  fi
+
+  # (e) Stalled D-Bus Unix socket (accepts connections and never completes auth)
+  # must exit non-zero (not 3) strictly within the hard 6s wall-clock budget.
+  cat > "$T/stalled-dbus.py" <<'EOF'
+import os, socket, sys
+path = sys.argv[1]
+if os.path.exists(path):
+    os.unlink(path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+srv.listen(16)
+open(path + ".ready", "w").close()
+conns = []
+while True:
+    c, _ = srv.accept()
+    conns.append(c)
+EOF
+  stalled_sock="$T/stalled-dbus.sock"
+  "$py_host" "$T/stalled-dbus.py" "$stalled_sock" >/dev/null 2>&1 &
+  stalled_pid=$!
+  for _ in $(seq 50); do [ -e "${stalled_sock}.ready" ] && break; sleep 0.1; done
+  if [ -e "${stalled_sock}.ready" ]; then
+    read -r rc dt < <("$py_host" "$T/run-timed.py" "$T/stalled.out" 12 \
+      env DBUS_SESSION_BUS_ADDRESS="unix:path=$stalled_sock" "$wait_keyring")
+    stalled_err=$(cat "$T/stalled.out")
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ "$rc" -ne 999 ] && within_budget "$dt" 6.3; then
+      pass "orca-serve-wait-keyring exits within 6s budget (exit $rc in ${dt}s) on a stalled D-Bus socket"
+    else
+      fail "orca-serve-wait-keyring stalled D-Bus socket" "exit=$rc dt=${dt}s err='$stalled_err'"
+    fi
+  else
+    fail "stalled D-Bus socket fixture" "socket did not become ready"
+  fi
+  kill "$stalled_pid" 2>/dev/null || true
+  wait "$stalled_pid" 2>/dev/null || true
+
+  # (f) KillMode=process cancellation test: send SIGTERM ONLY to the
+  # ExecStartPre PID while gdbus is stalled mid-handshake, and assert it exits
+  # promptly, the stalled connection closes promptly, and ZERO descendant
+  # processes (timeout/poll/gdbus) survive.
+  cat > "$T/cancel-test.py" <<'EOF'
+import os, select, signal, socket, subprocess, sys, time
+
+wait_script = sys.argv[1]
+sock_path = sys.argv[2]
+token = f"ORCA_CANCEL_TOKEN_{os.getpid()}_{time.monotonic_ns()}"
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+srv.settimeout(3.0)
+
+env = os.environ.copy()
+env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={sock_path}"
+env["ORCA_CANCEL_TEST_TOKEN"] = token
+
+proc = subprocess.Popen([wait_script], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+conn = None
+try:
+    # Wait until gdbus actually connects to our stalled D-Bus socket.
+    conn, _ = srv.accept()
+    # Give exec'd timeout a brief moment if needed; connection already proves
+    # timeout -> poll -> inner timeout -> gdbus are all running.
+    t0 = time.monotonic()
+    # Send SIGTERM ONLY to the ExecStartPre PID (KillMode=process semantics).
+    os.kill(proc.pid, signal.SIGTERM)
+    rc = proc.wait(timeout=3.0)
+    exit_dt = time.monotonic() - t0
+
+    # Verify the stalled client socket sees EOF promptly.
+    conn.setblocking(False)
+    eof = False
+    eof_dt = None
+    deadline = t0 + 2.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([conn], [], [], 0.05)
+        if r:
+            data = conn.recv(4096)
+            if data == b"":
+                eof = True
+                eof_dt = time.monotonic() - t0
+                break
+    if eof_dt is None:
+        eof_dt = time.monotonic() - t0
+
+    # Scan /proc for any surviving process carrying our unique token.
+    survivors = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                if token.encode() in f.read():
+                    with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                        cmd = cf.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+                    survivors.append(f"{pid}:{cmd}")
+        except OSError:
+            pass
+
+    print(f"rc={rc} exit_dt={exit_dt:.3f} eof={int(eof)} eof_dt={eof_dt:.3f} survivors={len(survivors)}")
+    if survivors:
+        print("SURVIVORS:" + ";".join(survivors))
+finally:
+    if conn is not None:
+        conn.close()
+    srv.close()
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+EOF
+  cancel_out=$("$py_host" "$T/cancel-test.py" "$wait_keyring" "$T/cancel-dbus.sock" 2>&1)
+  cancel_line=$(head -1 <<<"$cancel_out")
+  c_rc=$(sed -nE 's/.*rc=([^ ]+).*/\1/p' <<<"$cancel_line")
+  c_exit_dt=$(sed -nE 's/.*exit_dt=([^ ]+).*/\1/p' <<<"$cancel_line")
+  c_eof=$(sed -nE 's/.*eof=([^ ]+).*/\1/p' <<<"$cancel_line")
+  c_eof_dt=$(sed -nE 's/.*eof_dt=([^ ]+).*/\1/p' <<<"$cancel_line")
+  c_surv=$(sed -nE 's/.*survivors=([^ ]+).*/\1/p' <<<"$cancel_line")
+  if [ -n "$c_rc" ] && [ "$c_rc" -ne 0 ] && [ "$c_rc" -ne 3 ] \
+     && within_budget "$c_exit_dt" 1.0 \
+     && [ "$c_eof" = "1" ] && within_budget "$c_eof_dt" 1.0 \
+     && [ "$c_surv" = "0" ]; then
+    pass "orca-serve-wait-keyring KillMode=process SIGTERM exits promptly (${c_exit_dt}s), closes stalled socket (${c_eof_dt}s), leaves 0 descendants"
+  else
+    fail "orca-serve-wait-keyring KillMode=process SIGTERM" "$cancel_out"
+  fi
+else
+  fail "utsuho orca-serve-wait-keyring" "could not build ExecStartPre script"
+fi
 
 printf '\n%d/%d passed\n' "$((n-fails))" "$n"
 [ "$fails" -eq 0 ]

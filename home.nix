@@ -3795,8 +3795,8 @@ in
       # lock froze in 2025-03, so a fresh-looking master commit downgrades every
       # addon. tests/nur-pin.sh checks both the branch and the bitwarden version.
       nur = import (builtins.fetchTarball {
-        url = "https://github.com/nix-community/NUR/archive/9871f0e279ae0d369a871c6d6d8f02927ea16078.tar.gz";
-        sha256 = "sha256-MvCUtqNZRbQH5PRruUmPc5EnKtejnNLQxARkIZZHge8=";
+        url = "https://github.com/nix-community/NUR/archive/57accf43a7d9cb20b884353a73d36aa3cbc755e3.tar.gz";
+        sha256 = "sha256-RPE5uTws3hbklVebRSP/IspdDPx8Rcd7+T+V3oo6mnk=";
       }) {
         nurpkgs = prev;
         pkgs = prev;

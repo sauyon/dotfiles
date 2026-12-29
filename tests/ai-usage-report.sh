@@ -128,7 +128,7 @@ cat > "$T/config.json" <<EOF
     "claude": {"name":"Claude Max","price":200,"period":"month","cancelled":true,"ends_on":"2026-12-21","collector":"claude","roots":["$T/claude"]},
     "google": {"name":"Google AI Ultra","price":200,"period":"month","collector":"antigravity","roots":["$T/agy"]},
     "kimi": {"name":"Kimi Ultra","price":159,"period":"month","billed":"yearly","collector":"kimi","roots":["$T/kimi"]},
-    "openai": {"name":"ChatGPT/Codex Plus","billed_price":3000,"billed_currency":"JPY","fx_rate_per_usd":161.57,"fx_verified_on":"2026-12-21","period":"month","collector":"codex","roots":["$T/codex/sessions","$T/orca-codex"]}
+    "openai": {"name":"ChatGPT/Codex (\$100/mo)","billed_price":16800.0,"billed_currency":"JPY","fx_rate_per_usd":161.57,"fx_verified_on":"2026-12-21","period":"month","collector":"codex","roots":["$T/codex/sessions","$T/orca-codex"]}
   },
   "model_aliases": {
     "gemini-4-neon-high":"gemini-4-neon",
@@ -185,14 +185,14 @@ if jq -e '
   .windows[0].services[2].limit_hits == 1 and
   .windows[0].services[2].verdict == "keep" and
   .windows[0].services[3].service == "openai" and
-  .windows[0].services[3].plan_price == 4.19 and
+  .windows[0].services[3].plan_price == 23.48 and
   .windows[0].services[3].sessions == 1 and
   .windows[0].services[3].responses == 2 and
   .windows[0].services[3].pricing_complete == true and
   .windows[0].services[3].value_is_lower_bound == false and
   .windows[0].services[3].api_equivalent_value == 11.24 and
   .windows[0].services[3].limit_hits == 2 and
-  .windows[0].services[3].verdict == "keep" and
+  .windows[0].services[3].verdict == "downgrade" and
   .windows[0].services[3].models[0].model == "gpt-6.3-astra" and
   .windows[0].services[3].models[0].tokens.input == 50000 and
   .windows[0].services[3].models[0].tokens.cache_read == 200000 and
@@ -206,7 +206,7 @@ if jq -e '
   .windows[0].services[3].models[1].api_value == 3.28 and
   .windows[1].services[0].plan_price == 109.68 and
   .windows[1].services[2].plan_price == 87.19 and
-  .windows[1].services[3].plan_price == 10.18
+  .windows[1].services[3].plan_price == 57.02
 ' "$T/report.json" >/dev/null; then
   pass "windows, proration, aliases, rates, verdicts, and deduplication"
 else
@@ -219,7 +219,7 @@ cat > "$T/config-unpriced.json" <<EOF
   "rates_verified_on": "2026-12-21",
   "verdict_thresholds": {"keep": 1.0, "downgrade": 0.25},
   "subscriptions": {
-    "openai": {"name":"ChatGPT/Codex Plus","billed_price":3000,"billed_currency":"JPY","fx_rate_per_usd":161.57,"period":"month","collector":"codex","roots":["$T/codex-unpriced"]},
+    "openai": {"name":"ChatGPT/Codex (\$100/mo)","billed_price":16800.0,"billed_currency":"JPY","fx_rate_per_usd":161.57,"period":"month","collector":"codex","roots":["$T/codex-unpriced"]},
     "google": {"name":"Google AI Ultra","price":200,"period":"month","collector":"antigravity","roots":["$T/agy-unpriced"]}
   },
   "rates": {}
@@ -243,6 +243,7 @@ else
   fail "unpriced models" "unexpected JSON output"
 fi
 
+# shellcheck disable=SC2016 # The grep patterns match literal dollar amounts.
 if "$bin" --config "$T/config-unpriced.json" --now 2026-12-17T12:00:00-08:00 --days 7 > "$T/report-unpriced.md" &&
    grep -q '| Google AI Ultra | \$45.16 | \$0.00+ |' "$T/report-unpriced.md" &&
    grep -q '(partial API value)' "$T/report-unpriced.md" &&
@@ -252,18 +253,34 @@ else
   fail "unpriced Antigravity Markdown" "missing + or partial API value marker"
 fi
 
-if HOME="$T/empty-home" "$bin" --config "$FLAKE/home/ai-usage-report.json" --now 2026-12-21T12:00:00-08:00 \
-     --start 2026-12-01 --end 2026-12-01 --json |
-   jq -e '.windows[0].services | map(select(.service == "openai")) | length == 1 and .[0].plan_price == 0.6' >/dev/null &&
-   jq -e '
+repo_config="$FLAKE/home/ai-usage-report.json"
+if jq -e '
+     (.subscriptions | has("claude") | not) and
+     .subscriptions.openai.name == "ChatGPT/Codex ($100/mo)" and
+     .subscriptions.openai.billed_price == 16800.0 and
+     .subscriptions.openai.billed_currency == "JPY" and
+     .subscriptions.openai.fx_rate_per_usd == 161.57 and
      .model_aliases["gemini-helium-high"] == "gemini-helium" and
      .rates["gemini-helium"].per_million_tokens == {"input": 1.5, "output": 7.5, "cache_read": 0.075}
-   ' "$FLAKE/home/ai-usage-report.json" >/dev/null; then
-  pass "repo config parses cleanly with openai service and gemini-helium pricing"
+   ' "$repo_config" >/dev/null; then
+  pass "repo config lists the upgraded OpenAI plan and preserves Gemini Helium pricing"
 else
   fail "repo config" "failed to validate home/ai-usage-report.json"
 fi
 
+# shellcheck disable=SC2016 # The grep pattern matches literal dollar amounts.
+if HOME="$T/empty-home" "$bin" --config "$repo_config" --now 2026-12-28T12:00:00-08:00 \
+     --days 7 > "$T/report-repo.md" 2> "$T/report-repo.err" &&
+   [ ! -s "$T/report-repo.err" ] &&
+   grep -Fq '| ChatGPT/Codex ($100/mo) | $23.48 |' "$T/report-repo.md" &&
+   ! grep -Fq 'Claude Max' "$T/report-repo.md"; then
+  pass "repo config renders a clean seven-day report with the prorated OpenAI plan"
+else
+  fail "repo weekly report" "unexpected output or diagnostics"
+  cat "$T/report-repo.err" "$T/report-repo.md"
+fi
+
+# shellcheck disable=SC2016 # The grep patterns match literal dollar amounts.
 if "$bin" --config "$T/config.json" --now 2026-12-17T12:00:00-08:00 --days 7 > "$T/report.md" &&
    grep -q '^## Last 7 days$' "$T/report.md" &&
    grep -q '| Service | Plan | API value | Value/price |' "$T/report.md" &&

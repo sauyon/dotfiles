@@ -5,15 +5,6 @@
     "downgrade": 0.25
   },
   "subscriptions": {
-    "claude": {
-      "name": "Claude Max",
-      "price": 200.0,
-      "period": "month",
-      "cancelled": true,
-      "ends_on": "2026-12-21",
-      "collector": "claude",
-      "roots": ["~/.claude/projects"]
-    },
     "google": {
       "name": "Google AI Ultra",
       "price": 200.0,
@@ -34,8 +25,8 @@
       "roots": ["~/.kimi-code/sessions"]
     },
     "openai": {
-      "name": "ChatGPT/Codex Plus",
-      "billed_price": 3000.0,
+      "name": "ChatGPT/Codex ($100/mo)",
+      "billed_price": 16800.0,
       "billed_currency": "JPY",
       "fx_rate_per_usd": 161.57,
       "fx_verified_on": "2026-12-21",

@@ -239,7 +239,7 @@ for sub in request mail-exec token; do
   done
 done
 
-for tok in kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace --why-not-narrower "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
+for tok in kube:secrets kube:gpu-burst kube:breakglass gcp:admin kms:decrypt --namespace --why-not-narrower "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
   if grep -Fq -- "$tok" <<<"$help_out"; then
     pass "$host: --help documents $tok"
   else
@@ -249,7 +249,7 @@ done
 
 for sub in request kube-exec token; do
   sub_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" "$sub" --help 2>&1 || true)
-  for tok in -namespace kube:secrets kube:breakglass; do
+  for tok in -namespace kube:secrets kube:gpu-burst kube:breakglass; do
     if grep -Fq -- "$tok" <<<"$sub_out"; then
       pass "$host: ko-auth $sub --help documents $tok"
     else
@@ -278,7 +278,7 @@ check_fail_contains() {
   local want_substr="$3"
   shift 3
   local cmd_out cmd_rc
-  cmd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$T/cache" KO_AUTH_SECRET_FILE="$T/secret" KO_AUTH_URL=http://127.0.0.1:1 "$bin" "$@" 2>&1)
+  cmd_out=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$CACHE_ROOT/cache" KO_AUTH_SECRET_FILE="$T/secret" KO_AUTH_URL=http://127.0.0.1:1 "$bin" "$@" 2>&1)
   cmd_rc=$?
   if [ "$cmd_rc" -eq "$want_rc" ] && grep -Fq -- "$want_substr" <<<"$cmd_out"; then
     pass "$host: $desc"
@@ -297,6 +297,9 @@ check_fail_contains "request kube:secrets rejects invalid --namespace" 1 \
 check_fail_contains "request kube:view rejects --namespace" 1 \
   "--namespace is only permitted for scope kube:secrets" \
   request --target kube --scope kube:view --namespace default --reason "test view"
+check_fail_contains "request kube:gpu-burst rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  request --target kube --scope kube:gpu-burst --namespace default --reason "test gpu-burst"
 check_fail_contains "request kube:breakglass rejects --namespace" 1 \
   "--namespace is only permitted for scope kube:secrets" \
   request --target kube --scope kube:breakglass --namespace default --reason "test breakglass"
@@ -309,6 +312,9 @@ check_fail_contains "kube-exec kube:secrets rejects invalid --namespace" 1 \
 check_fail_contains "kube-exec kube:view rejects --namespace" 1 \
   "--namespace is only permitted for scope kube:secrets" \
   kube-exec --scope kube:view --namespace default
+check_fail_contains "kube-exec kube:gpu-burst rejects --namespace" 1 \
+  "--namespace is only permitted for scope kube:secrets" \
+  kube-exec --scope kube:gpu-burst --namespace default
 check_fail_contains "kube-exec kube:breakglass rejects --namespace" 1 \
   "--namespace is only permitted for scope kube:secrets" \
   kube-exec --scope kube:breakglass --namespace default
@@ -320,7 +326,7 @@ check_fail_contains "revoke target gcp rejects --namespace" 1 \
   revoke --target gcp --namespace default
 
 # fail-closed gcp-exec / kube-exec when no cached session exists
-gcp_stdout=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$T/cache" KO_AUTH_SECRET_FILE="$T/secret" \
+gcp_stdout=$(HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_CACHE_DIR="$CACHE_ROOT/cache" KO_AUTH_SECRET_FILE="$T/secret" \
   "$bin" gcp-exec --scope tf:plan 2>"$T/gcp.stderr")
 gcp_rc=$?
 gcp_stderr=$(cat "$T/gcp.stderr")
@@ -356,6 +362,9 @@ check_fail_contains "kube-exec kube:view fails closed without cached session" 1 
 check_fail_contains "kube-exec kube:secrets fails closed with namespace request hint" 1 \
   "ko-auth request --target kube --scope kube:secrets --namespace default --reason" \
   kube-exec --scope kube:secrets --namespace default
+check_fail_contains "kube-exec kube:gpu-burst fails closed without cached session" 1 \
+  "ko-auth request --target kube --scope kube:gpu-burst --reason" \
+  kube-exec --scope kube:gpu-burst
 check_fail_contains "kube-exec kube:breakglass --no-prompt=false fails closed" 1 \
   "ko-auth request --target kube --scope kube:breakglass --reason" \
   kube-exec --scope kube:breakglass --no-prompt=false

@@ -15,7 +15,7 @@ pkgs.buildGoModule {
   # module tree (and not the rest of kube) enters the build input closure.
   src = "${kube}/images/secguard";
 
-  vendorHash = "sha256-q9w3/7PTWz3BdrMcuwIDphdctokpmUCyq+NpOwXrMko=";
+  vendorHash = "sha256-zSaPIbxXYR5IR0OAsuu7pr/Y97KvphYWNS/MWM2Z9co=";
 
   subPackages = [ "cmd/ko-auth" ];
 
@@ -48,7 +48,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-auth" --help 2>&1)
-    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke node-deploy kube:secrets kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
+    for tok in request gcp-config gcp-exec device-jwks-changed kube-exec mail-exec token status revoke node-deploy kube:secrets kube:gpu-burst kube:breakglass gcp:admin kms:decrypt --namespace "kube:read|kube:view auto-approve silently" "ML-DSA-65 host proof"; do
       case "$help_out" in
         *"$tok"*) ;;
         *)
@@ -61,7 +61,7 @@ pkgs.buildGoModule {
 
     for sub in request kube-exec token; do
       sub_out=$("$out/bin/ko-auth" "$sub" --help 2>&1 || true)
-      for tok in -namespace kube:secrets kube:breakglass; do
+      for tok in -namespace kube:secrets kube:gpu-burst kube:breakglass; do
         case "$sub_out" in
           *"$tok"*) ;;
           *)
@@ -235,12 +235,18 @@ pkgs.buildGoModule {
     assert_fail_contains "request kube:secrets invalid namespace" \
       "invalid --namespace" \
       request --target kube --scope kube:secrets --namespace Bad_NS --reason "installCheck"
+    assert_fail_contains "request kube:gpu-burst rejects namespace" \
+      "--namespace is only permitted for scope kube:secrets" \
+      request --target kube --scope kube:gpu-burst --namespace default --reason "installCheck"
     assert_fail_contains "request kube:breakglass rejects namespace" \
       "--namespace is only permitted for scope kube:secrets" \
       request --target kube --scope kube:breakglass --namespace default --reason "installCheck"
     assert_fail_contains "kube-exec kube:secrets missing namespace" \
       "--namespace is required for scope kube:secrets" \
       kube-exec --scope kube:secrets
+    assert_fail_contains "kube-exec kube:gpu-burst rejects namespace" \
+      "--namespace is only permitted for scope kube:secrets" \
+      kube-exec --scope kube:gpu-burst --namespace default
     assert_fail_contains "kube-exec kube:breakglass rejects namespace" \
       "--namespace is only permitted for scope kube:secrets" \
       kube-exec --scope kube:breakglass --namespace default
@@ -282,6 +288,9 @@ pkgs.buildGoModule {
     assert_fail_contains "kube-exec kube:secrets fails closed without cached session" \
       "ko-auth request --target kube --scope kube:secrets --namespace default --reason" \
       kube-exec --scope kube:secrets --namespace default
+    assert_fail_contains "kube-exec kube:gpu-burst fails closed without cached session" \
+      "ko-auth request --target kube --scope kube:gpu-burst --reason" \
+      kube-exec --scope kube:gpu-burst
     assert_fail_contains "kube-exec kube:breakglass fails closed without cached session" \
       "ko-auth request --target kube --scope kube:breakglass --reason" \
       kube-exec --scope kube:breakglass

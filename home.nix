@@ -3751,6 +3751,7 @@ in
   ]
   ++ lib.optionals (hostname == "fujiwara") [
     clawpatrol
+    pkgs.github-copilot-cli
     onshape-mcp-pkg
   ] ++ lib.optionals (hostname == "shiori") [
     # `framework_tool`, Framework's own utility for talking to the embedded

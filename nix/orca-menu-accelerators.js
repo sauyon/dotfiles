@@ -143,33 +143,33 @@ const STARTUP_PATCHES = [
 startup = applyPatches(startup, STARTUP_PATCHES, startupRel);
 
 const LAZY_READY_PATCHES = [
-  // Edit > Copy / Select All / Undo / Redo: as of 1.4.322 (c5ec58c36a9),
-  // upstream maps all four through `a0` + `o0`, giving macOS `Command+*` and
+  // Edit > Copy / Select All / Undo / Redo: as of 1.4.328 (4f816346f01),
+  // upstream maps all four through `xv` + `Sv`, giving macOS `Command+*` and
   // Linux no accelerator on copy/select-all plus non-registered `Ctrl+Z` /
-  // `Ctrl+Shift+Z` overrides in `s0`. Rewrite `a0` to `Super+*`, apply it
-  // unconditionally in `o0`, and drop `s0`'s Ctrl overrides so every Edit
+  // `Ctrl+Shift+Z` overrides in `Cv`. Rewrite `xv` to `Super+*`, apply it
+  // unconditionally in `Sv`, and drop `Cv`'s Ctrl overrides so every Edit
   // chord is on Super.
   [
-    'var a0={copy:`Command+C`,"select-all":`Command+A`,undo:`Command+Z`,redo:`Shift+Command+Z`}',
-    'var a0={copy:`Super+C`,"select-all":`Super+A`,undo:`Super+Z`,redo:`Super+Shift+Z`}',
+    'var xv={copy:`Command+C`,"select-all":`Command+A`,undo:`Command+Z`,redo:`Shift+Command+Z`}',
+    'var xv={copy:`Super+C`,"select-all":`Super+A`,undo:`Super+Z`,redo:`Super+Shift+Z`}',
     'selection and undo/redo accelerator map',
   ],
-  ['...n?{accelerator:a0[e]}:{}', '...{accelerator:a0[e]}', 'apply selection and undo/redo accelerators on Linux'],
+  ['...n?{accelerator:xv[e]}:{}', '...{accelerator:xv[e]}', 'apply selection and undo/redo accelerators on Linux'],
   [
-    'function s0(e){let t=t=>e?{}:{accelerator:t,registerAccelerator:!1};return[{...o0({action:`undo`,label:s.Ro(`menu.undo`,`Undo`),isMac:e}),...t(`Ctrl+Z`)},{...o0({action:`redo`,label:s.Ro(`menu.redo`,`Redo`),isMac:e}),...t(process.platform===`win32`?`Ctrl+Y`:`Ctrl+Shift+Z`)}]}',
-    'function s0(e){return[o0({action:`undo`,label:s.Ro(`menu.undo`,`Undo`),isMac:e}),o0({action:`redo`,label:s.Ro(`menu.redo`,`Redo`),isMac:e})]}',
+    'function Cv(e){let t=t=>e?{}:{accelerator:t,registerAccelerator:!1};return[{...Sv({action:`undo`,label:l.iD(`menu.undo`,`Undo`),isMac:e}),...t(`Ctrl+Z`)},{...Sv({action:`redo`,label:l.iD(`menu.redo`,`Redo`),isMac:e}),...t(process.platform===`win32`?`Ctrl+Y`:`Ctrl+Shift+Z`)}]}',
+    'function Cv(e){return[Sv({action:`undo`,label:l.iD(`menu.undo`,`Undo`),isMac:e}),Sv({action:`redo`,label:l.iD(`menu.redo`,`Redo`),isMac:e})]}',
     'drop Linux Ctrl undo/redo overrides',
   ],
   // Edit > Cut role: Electron registers Ctrl+X for it, which took C-x from
   // the terminal (emacs C-x C-s, etc). Built by minified helper
-  // `function J(e,t,n){return{role:e,label:s.Ro(t,n)}}`, so the call is
+  // `function J(e,t,n){return{role:e,label:l.iD(t,n)}}`, so the call is
   // replaced with the same object plus the accelerator.
-  ['J(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:s.Ro(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
+  ['J(`cut`,`menu.cut`,`Cut`)', '{role:`cut`,label:l.iD(`menu.cut`,`Cut`),accelerator:`Super+X`}', 'cut role'],
   // Edit > Paste: CmdOrCtrl+V. The click handler stays.
   ['accelerator:`CmdOrCtrl+V`', 'accelerator:`Super+V`', 'paste accelerator'],
   // View > Toggle Full Screen role: F11 off macOS, which a terminal F11
   // (less, etc) should get; the Mac chord is Ctrl+Cmd+F.
-  ['J(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:s.Ro(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
+  ['J(`togglefullscreen`,`menu.toggleFullScreen`,`Toggle Full Screen`)', '{role:`togglefullscreen`,label:l.iD(`menu.toggleFullScreen`,`Toggle Full Screen`),accelerator:`Super+Ctrl+F`}', 'fullscreen role'],
   // View > Toggle Developer Tools: the role MenuItem's accelerator is passed
   // through -- Ctrl+Shift+I here, Alt+Cmd+I on macOS.
   ['accelerator:t.accelerator??void 0', 'accelerator:`Super+Alt+I`', 'devtools accelerator'],
@@ -449,7 +449,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateNeedle =
-    'y={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(w7i(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,i,n),o),c),c),c),c,this.runtime),c),o,v),chatUiLaunchTipAudience:v}';
+    'v={...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(X6a(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,r,n),a),s),s),s),s,this.runtime),s),a,_),chatUiLaunchTipAudience:_}';
   const loadStateMatches = backend.split(loadStateNeedle).length - 1;
   if (loadStateMatches !== 1) {
     console.error(
@@ -458,7 +458,7 @@ if (settingsFile) {
     process.exit(1);
   }
   const loadStateReplacement =
-    'y=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(w7i(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,i,n),o),c),c),c),c,this.runtime),c),o,v),chatUiLaunchTipAudience:v},this.runtime)';
+    'v=__applyNixOrcaSettings({...this.cohorts.carryChatUiChoices(this.cohorts.seedDeleteOrcaChatsWithWorkspace(X6a(this.cohorts.keepMobileButtonForExistingProfiles(this.cohorts.keepAppRailAndActivityCenterOffForExistingProfiles(this.cohorts.seedWorktreeCardStyle(this.cohorts.keepResumeOnRestartOffForExistingProfiles(this.cohorts.migrateTelemetry(g,r,n),a),s),s),s),s,this.runtime),s),a,_),chatUiLaunchTipAudience:_},this.runtime)';
   backend = backend.replace(loadStateNeedle, loadStateReplacement);
   backend += `
 /* orca: declarative profile settings (nix/orca-menu-accelerators.js) */

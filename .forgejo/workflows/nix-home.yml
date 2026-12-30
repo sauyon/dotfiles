@@ -254,7 +254,7 @@ jobs:
             echo "nothing realised to push"
             exit 0
           fi
-          ATTIC=github:NixOS/nixpkgs/dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0#attic-client
+          ATTIC=github:NixOS/nixpkgs/c844c734907996d0ba3628f9b4815934b41e6248#attic-client
           nix run "$ATTIC" -- login ko \
             http://attic.attic.svc.cluster.local "$ATTIC_TOKEN"
           # --jobs 2: the default concurrency OOMKills the server.

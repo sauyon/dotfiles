@@ -603,8 +603,8 @@ trap 'kill "$gkd_pid" 2>/dev/null || true; wait "$gkd_pid" 2>/dev/null || true' 
 EOF
     chmod +x "$T/run-unlocked.sh"
     read -r rc dt < <("$py_host" "$T/run-timed.py" "$T/unlocked.out" 12 \
-      env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="/usr/bin:/bin" \
-      "$dbus_out/bin/dbus-run-session" -- "$T/run-unlocked.sh" "$gkd_out/bin/gnome-keyring-daemon" "$wait_keyring")
+      env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="$dbus_out/bin:/usr/bin:/bin" \
+      "$dbus_out/bin/dbus-run-session" --config-file="$dbus_out/share/dbus-1/session.conf" -- "$BASH" "$T/run-unlocked.sh" "$gkd_out/bin/gnome-keyring-daemon" "$wait_keyring")
     unlocked_err=$(cat "$T/unlocked.out")
     if [ "$rc" -eq 0 ] && within_budget "$dt" 3.0; then
       pass "orca-serve-wait-keyring exits 0 promptly (${dt}s) when default collection is unlocked"
@@ -623,8 +623,8 @@ trap 'kill "$gkd_pid" 2>/dev/null || true; wait "$gkd_pid" 2>/dev/null || true' 
 EOF
     chmod +x "$T/run-locked.sh"
     read -r rc dt < <("$py_host" "$T/run-timed.py" "$T/locked.out" 12 \
-      env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="/usr/bin:/bin" \
-      "$dbus_out/bin/dbus-run-session" -- "$T/run-locked.sh" "$gkd_out/bin/gnome-keyring-daemon" "$wait_keyring")
+      env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="$dbus_out/bin:/usr/bin:/bin" \
+      "$dbus_out/bin/dbus-run-session" --config-file="$dbus_out/share/dbus-1/session.conf" -- "$BASH" "$T/run-locked.sh" "$gkd_out/bin/gnome-keyring-daemon" "$wait_keyring")
     locked_err=$(cat "$T/locked.out")
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ] && [ "$rc" -ne 999 ] && within_budget "$dt" 6.3 && grep -q 'default Secret Service collection is locked' <<<"$locked_err"; then
       pass "orca-serve-wait-keyring fails within 6s budget (exit $rc in ${dt}s) when default collection is locked"
@@ -678,8 +678,8 @@ finally:
         except ProcessLookupError:
             pass
 EOF
-    env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="/usr/bin:/bin" \
-      "$dbus_out/bin/dbus-run-session" -- "$py_host" "$T/late-unlock.py" "$gkd_out/bin/gnome-keyring-daemon" 6.15 "$wait_keyring" "$T/late.res" >/dev/null 2>&1
+    env -i HOME="$T/kr-home" XDG_DATA_HOME="$T/kr-data" XDG_RUNTIME_DIR="$T/kr-run" PATH="$dbus_out/bin:/usr/bin:/bin" \
+      "$dbus_out/bin/dbus-run-session" --config-file="$dbus_out/share/dbus-1/session.conf" -- "$py_host" "$T/late-unlock.py" "$gkd_out/bin/gnome-keyring-daemon" 6.15 "$wait_keyring" "$T/late.res" >/dev/null 2>&1
     if [ -s "$T/late.res" ]; then
       read -r rc1 dt1 rc2 dt2 < "$T/late.res"
       if [ "$rc1" -ne 0 ] && [ "$rc1" -ne 3 ] && within_budget "$dt1" 6.3 && [ "$rc2" -eq 0 ] && within_budget "$dt2" 3.0; then

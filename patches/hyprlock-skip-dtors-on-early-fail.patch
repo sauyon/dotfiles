@@ -21,21 +21,21 @@ caches before exit). See diagnosis in dotfiles git history.
 
 --- a/src/core/hyprlock.cpp
 +++ b/src/core/hyprlock.cpp
-@@ -341,7 +341,7 @@
-
+@@ -348,7 +348,7 @@
+ 
      if (!m_sWaylandState.sessionLock) {
          Log::logger->log(Log::CRIT, "Couldn't bind to ext-session-lock-v1, does your compositor support it?");
 -        exit(1);
 +        _exit(1);
      }
-
-     // Gather info about monitors
-@@ -371,7 +371,7 @@
-         m_sLoopState.timerEvent = true;
+ 
+     if (m_sWaylandState.hyprlandSurface) {
+@@ -397,7 +397,7 @@
          m_sLoopState.timerCV.notify_all();
-         g_pAuth->terminate();
+         if (g_pAuth)
+             g_pAuth->terminate();
 -        exit(1);
 +        _exit(1);
      }
-
-     const auto fingerprintAuth = g_pAuth->getImpl(AUTH_IMPL_FINGERPRINT);
+ 
+     g_pAuth = makeUnique<CAuth>();

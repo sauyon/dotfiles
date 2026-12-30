@@ -22,7 +22,7 @@
 #   }'
 #   nix hash convert --hash-algo sha256 --to sri <sha256>
 let
-  version = "0.1.6";
+  version = "0.2.2";
 
   anthropic_1 = pkgs.python3Packages.anthropic.overridePythonAttrs (old: rec {
     version = "1.17.0";
@@ -46,7 +46,7 @@ let
     src = pkgs.fetchPypi {
       pname = "freehand_ai";
       inherit version;
-      hash = "sha256-gynoSpiX08FuYjVEYr0PnA/ALiV1Gt3XyBlcZP3Fr7U=";
+      hash = "sha256-kT7pgLtJF0RMp3l88IJh7PrELu1n28j5Z8T5NSoDxlg=";
     };
 
     build-system = with pkgs.python3Packages; [ setuptools ];

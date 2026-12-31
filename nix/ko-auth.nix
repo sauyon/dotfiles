@@ -15,7 +15,7 @@ pkgs.buildGoModule {
   # module tree (and not the rest of kube) enters the build input closure.
   src = "${kube}/images/secguard";
 
-  vendorHash = "sha256-zSaPIbxXYR5IR0OAsuu7pr/Y97KvphYWNS/MWM2Z9co=";
+  vendorHash = "sha256-gj/ODcpL8EnQTd8ITBoiTs7lXGACK+OSYrPLgM5CR3s=";
 
   subPackages = [ "cmd/ko-auth" ];
 
@@ -61,7 +61,7 @@ pkgs.buildGoModule {
 
     for sub in request kube-exec token; do
       sub_out=$("$out/bin/ko-auth" "$sub" --help 2>&1 || true)
-      for tok in -namespace kube:secrets kube:gpu-burst kube:breakglass; do
+      for tok in -namespace kube:secrets kube:gpu-burst kube:breakglass "kube:read  View Kubernetes resources" "kube:view  View Kubernetes resources and pod logs" "cluster-wide pod logs"; do
         case "$sub_out" in
           *"$tok"*) ;;
           *)

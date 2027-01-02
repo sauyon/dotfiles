@@ -187,6 +187,15 @@ for tok in -commit -nodes -action "default 30m30s"; do
   fi
 done
 
+nd_status_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" node-deploy status --help 2>&1 || true)
+for tok in -rollout -node; do
+  if grep -Fq -- "$tok" <<<"$nd_status_help"; then
+    pass "$host: ko-auth node-deploy status --help documents $tok"
+  else
+    fail "$host" "ko-auth node-deploy status --help missing '$tok'"
+  fi
+done
+
 gcp_exec_help=$(HOME="$T" XDG_RUNTIME_DIR="$T" "$bin" gcp-exec --help 2>&1 || true)
 for tok in -scope gcp:admin kms:decrypt; do
   if grep -Fq -- "$tok" <<<"$gcp_exec_help"; then

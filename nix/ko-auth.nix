@@ -15,7 +15,7 @@ pkgs.buildGoModule {
   # module tree (and not the rest of kube) enters the build input closure.
   src = "${kube}/images/secguard";
 
-  vendorHash = "sha256-gj/ODcpL8EnQTd8ITBoiTs7lXGACK+OSYrPLgM5CR3s=";
+  vendorHash = "sha256-6u74bLLh6OuLKG8/zv8oRvS5K7DXF83gx9/bf+/AZRU=";
 
   subPackages = [ "cmd/ko-auth" ];
 
@@ -104,6 +104,18 @@ pkgs.buildGoModule {
         *)
           echo "ko-auth node-deploy request --help missing expected token '$tok'" >&2
           echo "$nd_req_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    nd_status_help=$("$out/bin/ko-auth" node-deploy status --help 2>&1 || true)
+    for tok in -rollout -node; do
+      case "$nd_status_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-auth node-deploy status --help missing expected token '$tok'" >&2
+          echo "$nd_status_help" >&2
           exit 1
           ;;
       esac

@@ -9,16 +9,18 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
 
+# Never write __pycache__ (especially if run as root against Nix store paths).
+sys.dont_write_bytecode = True
+
 
 def load_module():
-    script_path = os.environ.get("TMP_QUOTA_WATCH_BIN")
-    if not script_path:
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        script_path = os.path.join(repo_root, "home", "scripts", "tmp-quota-watch")
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script_path = os.path.join(repo_root, "home", "scripts", "tmp-quota-watch")
     loader = importlib.machinery.SourceFileLoader("tmp_quota_watch", script_path)
     spec = importlib.util.spec_from_loader("tmp_quota_watch", loader)
     assert spec is not None

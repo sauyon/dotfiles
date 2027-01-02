@@ -8,6 +8,7 @@ stderr/journald ONLY on state transitions, and atomically writes Prometheus
 textfile metrics to $XDG_RUNTIME_DIR/metrics/tmp-quota.prom.
 
 Never deletes any files, consumes zero LLM tokens, and holds zero secrets.
+Designed to run cleanly under systemd --user (SyslogIdentifier=tmp-quota-watch).
 """
 
 import argparse

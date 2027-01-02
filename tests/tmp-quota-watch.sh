@@ -148,7 +148,7 @@ if [ -n "$watch_drv" ] && watch_out=$(nix build --no-link --print-out-paths "${w
     bad "tmp-quota-watch Nix binary check failed (bin=$watch_bin, shebang=$shebang_python)"
   fi
 
-  if TMP_QUOTA_WATCH_BIN="$watch_bin" "$shebang_python" "$FLAKE/tests/tmp_quota_watch_test.py" >/dev/null 2>"$tmp_dir/py_test.log"; then
+  if PYTHONDONTWRITEBYTECODE=1 TMP_QUOTA_WATCH_BIN="$watch_bin" "$shebang_python" "$FLAKE/tests/tmp_quota_watch_test.py" >/dev/null 2>"$tmp_dir/py_test.log"; then
     ok "tmp-quota-watch Python unit test suite passes against built Nix binary"
   else
     cat "$tmp_dir/py_test.log" >&2

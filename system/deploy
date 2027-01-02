@@ -448,6 +448,70 @@ fujiwara)
   ;;
 esac
 
+# ── fujiwara isolated mail-archive receipt gateway (disabled by default) ─────
+# Kept strictly under hosts/fujiwara/ so non-fujiwara hosts receive zero
+# ko-mail-archive user, tmpfiles, launcher, binary, or unit drift. Creates the
+# dedicated locked OS user `ko-mail-archive` (separate from sauyon / Keiki),
+# installs /etc/ko-mail-archive + /run/ko-mail-archive tmpfiles, copies pinned
+# KonMori public approval keys + example config, installs the static Nix-built
+# archive-receipt-gateway + supervisor scripts root-owned under
+# /usr/local/libexec/ko-mail-archive/, and installs the systemd unit under
+# /usr/local/lib/systemd/system/ without ever enabling or starting it.
+case "$host" in
+fujiwara)
+  sudo install -Dvm644 hosts/fujiwara/etc/sysusers.d/ko-mail-archive.conf \
+    /etc/sysusers.d/ko-mail-archive.conf
+  sudo systemd-sysusers /etc/sysusers.d/ko-mail-archive.conf
+
+  sudo install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/ko-mail-archive.conf \
+    /etc/tmpfiles.d/ko-mail-archive.conf
+  sudo systemd-tmpfiles --create /etc/tmpfiles.d/ko-mail-archive.conf
+
+  sudo install -Dvm644 -o root -g root ko-sudo/konmori-approval-keys.json \
+    /etc/ko-mail-archive/konmori-approval-keys.json
+  sudo install -Dvm640 -o root -g ko-mail-archive \
+    hosts/fujiwara/etc/ko-mail-archive/config.json.example \
+    /etc/ko-mail-archive/config.json.example
+
+  sudo install -d -m 0755 -o root -g root /usr/local/libexec/ko-mail-archive
+  sudo install -Dvm755 -o root -g root \
+    hosts/fujiwara/libexec/ko-mail-archive-gateway \
+    /usr/local/libexec/ko-mail-archive/ko-mail-archive-gateway
+
+  archive_gw_stage=$(as_user mktemp -d -t ko-mail-archive-gateway.XXXXXX)
+  if archive_gw_out=$(as_user nix build --out-link "$archive_gw_stage/result" --print-out-paths "$snap#archive-receipt-gateway"); then
+    if [[ "$archive_gw_out" =~ ^/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-archive-receipt-gateway-[0-9.]+$ ]] \
+      && [ "$(stat -c '%F %u' -- "$archive_gw_out")" = "directory 0" ]; then
+      sudo install -Dvm755 -o root -g root \
+        "$archive_gw_out/bin/archive-receipt-gateway" \
+        /usr/local/libexec/ko-mail-archive/archive-receipt-gateway
+      sudo install -Dvm755 -o root -g root \
+        "$archive_gw_out/libexec/ko-mail-archive/archive_gateway_supervisor.py" \
+        /usr/local/libexec/ko-mail-archive/archive_gateway_supervisor.py
+      sudo install -Dvm755 -o root -g root \
+        "$archive_gw_out/libexec/ko-mail-archive/keiki_principal.py" \
+        /usr/local/libexec/ko-mail-archive/keiki_principal.py
+    else
+      echo "system/deploy: archive-receipt-gateway build returned unexpected store path; skipping install." >&2
+    fi
+  else
+    echo "system/deploy: archive-receipt-gateway build failed; disabled-by-default binaries not updated." >&2
+  fi
+  as_user rm -f -- "$archive_gw_stage/result" || true
+  as_user rmdir -- "$archive_gw_stage" 2>/dev/null || true
+
+  # Install under /usr/local/lib/systemd/system (below /run/systemd/system) so
+  # `systemctl mask --runtime` can mask it cleanly. Never enable or start.
+  sudo install -d -m 0755 -o root -g root /usr/local/lib/systemd/system
+  sudo install -Dvm644 -o root -g root \
+    hosts/fujiwara/usr/local/lib/systemd/system/ko-mail-archive-gateway.service \
+    /usr/local/lib/systemd/system/ko-mail-archive-gateway.service
+  if [ -f /etc/systemd/system/ko-mail-archive-gateway.service ] && [ ! -L /etc/systemd/system/ko-mail-archive-gateway.service ]; then
+    sudo rm -f /etc/systemd/system/ko-mail-archive-gateway.service
+  fi
+  ;;
+esac
+
 # Reload NetworkManager.conf drop-ins (etc/NetworkManager/conf.d/*) without
 # restarting the daemon or dropping active links.
 if systemctl is-active --quiet NetworkManager.service; then

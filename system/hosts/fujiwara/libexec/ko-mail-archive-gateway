@@ -1,0 +1,378 @@
+#!/usr/bin/python3 -B
+"""Isolated launcher for fujiwara's ko-mail-archive-gateway.service.
+
+Runs strictly as the dedicated unprivileged OS user `ko-mail-archive` (never
+root, never sauyon/Keiki). Reads non-secret config and pinned public certs/JWKS
+from /etc/ko-mail-archive and secret credentials strictly from systemd's
+read-only RAM $CREDENTIALS_DIRECTORY, validates every fail-closed invariant,
+and execs archive_gateway_supervisor.py --enable with the JSON envelope piped
+over an anonymous kernel pipe (zero temporary files, zero argv/env secrets).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG_DIR = "/etc/ko-mail-archive"
+DEFAULT_SUPERVISOR = "/usr/local/libexec/ko-mail-archive/archive_gateway_supervisor.py"
+DEFAULT_GATEWAY_BIN = "/usr/local/libexec/ko-mail-archive/archive-receipt-gateway"
+DEFAULT_LISTEN = "127.0.0.1:19443"
+
+MAX_CONFIG_BYTES = 32 * 1024
+MAX_PEM_BYTES = 32 * 1024
+MAX_JWKS_BYTES = 64 * 1024
+MAX_SECRET_BYTES = 8 * 1024
+MAX_ENVELOPE_BYTES = 96 * 1024
+
+ALLOWED_TOP_KEYS = frozenset(
+    {
+        "enabled",
+        "allow_receipt_reads",
+        "listen",
+        "stalwart",
+        "max_runtime_seconds",
+        "provision_timeout_seconds",
+        "provision_settle_seconds",
+        "uncertain_write_reconcile_seconds",
+    }
+)
+
+FORBIDDEN_CONFIG_KEYS = frozenset(
+    {
+        "certificate_pem",
+        "private_key_pem",
+        "peer_ca_pem",
+        "secguard_jwks",
+        "device_keys_path",
+        "verify_token",
+        "result_key_b64",
+        "admin_password",
+        "owner_password",
+        "gateway_cmd",
+        "gateway_env_extra",
+    }
+)
+
+ALLOWED_STALWART_KEYS = frozenset(
+    {
+        "admin_url",
+        "imap_host",
+        "imap_port",
+        "owner_principal",
+        "admin_principal",
+        "keiki_principal",
+        "domain",
+        "mailbox",
+        "tls_server_name",
+        "tls_ca_file",
+        "allow_loopback_plaintext",
+        "credential_ttl_seconds",
+    }
+)
+
+
+class LauncherError(Exception):
+    """Fail-closed configuration or runtime error."""
+
+
+class DisabledError(LauncherError):
+    """Service is disabled by default."""
+
+
+def _read_regular_nofollow(path: Path, max_bytes: int, label: str, *, forbid_world_read: bool = False) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise LauncherError(f"cannot open {label} ({path}): {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise LauncherError(f"{label} ({path}) must be a regular file")
+        if st.st_mode & 0o002:
+            raise LauncherError(f"{label} ({path}) must not be world-writable")
+        if forbid_world_read and (st.st_mode & 0o007):
+            raise LauncherError(f"{label} ({path}) must not grant other/world permissions")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise LauncherError(f"{label} ({path}) exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if not raw.strip():
+            raise LauncherError(f"{label} ({path}) is empty")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def _validate_listen(listen: Any) -> str:
+    if not isinstance(listen, str) or ":" not in listen:
+        raise LauncherError("listen must be 127.0.0.1:<port>")
+    host, _, port_str = listen.rpartition(":")
+    if host != "127.0.0.1":
+        raise LauncherError("listen host must be strictly 127.0.0.1")
+    try:
+        port = int(port_str)
+    except ValueError as exc:
+        raise LauncherError("listen port must be an integer") from exc
+    if not (1 <= port <= 65535):
+        raise LauncherError("listen port out of range 1..65535")
+    return f"127.0.0.1:{port}"
+
+
+def _validate_pq_jwks(raw: bytes) -> dict[str, Any]:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise LauncherError("secguard-pq-jwks.json is not valid UTF-8 JSON") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("keys"), list) or not doc["keys"]:
+        raise LauncherError("secguard-pq-jwks.json must contain a non-empty keys array")
+    for idx, key in enumerate(doc["keys"]):
+        if not isinstance(key, dict):
+            raise LauncherError(f"secguard-pq-jwks.json keys[{idx}] must be an object")
+        if "priv" in key or "d" in key:
+            raise LauncherError("secguard-pq-jwks.json must contain public keys only")
+        if key.get("kty") != "AKP" or key.get("alg") != "ML-DSA-65" or not key.get("kid") or not key.get("pub"):
+            raise LauncherError(f"secguard-pq-jwks.json keys[{idx}] must be a public ML-DSA-65 AKP JWK")
+    return doc
+
+
+def _validate_konmori_keys(path: Path) -> str:
+    raw = _read_regular_nofollow(path, MAX_JWKS_BYTES, "konmori-approval-keys.json")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise LauncherError("konmori-approval-keys.json is not valid UTF-8 JSON") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("keys"), list) or not doc["keys"]:
+        raise LauncherError("konmori-approval-keys.json must contain a non-empty keys array")
+    return str(path)
+
+
+def _validate_pem(raw: bytes, expected_marker: str, label: str) -> str:
+    text = raw.decode("utf-8", errors="strict").strip()
+    if f"-----BEGIN {expected_marker}-----" not in text or f"-----END {expected_marker}-----" not in text:
+        raise LauncherError(f"{label} must contain a PEM {expected_marker} block")
+    return text + "\n"
+
+
+def _validate_private_key_pem(raw: bytes, label: str) -> str:
+    text = raw.decode("utf-8", errors="strict").strip()
+    if "-----BEGIN " not in text or "PRIVATE KEY-----" not in text or "-----END " not in text:
+        raise LauncherError(f"{label} must contain a PEM PRIVATE KEY block")
+    return text + "\n"
+
+
+def build_supervisor_envelope(
+    config_dir: Path,
+    credentials_dir: Path,
+    gateway_bin: Path,
+) -> bytes:
+    raw_cfg = _read_regular_nofollow(config_dir / "config.json", MAX_CONFIG_BYTES, "config.json")
+    try:
+        cfg = json.loads(raw_cfg.decode("utf-8"))
+    except Exception as exc:
+        raise LauncherError("config.json is not valid UTF-8 JSON") from exc
+    if not isinstance(cfg, dict):
+        raise LauncherError("config.json must be a JSON object")
+
+    forbidden = set(cfg.keys()) & FORBIDDEN_CONFIG_KEYS
+    if forbidden:
+        raise LauncherError(f"config.json must not contain secret/runtime keys: {sorted(forbidden)}")
+    unknown = set(cfg.keys()) - ALLOWED_TOP_KEYS
+    if unknown:
+        raise LauncherError(f"config.json has unknown keys: {sorted(unknown)}")
+
+    if cfg.get("enabled") is not True:
+        raise DisabledError("ko-mail-archive-gateway is disabled (config.json enabled is not true)")
+
+    if "allow_receipt_reads" in cfg:
+        if not isinstance(cfg["allow_receipt_reads"], bool):
+            raise LauncherError("allow_receipt_reads must be a strict JSON boolean (true or false)")
+        allow_receipt_reads = cfg["allow_receipt_reads"]
+    else:
+        allow_receipt_reads = False
+
+    listen = _validate_listen(cfg.get("listen", DEFAULT_LISTEN))
+
+    st = cfg.get("stalwart")
+    if not isinstance(st, dict):
+        raise LauncherError("config.json stalwart must be an object")
+    st_unknown = set(st.keys()) - ALLOWED_STALWART_KEYS
+    if st_unknown:
+        raise LauncherError(f"config.json stalwart has unknown keys: {sorted(st_unknown)}")
+    if st.get("imap_host") != "mail-imap.ko.ag":
+        raise LauncherError("stalwart.imap_host must be pinned to mail-imap.ko.ag")
+    if isinstance(st.get("imap_port"), bool) or st.get("imap_port") != 993:
+        raise LauncherError("stalwart.imap_port must be pinned to 993")
+    if st.get("mailbox", "All Mail") != "All Mail":
+        raise LauncherError("stalwart.mailbox must be pinned to 'All Mail'")
+    owner_p = str(st.get("owner_principal", "")).strip()
+    keiki_p = str(st.get("keiki_principal", "")).strip()
+    if not owner_p or owner_p.startswith("REPLACE_WITH_") or not keiki_p or owner_p == keiki_p:
+        raise LauncherError("stalwart.owner_principal and stalwart.keiki_principal must be distinct configured principals")
+    if not str(st.get("admin_url", "")).strip():
+        raise LauncherError("stalwart.admin_url is required")
+
+    cert_pem = _validate_pem(
+        _read_regular_nofollow(config_dir / "server.crt", MAX_PEM_BYTES, "server.crt"),
+        "CERTIFICATE",
+        "server.crt",
+    )
+    peer_ca_pem = _validate_pem(
+        _read_regular_nofollow(config_dir / "peer-ca.pem", MAX_PEM_BYTES, "peer-ca.pem"),
+        "CERTIFICATE",
+        "peer-ca.pem",
+    )
+    secguard_jwks = _validate_pq_jwks(
+        _read_regular_nofollow(config_dir / "secguard-pq-jwks.json", MAX_JWKS_BYTES, "secguard-pq-jwks.json")
+    )
+    device_keys_path = _validate_konmori_keys(config_dir / "konmori-approval-keys.json")
+
+    server_key_pem = _validate_private_key_pem(
+        _read_regular_nofollow(credentials_dir / "server_key", MAX_PEM_BYTES, "credential server_key", forbid_world_read=True),
+        "credential server_key",
+    )
+    verify_token = (
+        _read_regular_nofollow(credentials_dir / "verify_token", MAX_SECRET_BYTES, "credential verify_token", forbid_world_read=True)
+        .decode("utf-8", errors="strict")
+        .strip()
+    )
+    if len(verify_token) < 32:
+        raise LauncherError("credential verify_token must be at least 32 bytes")
+    admin_password = (
+        _read_regular_nofollow(
+            credentials_dir / "stalwart_admin_password",
+            MAX_SECRET_BYTES,
+            "credential stalwart_admin_password",
+            forbid_world_read=True,
+        )
+        .decode("utf-8", errors="strict")
+        .rstrip("\r\n")
+    )
+    owner_password = (
+        _read_regular_nofollow(
+            credentials_dir / "stalwart_owner_password",
+            MAX_SECRET_BYTES,
+            "credential stalwart_owner_password",
+            forbid_world_read=True,
+        )
+        .decode("utf-8", errors="strict")
+        .rstrip("\r\n")
+    )
+    if not admin_password or not owner_password:
+        raise LauncherError("Stalwart admin and owner credentials must be non-empty")
+
+    envelope: dict[str, Any] = {
+        "enabled": True,
+        "allow_receipt_reads": allow_receipt_reads,
+        "listen": listen,
+        "certificate_pem": cert_pem,
+        "private_key_pem": server_key_pem,
+        "peer_ca_pem": peer_ca_pem,
+        "secguard_jwks": secguard_jwks,
+        "device_keys_path": device_keys_path,
+        "verify_token": verify_token,
+        "stalwart": st,
+        "admin_password": admin_password,
+        "owner_password": owner_password,
+        "gateway_cmd": [str(gateway_bin)],
+    }
+    for opt_key in (
+        "max_runtime_seconds",
+        "provision_timeout_seconds",
+        "provision_settle_seconds",
+        "uncertain_write_reconcile_seconds",
+    ):
+        if opt_key in cfg:
+            envelope[opt_key] = cfg[opt_key]
+
+    encoded = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_ENVELOPE_BYTES:
+        raise LauncherError(f"supervisor config envelope exceeds {MAX_ENVELOPE_BYTES} bytes")
+    return encoded
+
+
+def _scrubbed_env() -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+    }
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _exec_supervisor_with_pipe(supervisor_path: Path, envelope: bytes) -> None:
+    if not supervisor_path.is_file() or supervisor_path.is_symlink():
+        raise LauncherError(f"supervisor script missing or symlink: {supervisor_path}")
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(r_fd)
+            view = memoryview(envelope)
+            written = 0
+            while written < len(view):
+                n = os.write(w_fd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+            os.close(w_fd)
+            os._exit(0 if written == len(view) else 1)
+        except BaseException:
+            os._exit(1)
+
+    os.close(w_fd)
+    os.dup2(r_fd, 0)
+    os.close(r_fd)
+    os.execve(
+        sys.executable,
+        [sys.executable, "-B", str(supervisor_path), "--enable"],
+        _scrubbed_env(),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Isolated launcher for ko-mail-archive-gateway.service")
+    parser.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR)
+    parser.add_argument("--credentials-dir", default=os.environ.get("CREDENTIALS_DIRECTORY", ""))
+    parser.add_argument("--supervisor", default=DEFAULT_SUPERVISOR)
+    parser.add_argument("--gateway-bin", default=DEFAULT_GATEWAY_BIN)
+    parser.add_argument("--allow-root-test", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    try:
+        if os.geteuid() == 0 and not args.allow_root_test:
+            raise LauncherError("refusing to run ko-mail-archive-gateway as root (must run as ko-mail-archive)")
+        if not args.credentials_dir:
+            raise LauncherError("CREDENTIALS_DIRECTORY is required (systemd LoadCredential)")
+        config_dir = Path(args.config_dir)
+        credentials_dir = Path(args.credentials_dir)
+        gateway_bin = Path(args.gateway_bin)
+        if not gateway_bin.is_file() or gateway_bin.is_symlink() or not os.access(gateway_bin, os.X_OK):
+            raise LauncherError(f"gateway binary missing, symlink, or not executable: {gateway_bin}")
+        envelope = build_supervisor_envelope(config_dir, credentials_dir, gateway_bin)
+        _exec_supervisor_with_pipe(Path(args.supervisor), envelope)
+    except DisabledError as exc:
+        print(f"ko-mail-archive-gateway: {exc}", file=sys.stderr)
+        return 2
+    except LauncherError as exc:
+        print(f"ko-mail-archive-gateway: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

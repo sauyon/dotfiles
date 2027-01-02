@@ -54,7 +54,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-mail" --help 2>&1)
-    for tok in mailboxes list search read thread send revoke --from --reason KO_MAIL_DRAFT_TOKEN_FILE; do
+    for tok in mailboxes list search read thread send revoke "archive-receipts (disabled)" --from --reason KO_MAIL_DRAFT_TOKEN_FILE; do
       case "$help_out" in
         *"$tok"*) ;;
         *)
@@ -148,6 +148,14 @@ pkgs.buildGoModule {
     KO_MAIL_DRAFT_TOKEN_FILE="$check_tmp/valid-token" \
       assert_fail_contains "valid 0600 draft token reaches gateway URL guard" 1 "refusing plaintext http:// KO_MAIL_URL" \
       send --from alias@example.com --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
+
+    # archive-receipts stays disabled fail-closed in the default CLI profile
+    assert_fail_contains "archive-receipts --help fails closed while disabled" 1 \
+      "archive receipt profile is disabled pending broker and workload identity integration" \
+      archive-receipts --help
+    assert_fail_contains "archive-receipts inspect fails closed while disabled" 1 \
+      "archive receipt profile is disabled pending broker and workload identity integration" \
+      archive-receipts inspect --reason "installCheck offline archive probe"
 
     if [ -e "$check_tmp/ko-auth-called" ]; then
       echo "ko-mail installCheck failed: ko-auth spy was invoked during offline fail-closed checks" >&2

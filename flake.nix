@@ -46,11 +46,12 @@
     # Homelab Kubernetes / infrastructure repo (private on forge.ko.ag; fetched
     # via git-credential-fj locally and FORGE_TOKEN in CI, matching
     # dotfiles-private above). Pinned strictly to the commit carrying
-    # images/secguard/cmd/ko-auth and images/mail-gateway/cmd/ko-mail so
+    # images/secguard/cmd/ko-auth, images/mail-gateway/cmd/ko-mail,
+    # images/mail-gateway/cmd/archive-receipt-gateway, and ops/mail-archive so
     # `nix flake update` does not silently drift it out of sync with
     # nix/ko-auth.nix's and nix/ko-mail.nix's vendorHashes; shallow=1 pulls only
     # the pinned commit instead of full repo history.
-    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=2c4eae0214fa3463bc3381baa0babdcc2a4a855c&shallow=1";
+    kube.url = "git+https://forge.ko.ag/sauyon/kube.git?rev=e9b8b1d2554ead2739d9f6de68d3fb3d0630a15f&shallow=1";
     kube.flake = false;
     # Zen browser. Not in nixpkgs (checked against this lock), so it comes from
     # the community flake, which ships the `zen-beta` package plus a
@@ -463,6 +464,15 @@
     };
     packages.aarch64-darwin.ko-mail = import ./nix/ko-mail.nix {
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+      inherit kube;
+    };
+    # archive-receipt-gateway + pinned ops/mail-archive supervisor scripts
+    # from kube (images/mail-gateway/cmd/archive-receipt-gateway; see
+    # ./nix/archive-receipt-gateway.nix). Not in home.packages: installed
+    # root-owned on fujiwara by system/deploy for the isolated ko-mail-archive
+    # systemd service (disabled by default).
+    packages.x86_64-linux.archive-receipt-gateway = import ./nix/archive-receipt-gateway.nix {
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
       inherit kube;
     };
     # `nix develop .#phone`: adb and friends for debugging an Android phone

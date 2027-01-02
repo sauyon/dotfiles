@@ -1,0 +1,77 @@
+[Unit]
+Description=Isolated mail-archive receipt gateway (fujiwara)
+Documentation=https://forge.ko.ag/sauyon/kube/src/branch/main/docs/mail-archive.md
+After=network-online.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Wants=network-online.target
+# Disabled by default: every provisioned file and attended RAM credential must
+# exist before systemd will even consider starting the unit, and host panic
+# lockdown blocks startup immediately.
+ConditionPathExists=/etc/ko-mail-archive/enabled
+ConditionPathExists=/etc/ko-mail-archive/config.json
+ConditionPathExists=/etc/ko-mail-archive/server.crt
+ConditionPathExists=/etc/ko-mail-archive/server.key
+ConditionPathExists=/etc/ko-mail-archive/peer-ca.pem
+ConditionPathExists=/etc/ko-mail-archive/secguard-pq-jwks.json
+ConditionPathExists=/etc/ko-mail-archive/konmori-approval-keys.json
+ConditionPathExists=/etc/ko-mail-archive/verify-token
+ConditionPathExists=/run/ko-mail-archive/stalwart-admin-password
+ConditionPathExists=/run/ko-mail-archive/stalwart-owner-password
+ConditionPathExists=/usr/local/libexec/ko-mail-archive/archive-receipt-gateway
+ConditionPathExists=/usr/local/libexec/ko-mail-archive/archive_gateway_supervisor.py
+ConditionPathExists=/usr/local/libexec/ko-mail-archive/keiki_principal.py
+ConditionPathExists=!/run/ko-panic-host.lockdown
+
+[Service]
+Type=simple
+User=ko-mail-archive
+Group=ko-mail-archive
+SupplementaryGroups=
+ExecStart=/usr/local/libexec/ko-mail-archive/ko-mail-archive-gateway
+KillMode=mixed
+KillSignal=SIGTERM
+# Allow archive_gateway_supervisor.py enough time to settle any in-flight
+# provisioner RPC, stop archive-receipt-gateway, run verified credential-less
+# keiki_principal.py withdraw, and complete bounded late-write reconciliation.
+TimeoutStopSec=90
+Restart=no
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+# Pass root-only 0600/0400 secrets strictly through systemd's read-only RAM
+# credentials directory ($CREDENTIALS_DIRECTORY), never readable by sauyon or
+# writable by ko-mail-archive.
+LoadCredential=server_key:/etc/ko-mail-archive/server.key
+LoadCredential=verify_token:/etc/ko-mail-archive/verify-token
+LoadCredential=stalwart_admin_password:/run/ko-mail-archive/stalwart-admin-password
+LoadCredential=stalwart_owner_password:/run/ko-mail-archive/stalwart-owner-password
+
+NoNewPrivileges=yes
+# PrivateTmp=no is deliberate and required: keiki_principal.py and
+# archive_gateway_supervisor.py share ONE canonical host flock and persistent
+# quarantine namespace at /tmp/ko-mail-archive-locks-<uid> (0700 owned by
+# ko-mail-archive). PrivateTmp=yes would wipe quarantine markers on stop and
+# disconnect manual `runuser -u ko-mail-archive -- .../keiki_principal.py withdraw`
+# calls from the service's lock/quarantine namespace.
+PrivateTmp=no
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/tmp
+ReadOnlyPaths=/etc/ko-mail-archive
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

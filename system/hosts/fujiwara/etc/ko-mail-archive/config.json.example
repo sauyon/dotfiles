@@ -1,0 +1,16 @@
+{
+  "enabled": false,
+  "allow_receipt_reads": false,
+  "listen": "127.0.0.1:19443",
+  "stalwart": {
+    "admin_url": "http://127.0.0.1:18080",
+    "imap_host": "mail-imap.ko.ag",
+    "imap_port": 993,
+    "owner_principal": "REPLACE_WITH_STALWART_OWNER_PRINCIPAL",
+    "keiki_principal": "keiki-archive-reader",
+    "domain": "ko.ag",
+    "mailbox": "All Mail",
+    "allow_loopback_plaintext": true,
+    "credential_ttl_seconds": 600
+  }
+}

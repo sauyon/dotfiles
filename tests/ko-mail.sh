@@ -103,7 +103,7 @@ else
   fail "$host" "ko-mail --help exited $help_rc"
 fi
 
-for sub in mailboxes list search read thread send revoke; do
+for sub in mailboxes list search read thread send revoke "archive-receipts (disabled)"; do
   if grep -Fq "$sub" <<<"$help_out"; then
     pass "$host: --help documents subcommand $sub"
   else
@@ -250,6 +250,14 @@ KO_MAIL_DRAFT_TOKEN_FILE="$T/valid-token" \
   check_offline_fail "valid 0600 KO_MAIL_DRAFT_TOKEN_FILE reaches draft staging gateway URL check cleanly" 1 "stage draft: refusing plaintext http:// KO_MAIL_URL" \
   send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft staging offline" --body-file "$T/body.txt"
 
+# archive-receipts subcommand stays disabled fail-closed in the default CLI profile
+check_offline_fail "archive-receipts --help fails closed while disabled" 1 \
+  "archive receipt profile is disabled pending broker and workload identity integration" \
+  archive-receipts --help
+check_offline_fail "archive-receipts inspect fails closed while disabled" 1 \
+  "archive receipt profile is disabled pending broker and workload identity integration" \
+  archive-receipts inspect --reason "Offline archive receipt test"
+
 if [ ! -e "$T/ko-auth-called" ]; then
   pass "$host: offline fail-closed checks made zero ko-auth calls"
 else
@@ -272,6 +280,41 @@ if [ "$unknown_rc" -eq 2 ] && grep -Fq "unknown subcommand" <<<"$unknown_out"; t
   pass "$host: ko-mail rejects unknown subcommand (exit 2)"
 else
   fail "$host" "expected unknown subcommand exit 2, got rc=$unknown_rc output=$unknown_out"
+fi
+
+# archive-receipt-gateway isolated package (x86_64-linux only, NOT in home.packages)
+gw_prog=$(nix eval --max-jobs 0 --raw "$FLAKE#packages.x86_64-linux.archive-receipt-gateway.meta.mainProgram" 2>/dev/null) \
+  || { fail "packages.x86_64-linux.archive-receipt-gateway" "did not evaluate"; gw_prog=""; }
+if [ "$gw_prog" = "archive-receipt-gateway" ]; then
+  pass "packages.x86_64-linux.archive-receipt-gateway exposes mainProgram=archive-receipt-gateway"
+else
+  fail "packages.x86_64-linux.archive-receipt-gateway" "want mainProgram=archive-receipt-gateway, got ${gw_prog:-<empty>}"
+fi
+
+for h in $hosts; do
+  leaked=$(nix eval --max-jobs 0 --raw "$FLAKE#homeConfigurations.$h.config.home.packages" \
+    --apply 'ps: let m = builtins.filter (p: (p.meta.mainProgram or "") == "archive-receipt-gateway") ps;
+             in if m == [] then "" else (builtins.head m).name' 2>/dev/null) \
+    || { fail "$h" "home.packages did not evaluate for archive-receipt-gateway check"; continue; }
+  if [ -z "$leaked" ]; then
+    pass "$h: archive-receipt-gateway is NOT in home.packages (isolated service only)"
+  else
+    fail "$h" "archive-receipt-gateway leaked into home.packages ($leaked)"
+  fi
+done
+
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  gw_out=$(nix build --no-link --print-out-paths "$FLAKE#packages.x86_64-linux.archive-receipt-gateway") \
+    || { fail "archive-receipt-gateway" "nix build failed"; gw_out=""; }
+  if [ -n "$gw_out" ]; then
+    if [ -x "$gw_out/bin/archive-receipt-gateway" ] \
+      && [ -x "$gw_out/libexec/ko-mail-archive/archive_gateway_supervisor.py" ] \
+      && [ -x "$gw_out/libexec/ko-mail-archive/keiki_principal.py" ]; then
+      pass "archive-receipt-gateway package ships static binary + supervisor + keiki_principal.py"
+    else
+      fail "archive-receipt-gateway" "missing expected binary or libexec scripts in $gw_out"
+    fi
+  fi
 fi
 
 echo "$((n-fails))/$n passed"

@@ -54,7 +54,7 @@ pkgs.buildGoModule {
     esac
 
     help_out=$("$out/bin/ko-mail" --help 2>&1)
-    for tok in mailboxes list search read thread send revoke "archive-receipts (disabled)" --from --reason KO_MAIL_DRAFT_TOKEN_FILE; do
+    for tok in mailboxes list search read thread send revoke "archive-receipts (inspect | read)" --from --reason KO_MAIL_DRAFT_TOKEN_FILE KO_MAIL_ARCHIVE_DIR; do
       case "$help_out" in
         *"$tok"*) ;;
         *)
@@ -149,12 +149,45 @@ pkgs.buildGoModule {
       assert_fail_contains "valid 0600 draft token reaches gateway URL guard" 1 "refusing plaintext http:// KO_MAIL_URL" \
       send --from alias@example.com --to recipient@example.com --subject "Check" --reason "installCheck" --body-file "$check_tmp/body.txt"
 
-    # archive-receipts stays disabled fail-closed in the default CLI profile
-    assert_fail_contains "archive-receipts --help fails closed while disabled" 1 \
-      "archive receipt profile is disabled pending broker and workload identity integration" \
-      archive-receipts --help
-    assert_fail_contains "archive-receipts inspect fails closed while disabled" 1 \
-      "archive receipt profile is disabled pending broker and workload identity integration" \
+    # archive-receipts --help exits 0 offline without reading identity files or contacting Secguard
+    ar_help=$(HOME="$check_tmp" XDG_RUNTIME_DIR="$check_tmp" XDG_CONFIG_HOME="$check_tmp/xdg" KO_AUTH_BIN="$check_tmp/ko-auth-spy" "$out/bin/ko-mail" archive-receipts --help 2>&1)
+    for tok in "Usage: ko-mail archive-receipts (inspect | read) --reason" "inspect" "read" "127.0.0.1:19443" "secguard.up.railway.app"; do
+      case "$ar_help" in
+        *"$tok"*) ;;
+        *)
+          echo "ko-mail archive-receipts --help missing expected token '$tok'" >&2
+          echo "$ar_help" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    # archive-receipts fails closed offline on bad usage/reason or missing/permissive ~/.config/ko/archive identity files
+    assert_fail_contains "archive-receipts missing args" 2 "usage: ko-mail archive-receipts inspect|read --reason" \
+      archive-receipts
+    assert_fail_contains "archive-receipts short reason" 2 "archive reason must be at least 10 characters" \
+      archive-receipts inspect --reason "too short"
+    assert_fail_contains "archive-receipts missing archive identity dir" 1 "archive identity directory unavailable" \
+      archive-receipts inspect --reason "installCheck offline archive probe"
+
+    mkdir -p "$check_tmp/archive-perm"
+    chmod 0755 "$check_tmp/archive-perm"
+    KO_MAIL_ARCHIVE_DIR="$check_tmp/archive-perm" \
+      assert_fail_contains "archive-receipts permissive 0755 archive dir" 1 "overly permissive mode" \
+      archive-receipts inspect --reason "installCheck offline archive probe"
+
+    mkdir -p "$check_tmp/archive-empty"
+    chmod 0700 "$check_tmp/archive-empty"
+    KO_MAIL_ARCHIVE_DIR="$check_tmp/archive-empty" \
+      assert_fail_contains "archive-receipts missing client cert in 0700 dir" 1 "open archive client certificate" \
+      archive-receipts inspect --reason "installCheck offline archive probe"
+
+    mkdir -p "$check_tmp/archive-loose-cert"
+    chmod 0700 "$check_tmp/archive-loose-cert"
+    printf 'dummy\n' > "$check_tmp/archive-loose-cert/keiki-client.crt"
+    chmod 0666 "$check_tmp/archive-loose-cert/keiki-client.crt"
+    KO_MAIL_ARCHIVE_DIR="$check_tmp/archive-loose-cert" \
+      assert_fail_contains "archive-receipts world-writable client cert refused" 1 "overly permissive mode" \
       archive-receipts inspect --reason "installCheck offline archive probe"
 
     if [ -e "$check_tmp/ko-auth-called" ]; then

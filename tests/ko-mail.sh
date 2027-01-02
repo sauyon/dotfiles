@@ -103,7 +103,7 @@ else
   fail "$host" "ko-mail --help exited $help_rc"
 fi
 
-for sub in mailboxes list search read thread send revoke "archive-receipts (disabled)"; do
+for sub in mailboxes list search read thread send revoke "archive-receipts (inspect | read)"; do
   if grep -Fq "$sub" <<<"$help_out"; then
     pass "$host: --help documents subcommand $sub"
   else
@@ -111,7 +111,7 @@ for sub in mailboxes list search read thread send revoke "archive-receipts (disa
   fi
 done
 
-for tok in --from --reason --no-prompt KO_MAIL_DRAFT_TOKEN_FILE; do
+for tok in --from --reason --no-prompt KO_MAIL_DRAFT_TOKEN_FILE KO_MAIL_ARCHIVE_DIR; do
   if grep -Fq -- "$tok" <<<"$help_out"; then
     pass "$host: --help documents $tok"
   else
@@ -250,12 +250,85 @@ KO_MAIL_DRAFT_TOKEN_FILE="$T/valid-token" \
   check_offline_fail "valid 0600 KO_MAIL_DRAFT_TOKEN_FILE reaches draft staging gateway URL check cleanly" 1 "stage draft: refusing plaintext http:// KO_MAIL_URL" \
   send --from alias@example.com --to recipient@example.com --subject "Test" --reason "Draft staging offline" --body-file "$T/body.txt"
 
-# archive-receipts subcommand stays disabled fail-closed in the default CLI profile
-check_offline_fail "archive-receipts --help fails closed while disabled" 1 \
-  "archive receipt profile is disabled pending broker and workload identity integration" \
-  archive-receipts --help
-check_offline_fail "archive-receipts inspect fails closed while disabled" 1 \
-  "archive receipt profile is disabled pending broker and workload identity integration" \
+# archive-receipts --help exits 0 offline without reading identity files or contacting Secguard
+ar_help_out=$(env -u KO_MAIL_ARCHIVE_DIR -u XDG_CONFIG_HOME \
+  HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" \
+  "$bin" archive-receipts --help 2>&1)
+ar_help_rc=$?
+if [ "$ar_help_rc" -eq 0 ] \
+  && grep -Fq "Usage: ko-mail archive-receipts (inspect | read) --reason" <<<"$ar_help_out" \
+  && grep -Fq "127.0.0.1:19443" <<<"$ar_help_out" \
+  && grep -Fq "secguard.up.railway.app" <<<"$ar_help_out"; then
+  pass "$host: archive-receipts --help exits 0 offline with expected usage"
+else
+  fail "$host" "archive-receipts --help failed (rc=$ar_help_rc output=$ar_help_out)"
+fi
+
+# archive-receipts fails closed offline on bad usage/reason or missing/permissive ~/.config/ko/archive identity files
+env -u KO_MAIL_ARCHIVE_DIR -u XDG_CONFIG_HOME \
+  HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" \
+  "$bin" archive-receipts >"$T/ar-usage.out" 2>&1
+ar_usage_rc=$?
+ar_usage_out=$(cat "$T/ar-usage.out")
+if [ "$ar_usage_rc" -eq 2 ] && grep -Fq "usage: ko-mail archive-receipts inspect|read --reason" <<<"$ar_usage_out"; then
+  pass "$host: archive-receipts missing args fails closed (exit 2)"
+else
+  fail "$host" "archive-receipts missing args failed (rc=$ar_usage_rc output=$ar_usage_out)"
+fi
+
+check_offline_fail "archive-receipts rejects short --reason (exit 2)" 2 \
+  "archive reason must be at least 10 characters" \
+  archive-receipts inspect --reason "too short"
+
+env -u KO_MAIL_ARCHIVE_DIR -u XDG_CONFIG_HOME \
+  HOME="$T" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" \
+  "$bin" archive-receipts inspect --reason "Offline archive receipt test" >"$T/ar-missing-home.out" 2>&1
+ar_missing_home_rc=$?
+ar_missing_home_out=$(cat "$T/ar-missing-home.out")
+if [ "$ar_missing_home_rc" -eq 1 ] && grep -Fq "archive identity directory unavailable" <<<"$ar_missing_home_out"; then
+  pass "$host: archive-receipts inspect fails closed when ~/.config/ko/archive is absent"
+else
+  fail "$host" "archive-receipts missing ~/.config/ko/archive check failed (rc=$ar_missing_home_rc output=$ar_missing_home_out)"
+fi
+
+env -u KO_MAIL_ARCHIVE_DIR \
+  HOME="$T" XDG_CONFIG_HOME="$T/xdg" XDG_RUNTIME_DIR="$T" KO_AUTH_BIN="$T/ko-auth-spy" \
+  "$bin" archive-receipts read --reason "Offline archive receipt test" >"$T/ar-missing-xdg.out" 2>&1
+ar_missing_xdg_rc=$?
+ar_missing_xdg_out=$(cat "$T/ar-missing-xdg.out")
+if [ "$ar_missing_xdg_rc" -eq 1 ] && grep -Fq "archive identity directory unavailable" <<<"$ar_missing_xdg_out"; then
+  pass "$host: archive-receipts read fails closed when \$XDG_CONFIG_HOME/ko/archive is absent"
+else
+  fail "$host" "archive-receipts missing XDG archive dir check failed (rc=$ar_missing_xdg_rc output=$ar_missing_xdg_out)"
+fi
+
+mkdir -p "$T/archive-perm"
+chmod 0755 "$T/archive-perm"
+KO_MAIL_ARCHIVE_DIR="$T/archive-perm" \
+  check_offline_fail "archive-receipts refuses permissive 0755 archive identity dir" 1 \
+  "overly permissive mode" \
+  archive-receipts inspect --reason "Offline archive receipt test"
+
+mkdir -p "$T/archive-empty"
+chmod 0700 "$T/archive-empty"
+ln -s "$T/archive-empty" "$T/archive-link"
+KO_MAIL_ARCHIVE_DIR="$T/archive-link" \
+  check_offline_fail "archive-receipts refuses symlinked archive identity dir" 1 \
+  "archive identity directory unavailable" \
+  archive-receipts inspect --reason "Offline archive receipt test"
+
+KO_MAIL_ARCHIVE_DIR="$T/archive-empty" \
+  check_offline_fail "archive-receipts fails closed when 0700 archive dir lacks identity files" 1 \
+  "open archive client certificate" \
+  archive-receipts inspect --reason "Offline archive receipt test"
+
+mkdir -p "$T/archive-loose-cert"
+chmod 0700 "$T/archive-loose-cert"
+printf 'dummy\n' > "$T/archive-loose-cert/keiki-client.crt"
+chmod 0666 "$T/archive-loose-cert/keiki-client.crt"
+KO_MAIL_ARCHIVE_DIR="$T/archive-loose-cert" \
+  check_offline_fail "archive-receipts refuses world-writable keiki-client.crt" 1 \
+  "overly permissive mode" \
   archive-receipts inspect --reason "Offline archive receipt test"
 
 if [ ! -e "$T/ko-auth-called" ]; then

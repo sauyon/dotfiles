@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""Read-only /tmp usrquota and /var/tmp monitor for fujiwara.
+
+Queries Linux per-UID tmpfs usrquota via quotactl_fd(2) (falling back to
+os.statvfs when usrquota or the syscall is unavailable), tracks state with
+hysteresis in $XDG_RUNTIME_DIR/tmp-quota-watch.json, logs diagnostics to
+stderr/journald ONLY on state transitions, and atomically writes Prometheus
+textfile metrics to $XDG_RUNTIME_DIR/metrics/tmp-quota.prom.
+
+Never deletes any files, consumes zero LLM tokens, and holds zero secrets.
+"""
+
+import argparse
+import ctypes
+import dataclasses
+import json
+import os
+import sys
+import tempfile
+import time
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+# Linux ABI constants (/usr/include/linux/quota.h, /usr/include/asm/unistd_64.h).
+SYS_QUOTACTL_FD = 443
+USRQUOTA = 0
+Q_GETQUOTA = 0x800007
+SUBCMDSHIFT = 8
+SUBCMDMASK = 0x00FF
+QCMD_GET_USRQUOTA = (Q_GETQUOTA << SUBCMDSHIFT) | (USRQUOTA & SUBCMDMASK)
+QIF_DQBLKSIZE = 1024
+
+# Hysteresis thresholds (percent of quota limit, checked on both bytes and inodes).
+WARN_PCT = 70.0
+CRIT_PCT = 85.0
+CRIT_DOWNGRADE_PCT = 75.0
+CLEAR_PCT = 60.0
+
+STATE_RANK = {"OK": 0, "WARN": 1, "CRIT": 2}
+STATE_SYSLOG_PREFIX = {"OK": "<5>", "WARN": "<4>", "CRIT": "<3>"}
+
+
+class IfDqblk(ctypes.Structure):
+    """Matches kernel struct if_dqblk from <linux/quota.h>."""
+
+    _fields_ = [
+        ("dqb_bhardlimit", ctypes.c_uint64),
+        ("dqb_bsoftlimit", ctypes.c_uint64),
+        ("dqb_curspace", ctypes.c_uint64),
+        ("dqb_ihardlimit", ctypes.c_uint64),
+        ("dqb_isoftlimit", ctypes.c_uint64),
+        ("dqb_curinodes", ctypes.c_uint64),
+        ("dqb_btime", ctypes.c_uint64),
+        ("dqb_itime", ctypes.c_uint64),
+        ("dqb_valid", ctypes.c_uint32),
+    ]
+
+
+@dataclasses.dataclass(frozen=True)
+class QuotaSample:
+    path: str
+    used_bytes: int
+    limit_bytes: int
+    inodes_used: int
+    inodes_limit: int
+    source: str  # "quotactl_fd" or "statvfs"
+
+    @property
+    def bytes_pct(self) -> float:
+        if self.limit_bytes <= 0:
+            return 0.0
+        return (self.used_bytes / self.limit_bytes) * 100.0
+
+    @property
+    def inodes_pct(self) -> float:
+        if self.inodes_limit <= 0:
+            return 0.0
+        return (self.inodes_used / self.inodes_limit) * 100.0
+
+    @property
+    def max_pct(self) -> float:
+        return max(self.bytes_pct, self.inodes_pct)
+
+
+def _default_quotactl_fd_syscall(fd: int, cmd: int, uid: int, dq_ptr: ctypes.c_void_p) -> int:
+    libc = ctypes.CDLL(None, use_errno=True)
+    syscall = libc.syscall
+    syscall.argtypes = [
+        ctypes.c_long,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.c_uint,
+        ctypes.c_void_p,
+    ]
+    syscall.restype = ctypes.c_long
+    return int(syscall(SYS_QUOTACTL_FD, fd, cmd, uid, dq_ptr))
+
+
+def query_quotactl_fd(
+    path: str,
+    uid: int,
+    *,
+    syscall_fn: Optional[Callable[[int, int, int, ctypes.c_void_p], int]] = None,
+) -> Optional[IfDqblk]:
+    """Query per-UID quota on `path` via quotactl_fd(2); return None on error."""
+    fn = syscall_fn or _default_quotactl_fd_syscall
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        dq = IfDqblk()
+        rc = fn(fd, QCMD_GET_USRQUOTA, uid, ctypes.byref(dq))
+        if rc != 0:
+            return None
+        return dq
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def parse_dqblk(
+    path: str,
+    dq: IfDqblk,
+    statvfs_result: Optional[os.statvfs_result] = None,
+) -> QuotaSample:
+    """Convert a kernel if_dqblk (plus optional statvfs fallback for unset limits) to QuotaSample."""
+    used_bytes = int(dq.dqb_curspace)
+    limit_bytes = int(dq.dqb_bhardlimit) * QIF_DQBLKSIZE
+    if limit_bytes <= 0 and dq.dqb_bsoftlimit > 0:
+        limit_bytes = int(dq.dqb_bsoftlimit) * QIF_DQBLKSIZE
+    if limit_bytes <= 0 and statvfs_result is not None:
+        limit_bytes = int(statvfs_result.f_blocks) * int(statvfs_result.f_frsize)
+
+    inodes_used = int(dq.dqb_curinodes)
+    inodes_limit = int(dq.dqb_ihardlimit)
+    if inodes_limit <= 0 and dq.dqb_isoftlimit > 0:
+        inodes_limit = int(dq.dqb_isoftlimit)
+    if inodes_limit <= 0 and statvfs_result is not None:
+        inodes_limit = int(statvfs_result.f_files)
+
+    return QuotaSample(
+        path=path,
+        used_bytes=used_bytes,
+        limit_bytes=limit_bytes,
+        inodes_used=inodes_used,
+        inodes_limit=inodes_limit,
+        source="quotactl_fd",
+    )
+
+
+def sample_from_statvfs(path: str, st: os.statvfs_result) -> QuotaSample:
+    """Build a QuotaSample from os.statvfs when usrquota is unavailable."""
+    frsize = int(st.f_frsize or st.f_bsize)
+    limit_bytes = int(st.f_blocks) * frsize
+    used_bytes = max(0, int(st.f_blocks) - int(st.f_bfree)) * frsize
+    inodes_limit = int(st.f_files)
+    inodes_used = max(0, int(st.f_files) - int(st.f_ffree))
+    return QuotaSample(
+        path=path,
+        used_bytes=used_bytes,
+        limit_bytes=limit_bytes,
+        inodes_used=inodes_used,
+        inodes_limit=inodes_limit,
+        source="statvfs",
+    )
+
+
+def query_mount_quota(
+    path: str,
+    uid: int,
+    *,
+    syscall_fn: Optional[Callable[[int, int, int, ctypes.c_void_p], int]] = None,
+    statvfs_fn: Callable[[str], os.statvfs_result] = os.statvfs,
+) -> QuotaSample:
+    """Query quota for `path` via quotactl_fd, falling back to statvfs."""
+    st = statvfs_fn(path)
+    dq = query_quotactl_fd(path, uid, syscall_fn=syscall_fn)
+    if dq is not None and (
+        dq.dqb_bhardlimit > 0
+        or dq.dqb_bsoftlimit > 0
+        or dq.dqb_ihardlimit > 0
+        or dq.dqb_isoftlimit > 0
+    ):
+        return parse_dqblk(path, dq, st)
+    return sample_from_statvfs(path, st)
+
+
+def next_state(prev_state: str, bytes_pct: float, inodes_pct: float) -> str:
+    """Compute next alert state with hysteresis (WARN>=70%, CRIT>=85%, clear<60%)."""
+    if prev_state not in STATE_RANK:
+        prev_state = "OK"
+    pct = max(bytes_pct, inodes_pct)
+    if pct >= CRIT_PCT:
+        return "CRIT"
+    if prev_state == "CRIT":
+        if pct < CLEAR_PCT:
+            return "OK"
+        if pct < CRIT_DOWNGRADE_PCT:
+            return "WARN"
+        return "CRIT"
+    if prev_state == "WARN":
+        if pct < CLEAR_PCT:
+            return "OK"
+        return "WARN"
+    if pct >= WARN_PCT:
+        return "WARN"
+    return "OK"
+
+
+def _entry_allocated_bytes(st: os.stat_result) -> int:
+    blocks = getattr(st, "st_blocks", 0)
+    if blocks > 0:
+        return int(blocks) * 512
+    return int(st.st_size)
+
+
+def dir_usage_bytes(
+    root: str,
+    *,
+    max_seconds: float = 5.0,
+    max_entries: int = 250_000,
+    deadline: Optional[float] = None,
+) -> Tuple[int, bool]:
+    """Fast, bounded, same-filesystem disk usage walk without following symlinks."""
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return 0, False
+
+    if not os.path.isdir(root) or os.path.islink(root):
+        return _entry_allocated_bytes(root_st), False
+
+    root_dev = root_st.st_dev
+    if deadline is None:
+        deadline = time.monotonic() + max_seconds
+    total = 0
+    entries = 0
+    truncated = False
+    seen_inodes: set = set()
+    stack: List[str] = [root]
+
+    while stack:
+        current = stack.pop()
+        try:
+            it = os.scandir(current)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                entries += 1
+                if entries > max_entries:
+                    truncated = True
+                    return total, truncated
+                if (entries & 255) == 0 and time.monotonic() >= deadline:
+                    truncated = True
+                    return total, truncated
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_dev != root_dev:
+                    continue
+                if st.st_nlink > 1 and not entry.is_dir(follow_symlinks=False):
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_symlink():
+                    total += int(getattr(st, "st_blocks", 0)) * 512
+                else:
+                    total += _entry_allocated_bytes(st)
+
+    return total, truncated
+
+
+def count_open_fds_under(
+    target_root: str,
+    uid: int,
+    *,
+    proc_root: str = "/proc",
+) -> Dict[str, int]:
+    """Count open FDs held by `uid`'s processes referencing top-level entries under `target_root`."""
+    prefix = os.path.normpath(target_root).rstrip("/") + "/"
+    counts: Dict[str, int] = {}
+    try:
+        proc_entries = os.scandir(proc_root)
+    except OSError:
+        return counts
+
+    with proc_entries:
+        for entry in proc_entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                pst = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if pst.st_uid != uid:
+                continue
+            fd_dir = os.path.join(entry.path, "fd")
+            try:
+                fd_iter = os.scandir(fd_dir)
+            except OSError:
+                continue
+            with fd_iter:
+                for fd_entry in fd_iter:
+                    try:
+                        target = os.readlink(fd_entry.path)
+                    except OSError:
+                        continue
+                    if target.endswith(" (deleted)"):
+                        target = target[: -len(" (deleted)")]
+                    if target.startswith(prefix):
+                        rel = target[len(prefix) :]
+                        top = rel.split("/", 1)[0]
+                        if top:
+                            counts[top] = counts.get(top, 0) + 1
+    return counts
+
+
+def top_entries_report(
+    target_root: str,
+    uid: int,
+    *,
+    limit: int = 10,
+    max_seconds: float = 5.0,
+    proc_root: str = "/proc",
+) -> List[Dict[str, object]]:
+    """Return top `limit` entries under `target_root` sorted by bytes with open-FD counts."""
+    fd_counts = count_open_fds_under(target_root, uid, proc_root=proc_root)
+    deadline = time.monotonic() + max_seconds
+    results: List[Dict[str, object]] = []
+    try:
+        it = os.scandir(target_root)
+    except OSError:
+        return results
+
+    with it:
+        for entry in it:
+            if time.monotonic() >= deadline:
+                break
+            size_bytes, truncated = dir_usage_bytes(
+                entry.path,
+                max_seconds=max_seconds,
+                deadline=deadline,
+            )
+            results.append(
+                {
+                    "name": entry.name,
+                    "path": entry.path,
+                    "bytes": size_bytes,
+                    "open_fds": fd_counts.get(entry.name, 0),
+                    "truncated": truncated,
+                }
+            )
+
+    results.sort(key=lambda item: int(item["bytes"]), reverse=True)
+    return results[:limit]
+
+
+def format_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024.0 or unit == "TiB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.2f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def atomic_write_text(path: str, content: str, mode: int = 0o644) -> None:
+    """Atomically write UTF-8 text to `path` via temp file + fsync + os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{base}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def render_prometheus(
+    tmp_sample: QuotaSample,
+    var_tmp_bytes: int,
+    *,
+    shm_sample: Optional[QuotaSample] = None,
+    state: str = "OK",
+) -> str:
+    """Render Prometheus textfile exposition metrics (0.0.4)."""
+    lines = [
+        "# HELP fujiwara_tmp_usrquota_used_bytes Current /tmp bytes used by the watched UID.",
+        "# TYPE fujiwara_tmp_usrquota_used_bytes gauge",
+        f"fujiwara_tmp_usrquota_used_bytes {tmp_sample.used_bytes}",
+        "# HELP fujiwara_tmp_usrquota_limit_bytes Hard /tmp usrquota byte limit for the watched UID.",
+        "# TYPE fujiwara_tmp_usrquota_limit_bytes gauge",
+        f"fujiwara_tmp_usrquota_limit_bytes {tmp_sample.limit_bytes}",
+        "# HELP fujiwara_tmp_usrquota_inodes_used Current /tmp inodes used by the watched UID.",
+        "# TYPE fujiwara_tmp_usrquota_inodes_used gauge",
+        f"fujiwara_tmp_usrquota_inodes_used {tmp_sample.inodes_used}",
+        "# HELP fujiwara_tmp_usrquota_inodes_limit Hard /tmp inode limit for the watched UID.",
+        "# TYPE fujiwara_tmp_usrquota_inodes_limit gauge",
+        f"fujiwara_tmp_usrquota_inodes_limit {tmp_sample.inodes_limit}",
+        "# HELP fujiwara_var_tmp_used_bytes Estimated bytes used under /var/tmp.",
+        "# TYPE fujiwara_var_tmp_used_bytes gauge",
+        f"fujiwara_var_tmp_used_bytes {var_tmp_bytes}",
+        "# HELP fujiwara_tmp_usrquota_state Alert state for /tmp usrquota (0=OK, 1=WARN, 2=CRIT).",
+        "# TYPE fujiwara_tmp_usrquota_state gauge",
+        f"fujiwara_tmp_usrquota_state {STATE_RANK.get(state, 0)}",
+        "# HELP fujiwara_tmp_usrquota_source_quotactl 1 if /tmp quota was read via quotactl_fd, 0 if statvfs fallback.",
+        "# TYPE fujiwara_tmp_usrquota_source_quotactl gauge",
+        f"fujiwara_tmp_usrquota_source_quotactl {1 if tmp_sample.source == 'quotactl_fd' else 0}",
+    ]
+    if shm_sample is not None:
+        lines.extend(
+            [
+                "# HELP fujiwara_dev_shm_usrquota_used_bytes Current /dev/shm bytes used by the watched UID.",
+                "# TYPE fujiwara_dev_shm_usrquota_used_bytes gauge",
+                f"fujiwara_dev_shm_usrquota_used_bytes {shm_sample.used_bytes}",
+                "# HELP fujiwara_dev_shm_usrquota_limit_bytes Hard /dev/shm usrquota byte limit for the watched UID.",
+                "# TYPE fujiwara_dev_shm_usrquota_limit_bytes gauge",
+                f"fujiwara_dev_shm_usrquota_limit_bytes {shm_sample.limit_bytes}",
+                "# HELP fujiwara_dev_shm_usrquota_inodes_used Current /dev/shm inodes used by the watched UID.",
+                "# TYPE fujiwara_dev_shm_usrquota_inodes_used gauge",
+                f"fujiwara_dev_shm_usrquota_inodes_used {shm_sample.inodes_used}",
+                "# HELP fujiwara_dev_shm_usrquota_inodes_limit Hard /dev/shm inode limit for the watched UID.",
+                "# TYPE fujiwara_dev_shm_usrquota_inodes_limit gauge",
+                f"fujiwara_dev_shm_usrquota_inodes_limit {shm_sample.inodes_limit}",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def load_state(path: str) -> Dict[str, object]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def emit_transition_log(
+    sample: QuotaSample,
+    prev: str,
+    curr: str,
+    var_tmp_bytes: int,
+    top_entries: Sequence[Dict[str, object]],
+    *,
+    stream=None,
+    use_syslog_prefix: Optional[bool] = None,
+) -> None:
+    """Emit a journald-friendly transition message (with syslog level prefix under systemd)."""
+    out = stream if stream is not None else sys.stderr
+    if use_syslog_prefix is None:
+        use_syslog_prefix = bool(os.environ.get("JOURNAL_STREAM"))
+    prefix = STATE_SYSLOG_PREFIX.get(curr, "<5>") if use_syslog_prefix else f"[{curr}] "
+    header = (
+        f"{prefix}mount={sample.path} transition={prev}->{curr} "
+        f"bytes={format_bytes(sample.used_bytes)}/{format_bytes(sample.limit_bytes)} "
+        f"({sample.bytes_pct:.1f}%) "
+        f"inodes={sample.inodes_used}/{sample.inodes_limit} "
+        f"({sample.inodes_pct:.1f}%) "
+        f"var_tmp={format_bytes(var_tmp_bytes)} "
+        f"source={sample.source}"
+    )
+    out.write(header + "\n")
+    if top_entries:
+        parts = []
+        for item in top_entries:
+            suffix = "+" if item.get("truncated") else ""
+            parts.append(
+                f"{item['path']}={format_bytes(int(item['bytes']))}{suffix}(open_fds={item['open_fds']})"
+            )
+        out.write(f"{prefix}top_entries({sample.path}): " + ", ".join(parts) + "\n")
+    out.flush()
+
+
+def run_once(
+    *,
+    runtime_dir: str,
+    tmp_path: str = "/tmp",
+    shm_path: Optional[str] = "/dev/shm",
+    var_tmp_path: str = "/var/tmp",
+    uid: Optional[int] = None,
+    proc_root: str = "/proc",
+    dry_run: bool = False,
+    print_prom: bool = False,
+    syscall_fn: Optional[Callable[[int, int, int, ctypes.c_void_p], int]] = None,
+    statvfs_fn: Callable[[str], os.statvfs_result] = os.statvfs,
+    log_stream=None,
+    use_syslog_prefix: Optional[bool] = None,
+) -> Dict[str, object]:
+    """Execute one monitoring pass and return the updated state payload."""
+    target_uid = os.getuid() if uid is None else uid
+    state_file = os.path.join(runtime_dir, "tmp-quota-watch.json")
+    prom_file = os.path.join(runtime_dir, "metrics", "tmp-quota.prom")
+
+    prev_data = load_state(state_file)
+    prev_states = prev_data.get("states")
+    if not isinstance(prev_states, dict):
+        prev_states = {}
+
+    tmp_sample = query_mount_quota(
+        tmp_path, target_uid, syscall_fn=syscall_fn, statvfs_fn=statvfs_fn
+    )
+    shm_sample: Optional[QuotaSample] = None
+    if shm_path and os.path.isdir(shm_path):
+        try:
+            shm_sample = query_mount_quota(
+                shm_path, target_uid, syscall_fn=syscall_fn, statvfs_fn=statvfs_fn
+            )
+        except OSError:
+            shm_sample = None
+
+    var_tmp_bytes, var_tmp_truncated = dir_usage_bytes(var_tmp_path, max_seconds=5.0)
+
+    new_states: Dict[str, str] = {}
+    transitions: List[Tuple[QuotaSample, str, str]] = []
+    for sample in [s for s in (tmp_sample, shm_sample) if s is not None]:
+        prev = str(prev_states.get(sample.path, "OK"))
+        curr = next_state(prev, sample.bytes_pct, sample.inodes_pct)
+        new_states[sample.path] = curr
+        if curr != prev:
+            transitions.append((sample, prev, curr))
+
+    for sample, prev, curr in transitions:
+        top_entries: List[Dict[str, object]] = []
+        if curr in ("WARN", "CRIT") or sample.path == tmp_path:
+            top_entries = top_entries_report(
+                sample.path, target_uid, limit=10, max_seconds=5.0, proc_root=proc_root
+            )
+        emit_transition_log(
+            sample,
+            prev,
+            curr,
+            var_tmp_bytes,
+            top_entries,
+            stream=log_stream,
+            use_syslog_prefix=use_syslog_prefix,
+        )
+
+    tmp_state = new_states.get(tmp_path, "OK")
+    prom_text = render_prometheus(
+        tmp_sample,
+        var_tmp_bytes,
+        shm_sample=shm_sample,
+        state=tmp_state,
+    )
+
+    state_payload: Dict[str, object] = {
+        "timestamp": int(time.time()),
+        "uid": target_uid,
+        "states": new_states,
+        "tmp": {
+            "path": tmp_sample.path,
+            "used_bytes": tmp_sample.used_bytes,
+            "limit_bytes": tmp_sample.limit_bytes,
+            "bytes_pct": round(tmp_sample.bytes_pct, 2),
+            "inodes_used": tmp_sample.inodes_used,
+            "inodes_limit": tmp_sample.inodes_limit,
+            "inodes_pct": round(tmp_sample.inodes_pct, 2),
+            "source": tmp_sample.source,
+            "state": tmp_state,
+        },
+        "var_tmp": {
+            "path": var_tmp_path,
+            "used_bytes": var_tmp_bytes,
+            "truncated": var_tmp_truncated,
+        },
+    }
+    if shm_sample is not None:
+        state_payload["dev_shm"] = {
+            "path": shm_sample.path,
+            "used_bytes": shm_sample.used_bytes,
+            "limit_bytes": shm_sample.limit_bytes,
+            "bytes_pct": round(shm_sample.bytes_pct, 2),
+            "inodes_used": shm_sample.inodes_used,
+            "inodes_limit": shm_sample.inodes_limit,
+            "inodes_pct": round(shm_sample.inodes_pct, 2),
+            "source": shm_sample.source,
+            "state": new_states.get(shm_sample.path, "OK"),
+        }
+
+    if not dry_run:
+        atomic_write_text(prom_file, prom_text, mode=0o644)
+        atomic_write_text(
+            state_file, json.dumps(state_payload, indent=2, sort_keys=True) + "\n", mode=0o600
+        )
+
+    if print_prom:
+        sys.stdout.write(prom_text)
+    elif dry_run:
+        sys.stdout.write(json.dumps(state_payload, indent=2, sort_keys=True) + "\n")
+
+    return state_payload
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only /tmp usrquota and /var/tmp monitor (zero LLM tokens, zero deletes)."
+    )
+    parser.add_argument(
+        "--runtime-dir",
+        default=os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
+        help="Runtime directory for state JSON and metrics/tmp-quota.prom",
+    )
+    parser.add_argument("--tmp-path", default="/tmp", help="Path to /tmp mount")
+    parser.add_argument("--shm-path", default="/dev/shm", help="Path to /dev/shm mount (empty to skip)")
+    parser.add_argument("--var-tmp-path", default="/var/tmp", help="Path to /var/tmp directory")
+    parser.add_argument("--print-prom", action="store_true", help="Print rendered Prometheus metrics to stdout")
+    parser.add_argument("--dry-run", action="store_true", help="Query and print JSON without writing files")
+    args = parser.parse_args(argv)
+
+    run_once(
+        runtime_dir=args.runtime_dir,
+        tmp_path=args.tmp_path,
+        shm_path=args.shm_path or None,
+        var_tmp_path=args.var_tmp_path,
+        dry_run=args.dry_run,
+        print_prom=args.print_prom,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

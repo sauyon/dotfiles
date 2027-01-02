@@ -539,6 +539,18 @@ let
     ldflags = [ "-X github.com/FogDong/kcs/cmd.version=${version}" ];
   };
 
+  # Read-only /tmp usrquota + /var/tmp monitor for fujiwara (zero LLM tokens,
+  # zero auto-deletes, state-transition journald alerts, atomic Prometheus
+  # textfile output). Only referenced under the fujiwara gate below.
+  tmp-quota-watch = pkgs.writers.writePython3Bin "tmp-quota-watch" {
+    flakeIgnore = [
+      "E203"
+      "E265"
+      "E501"
+      "W503"
+    ];
+  } (builtins.readFile ./home/scripts/tmp-quota-watch);
+
   # denoland's security firewall for agents. Not in nixpkgs and its `make` build
   # pulls Go/Node/Swift, so fetch the prebuilt linux-amd64 binary (sha from the
   # release SHA256SUMS). Only referenced under the fujiwara gate, never forced
@@ -2798,6 +2810,10 @@ in
     )
   );
 
+  home.activation.ensureGoTmpDir = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+    $DRY_RUN_CMD ${pkgs.coreutils}/bin/mkdir -p -m 0700 -- ${lib.escapeShellArg "${config.xdg.cacheHome}/go-tmp"}
+  '';
+
   xdg.userDirs.setSessionVariables = true;
 
   # getEnv is "" under pure eval, so these always take the fallback; hosts whose
@@ -3492,6 +3508,37 @@ in
     };
   };
 
+  # Read-only /tmp usrquota + /var/tmp monitor on fujiwara. Queries UID 1000's
+  # kernel usrquota via quotactl_fd (statvfs fallback), logs only on hysteresis
+  # state transitions (WARN>=70%, CRIT>=85%, clear<60%), and writes Prometheus
+  # textfile metrics to $XDG_RUNTIME_DIR/metrics/tmp-quota.prom.
+  systemd.user.services.tmp-quota-watch = lib.mkIf (hostname == "fujiwara") {
+    Unit = {
+      Description = "Monitor /tmp usrquota and /var/tmp usage on fujiwara";
+    };
+    Service = {
+      Type = "oneshot";
+      ExecStart = "${tmp-quota-watch}/bin/tmp-quota-watch";
+      SyslogIdentifier = "tmp-quota-watch";
+      SyslogLevelPrefix = true;
+      Nice = 19;
+      IOSchedulingClass = "idle";
+      TimeoutStartSec = "30s";
+    };
+  };
+
+  systemd.user.timers.tmp-quota-watch = lib.mkIf (hostname == "fujiwara") {
+    Unit = {
+      Description = "Run tmp-quota-watch every 15 minutes";
+    };
+    Timer = {
+      OnBootSec = "5min";
+      OnUnitActiveSec = "15min";
+      Unit = "tmp-quota-watch.service";
+    };
+    Install.WantedBy = [ "timers.target" ];
+  };
+
   home.packages = [
     # Unpinned: the fork's focus-steal fixes are not in v0.9.1, but upstream
     # #1621 closed COMPLETED and the pin no longer builds under zig 0.16.
@@ -3753,6 +3800,8 @@ in
     clawpatrol
     pkgs.github-copilot-cli
     onshape-mcp-pkg
+    pkgs.quota
+    tmp-quota-watch
   ] ++ lib.optionals (hostname == "shiori") [
     # `framework_tool`, Framework's own utility for talking to the embedded
     # controller. It is the only way to read EC state (fan duty, per-cell battery

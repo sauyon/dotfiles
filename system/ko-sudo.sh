@@ -218,25 +218,29 @@ ko_sudo_install_sudoers() {
   done
 
   # Swap: back up, move drop-ins first, the main file last.
-  local bak
-  bak=$(mktemp -d "$R/etc/.sudoers-ko-bak.XXXXXX")
-  cp -a "$R/etc/sudoers" "$bak/sudoers" 2>/dev/null || true
-  for name in $KO_SUDO_MANAGED_D; do
-    cp -a "$R/etc/sudoers.d/$name" "$bak/$name" 2>/dev/null || true
-    mv -f "$R/etc/sudoers.d/.$name.ko-new" "$R/etc/sudoers.d/$name"
-  done
-  mv -f "$R/etc/.sudoers.ko-new" "$R/etc/sudoers"
-
-  if ! ${VISUDO-visudo} -cqf "$R/etc/sudoers" >/dev/null; then
-    echo "ko-sudo: installed tree fails visudo -c; restoring the previous files" >&2
-    [ -e "$bak/sudoers" ] && cp -a "$bak/sudoers" "$R/etc/sudoers"
+  # Run inside a subshell so an isolated EXIT/signal trap cleans up $bak even
+  # on early abort or SIGINT without touching the caller's EXIT trap.
+  (
+    bak=$(mktemp -d "$R/etc/.sudoers-ko-bak.XXXXXX") || exit 1
+    trap 'rm -rf -- "$bak"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -a "$R/etc/sudoers" "$bak/sudoers" 2>/dev/null || true
     for name in $KO_SUDO_MANAGED_D; do
-      if [ -e "$bak/$name" ]; then cp -a "$bak/$name" "$R/etc/sudoers.d/$name"; else rm -f "$R/etc/sudoers.d/$name"; fi
+      cp -a "$R/etc/sudoers.d/$name" "$bak/$name" 2>/dev/null || true
+      mv -f "$R/etc/sudoers.d/.$name.ko-new" "$R/etc/sudoers.d/$name"
     done
-    rm -rf "$bak"
-    return 1
-  fi
-  rm -rf "$bak"
+    mv -f "$R/etc/.sudoers.ko-new" "$R/etc/sudoers"
+
+    if ! ${VISUDO-visudo} -cqf "$R/etc/sudoers" >/dev/null; then
+      echo "ko-sudo: installed tree fails visudo -c; restoring the previous files" >&2
+      [ -e "$bak/sudoers" ] && cp -a "$bak/sudoers" "$R/etc/sudoers"
+      for name in $KO_SUDO_MANAGED_D; do
+        if [ -e "$bak/$name" ]; then cp -a "$bak/$name" "$R/etc/sudoers.d/$name"; else rm -f "$R/etc/sudoers.d/$name"; fi
+      done
+      exit 1
+    fi
+  ) || return 1
 }
 
 # ko_sudo_audit_host <user>: the standing deploy check. Fails if sudo would
@@ -347,22 +351,29 @@ ko_sudo_ensure_request_secret() {
 # root-owned temp file and print its path, only if its sha256 equals
 # <srcdir>/ko-sudo-approve.sha256 (from the root-fetched snapshot).
 ko_sudo_pinned_copy() {
-  local src=$1 bin=$2 want got tmp
+  local src=$1 bin=$2 want
   want=$(tr -d ' \n' < "$src/ko-sudo-approve.sha256" 2>/dev/null)
   case $want in
     [0-9a-f]*) [ ${#want} = 64 ] || { echo "ko-sudo: bad pin in $src/ko-sudo-approve.sha256" >&2; return 1; } ;;
     *) echo "ko-sudo: no pin in $src/ko-sudo-approve.sha256" >&2; return 1 ;;
   esac
-  tmp=$(mktemp "${TMPDIR:-/tmp}/ko-sudo-approve.XXXXXX") || return 1
-  cp -- "$bin" "$tmp" || { rm -f -- "$tmp"; return 1; }
-  got=$(sha256sum < "$tmp" | cut -d' ' -f1)
-  if [ "$got" != "$want" ]; then
-    echo "ko-sudo: helper binary sha256 $got does not match the pin $want; refusing it." >&2
-    rm -f -- "$tmp"
-    return 1
-  fi
-  chmod 0755 "$tmp"
-  printf '%s\n' "$tmp"
+  (
+    tmp=$(mktemp "${TMPDIR:-/tmp}/ko-sudo-approve.XXXXXX") || exit 1
+    keep=0
+    cleanup_pinned() { [ "$keep" = 1 ] || rm -f -- "$tmp"; }
+    trap cleanup_pinned EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cp -- "$bin" "$tmp" || exit 1
+    got=$(sha256sum < "$tmp" | cut -d' ' -f1)
+    if [ "$got" != "$want" ]; then
+      echo "ko-sudo: helper binary sha256 $got does not match the pin $want; refusing it." >&2
+      exit 1
+    fi
+    chmod 0755 "$tmp" || exit 1
+    keep=1
+    printf '%s\n' "$tmp"
+  )
 }
 
 # ko_sudo_selftest <srcdir>: one authenticated call to secguard with the
@@ -371,20 +382,24 @@ ko_sudo_pinned_copy() {
 # secret, which would make every sudo fail outright. ${CURL-curl} seam; the
 # secret goes in a header file, never on argv.
 ko_sudo_selftest() {
-  local src=$1 R url code hdr
+  local src=$1 R url
   R=$(_ko_root)
   url=$(sed -n 's/^ *"secguard_url": *"\([^"]*\)".*/\1/p' "$src/config.json")
-  hdr=$(mktemp) || return 1
-  ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$R/etc/ko-sudo/request-secret")" > "$hdr" )
-  code=$(${CURL-curl} -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$hdr" \
-    "$url/v1/auth/status/auth_000000000000000000000000" 2>/dev/null) || code=000
-  rm -f -- "$hdr"
-  case $code in
-    404) return 0 ;;
-    401) echo "ko-sudo: secguard rejects /etc/ko-sudo/request-secret (401): copy it to Railway first (runbook step 2)." >&2 ;;
-    *) echo "ko-sudo: secguard self-test failed (HTTP $code); not switching sudo while it cannot be reached." >&2 ;;
-  esac
-  return 1
+  (
+    hdr=$(mktemp) || exit 1
+    trap 'rm -f -- "$hdr"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$R/etc/ko-sudo/request-secret")" > "$hdr" ) || exit 1
+    code=$(${CURL-curl} -sS -o /dev/null -w '%{http_code}' --max-time 15 -H @"$hdr" \
+      "$url/v1/auth/status/auth_000000000000000000000000" 2>/dev/null) || code=000
+    case $code in
+      404) exit 0 ;;
+      401) echo "ko-sudo: secguard rejects /etc/ko-sudo/request-secret (401): copy it to Railway first (runbook step 2)." >&2 ;;
+      *) echo "ko-sudo: secguard self-test failed (HTTP $code); not switching sudo while it cannot be reached." >&2 ;;
+    esac
+    exit 1
+  )
 }
 
 # ko_sudo_install_lockdown <srcdir>: polkit rules (root-only admin, no

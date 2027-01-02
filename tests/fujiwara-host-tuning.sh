@@ -6,21 +6,27 @@
 #     125 GiB unified RAM + 62.5 GiB zram0 + 96 GiB AMDGPU GTT layout.
 #
 #   system/hosts/fujiwara/etc/tmpfiles.d/tmp.conf
-#     Preserves vendor 10d /tmp and 30d /var/tmp defaults, excludes long-lived
-#     daemon/agent/SSH/tmux/browser runtime paths, and restricts 1d cleanup
+#     Sets 2d /tmp and 7d /var/tmp aging (strictly above 1d global /tmp),
+#     excludes long-lived daemon/agent/SSH/tmux/browser runtime paths
+#     (including claude-* and copilot-*), and restricts accelerated cleanup
 #     strictly to exact literal dedicated cache/test directory paths via `e`
 #     (zero *, ?, or [] globs on any `e` line).
 #     Verified behaviorally with real `systemd-tmpfiles --root=... --clean`:
-#       - past 1d / before 10d: exact dedicated dirs are cleaned while
-#         similar/fnmatch-trap names (`nix-build-my notes.drv-0`,
-#         `cargo-install2notes`, `rustc1notes`, `rustcBackup`,
-#         `orca-gradle-home`, `go-build2-notes`, `review2-notes.backup`,
-#         `pytest-of-sauyon-notes`, arbitrary `tmp.*` mktemp dirs), PID/lock
-#         files, and fresh files inside dedicated dirs are preserved;
-#       - past the global /tmp age: unexcluded stale files are cleaned while
-#         all `x`-excluded dirs, a live listening Unix domain socket (verified
-#         via actual connect probe), and an active `flock`-held lock file
-#         (verified via exact `flock -n -E 42` contention exit code) survive.
+#       - past 1d / before 2d: exact 1d dedicated dirs (including /tmp/go-build)
+#         are cleaned while /var/tmp/go-build (3d), similar/fnmatch-trap names
+#         (`nix-build-my notes.drv-0`, `cargo-install2notes`, `rustc1notes`,
+#         `rustcBackup`, `orca-gradle-home`, `go-build2-notes`,
+#         `review2-notes.backup`, `pytest-of-sauyon-notes`, arbitrary `tmp.*`
+#         mktemp dirs), PID/lock files, and fresh files inside dedicated dirs
+#         are preserved;
+#       - past the global /tmp and /var/tmp ages: unexcluded stale files are
+#         cleaned while all `x`-excluded dirs (including claude-* and
+#         copilot-*), a live listening Unix domain socket (verified via actual
+#         connect probe), and an active `flock`-held lock file (verified via
+#         exact `flock -n -E 42` contention exit code) survive.
+#
+#   system/hosts/fujiwara/etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf
+#     Overrides systemd-tmpfiles-clean.timer OnUnitActiveSec= to 6h.
 #
 #   system/hosts/fujiwara/etc/tmpfiles.d/90-disable-zswap.conf
 #     Disables zswap at boot and deploy time so zswap does not double-compress
@@ -46,6 +52,7 @@ cd "$(dirname "$0")/.." || { echo "FAIL: could not cd to repo root" >&2; exit 1;
 
 SYSCTL=./system/hosts/fujiwara/etc/sysctl.d/90-vm-tuning.conf
 TMPFILES=./system/hosts/fujiwara/etc/tmpfiles.d/tmp.conf
+TIMER_DROPIN=./system/hosts/fujiwara/etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf
 ZSWAP_TMPFILES=./system/hosts/fujiwara/etc/tmpfiles.d/90-disable-zswap.conf
 ZSWAP_CMDLINE=./system/hosts/fujiwara/etc/cmdline.d/zswap.conf
 DEPLOY=./system/deploy
@@ -92,7 +99,7 @@ PY
 }
 
 # ── 1. Drop-in presence and host-scoping layout ──────────────────────────────
-for f in "$SYSCTL" "$TMPFILES" "$ZSWAP_TMPFILES" "$ZSWAP_CMDLINE"; do
+for f in "$SYSCTL" "$TMPFILES" "$TIMER_DROPIN" "$ZSWAP_TMPFILES" "$ZSWAP_CMDLINE"; do
   if [ -r "$f" ]; then
     report "drop-in exists: $f" ok
   else
@@ -104,6 +111,7 @@ shared_leaks=""
 for rel in \
   system/etc/sysctl.d/90-vm-tuning.conf \
   system/etc/tmpfiles.d/tmp.conf \
+  system/etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf \
   system/etc/tmpfiles.d/90-disable-zswap.conf \
   system/etc/cmdline.d/zswap.conf; do
   [ -e "$rel" ] && shared_leaks="${shared_leaks:+$shared_leaks, }$rel"
@@ -167,12 +175,24 @@ else
   report "cmdline.d/zswap.conf sets zswap.enabled=0" no "missing zswap.enabled=0 in $ZSWAP_CMDLINE"
 fi
 
-# ── 3. tmpfiles.d/tmp.conf safe defaults & exact literal e rules ─────────────
-if grep -Eq '^q[[:space:]]+/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+10d$' "$TMPFILES" \
-  && grep -Eq '^q[[:space:]]+/var/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+30d$' "$TMPFILES"; then
-  report "tmp.conf preserves vendor 10d /tmp and 30d /var/tmp defaults" ok
+if awk '
+  /^[[:space:]]*\[Timer\][[:space:]]*$/ { in_timer = 1; next }
+  /^[[:space:]]*\[/ { in_timer = 0 }
+  in_timer && /^OnUnitActiveSec=$/ { cleared = 1; next }
+  in_timer && cleared && /^OnUnitActiveSec=6h$/ { ok = 1 }
+  END { exit !ok }
+' "$TIMER_DROPIN"; then
+  report "systemd-tmpfiles-clean.timer.d/10-fujiwara.conf resets and sets OnUnitActiveSec=6h" ok
 else
-  report "tmp.conf preserves vendor 10d /tmp and 30d /var/tmp defaults" no "unexpected global q rules in $TMPFILES"
+  report "systemd-tmpfiles-clean.timer.d/10-fujiwara.conf resets and sets OnUnitActiveSec=6h" no "unexpected content in $TIMER_DROPIN"
+fi
+
+# ── 3. tmpfiles.d/tmp.conf safe defaults & exact literal e rules ─────────────
+if grep -Eq '^q[[:space:]]+/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+2d$' "$TMPFILES" \
+  && grep -Eq '^q[[:space:]]+/var/tmp[[:space:]]+1777[[:space:]]+root[[:space:]]+root[[:space:]]+7d$' "$TMPFILES"; then
+  report "tmp.conf sets 2d /tmp and 7d /var/tmp global aging" ok
+else
+  report "tmp.conf sets 2d /tmp and 7d /var/tmp global aging" no "unexpected global q rules in $TMPFILES"
 fi
 
 if grep -Eq '^q[[:space:]]+/tmp[[:space:]]+.*[[:space:]]1d$' "$TMPFILES"; then
@@ -187,10 +207,10 @@ else
   report "tmp.conf avoids unconditional --remove r/R rules on /tmp" ok
 fi
 
-if grep -Eq '^[[:space:]]*e[[:space:]].*[\*\?\[]' "$TMPFILES"; then
-  report "tmp.conf has zero glob characters (*, ?, [) on any e line" no "found glob character on e line in $TMPFILES"
+if grep -Eq '^[[:space:]]*e[[:space:]].*[\*\?\[\]]' "$TMPFILES"; then
+  report "tmp.conf has zero glob characters (*, ?, [, ]) on any e line" no "found glob character on e line in $TMPFILES"
 else
-  report "tmp.conf has zero glob characters (*, ?, [) on any e line" ok
+  report "tmp.conf has zero glob characters (*, ?, [, ]) on any e line" ok
 fi
 
 missing_excl=""
@@ -201,26 +221,30 @@ for excl in \
   "x /tmp/.orca-*" \
   "x /tmp/oacp-*" \
   "x /tmp/codex-*" \
+  "x /tmp/claude-*" \
+  "x /tmp/copilot-*" \
   "x /tmp/scoped_dir*"; do
   grep -Fqx "$excl" "$TMPFILES" || missing_excl="${missing_excl:+$missing_excl, }$excl"
 done
 if [ -z "$missing_excl" ]; then
-  report "tmp.conf excludes long-lived daemon/agent/session dirs" ok
+  report "tmp.conf excludes long-lived daemon/agent/session dirs (including claude-* and copilot-*)" ok
 else
-  report "tmp.conf excludes long-lived daemon/agent/session dirs" no "missing: $missing_excl"
+  report "tmp.conf excludes long-lived daemon/agent/session dirs (including claude-* and copilot-*)" no "missing: $missing_excl"
 fi
 
 missing_rules=""
 for rule in \
   "e /tmp/konmori-gradle-home - - - 1d" \
   "e /tmp/robolectric-nativeruntime-assets - - - 1d" \
-  "e /tmp/pytest-of-sauyon - - - 1d"; do
+  "e /tmp/pytest-of-sauyon - - - 1d" \
+  "e /tmp/go-build - - - 1d" \
+  "e /var/tmp/go-build - - - 3d"; do
   grep -Fqx "$rule" "$TMPFILES" || missing_rules="${missing_rules:+$missing_rules, }$rule"
 done
 if [ -z "$missing_rules" ]; then
-  report "tmp.conf scopes 1d cleanup strictly to exact literal dedicated paths" ok
+  report "tmp.conf scopes accelerated cleanup strictly to exact literal dedicated paths" ok
 else
-  report "tmp.conf scopes 1d cleanup strictly to exact literal dedicated paths" no "missing: $missing_rules"
+  report "tmp.conf scopes accelerated cleanup strictly to exact literal dedicated paths" no "missing: $missing_rules"
 fi
 
 # ── 4. Behavioral isolated aged-file tests with real systemd-tmpfiles ────────
@@ -239,16 +263,18 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     report "unmodified tmp.conf emits no duplicate-line warnings" ok
   fi
 
-  # 4b. Past-1d / before-10d behavioral test: scale ONLY duration tokens
-  # (1d -> 1s, 10d -> 10m, 30d -> 30m) so real atime/btime/ctime/mtime aging
-  # proves exact dedicated dirs are cleaned while fnmatch-trap names,
-  # overlapping-exclusion dirs, arbitrary mktemp dirs, PID/lock files, and
-  # fresh files inside dedicated dirs all survive.
+  # 4b. Past-1d / before-2d behavioral test: scale ONLY duration tokens
+  # (1d -> 1s, 2d -> 2m, 3d -> 3m, 7d -> 7m) so real atime/btime/ctime/mtime
+  # aging proves exact 1d dedicated dirs (including /tmp/go-build) are cleaned
+  # while /var/tmp/go-build (3d), fnmatch-trap names, overlapping-exclusion
+  # dirs, arbitrary mktemp dirs, PID/lock files, and fresh files inside
+  # dedicated dirs all survive.
   scaled_1d_conf="$tmp_dir/tmp-scaled-1d.conf"
   sed -E \
     -e 's/([[:space:]])1d$/\11s/' \
-    -e 's/([[:space:]])10d$/\110m/' \
-    -e 's/([[:space:]])30d$/\130m/' \
+    -e 's/([[:space:]])2d$/\12m/' \
+    -e 's/([[:space:]])3d$/\13m/' \
+    -e 's/([[:space:]])7d$/\17m/' \
     "$TMPFILES" > "$scaled_1d_conf" || die "failed to write $scaled_1d_conf"
 
   age_root="$tmp_dir/age-root"
@@ -256,6 +282,7 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     "$age_root/tmp/konmori-gradle-home/caches" \
     "$age_root/tmp/robolectric-nativeruntime-assets/icu" \
     "$age_root/tmp/pytest-of-sauyon/pytest-0" \
+    "$age_root/tmp/go-build/00" \
     "$age_root/tmp/nix-build-my notes.drv-0" \
     "$age_root/tmp/cargo-install2notes" \
     "$age_root/tmp/rustc1notes" \
@@ -270,12 +297,14 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     "$age_root/tmp/tmp.AbCdEfGhIj/state" \
     "$age_root/tmp/tmp.123456" \
     "$age_root/tmp/app-runtime" \
-    "$age_root/var/tmp" || die "mkdir age_root fixtures failed"
+    "$age_root/var/tmp/go-build/00" || die "mkdir age_root fixtures failed"
 
   for f in \
     "$age_root/tmp/konmori-gradle-home/caches/dep.jar" \
     "$age_root/tmp/robolectric-nativeruntime-assets/icu/data.dat" \
     "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log" \
+    "$age_root/tmp/go-build/00/obj.a" \
+    "$age_root/var/tmp/go-build/00/keep.a" \
     "$age_root/tmp/nix-build-my notes.drv-0/keep.txt" \
     "$age_root/tmp/cargo-install2notes/keep.txt" \
     "$age_root/tmp/rustc1notes/keep.txt" \
@@ -296,13 +325,14 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
   done
 
   # 4c. Past-global-age behavioral test (set up before the single sleep so both
-  # subtests share one 2s aging window): scale 1d, 10d, and 30d all to 1s to
-  # prove exclusions (including overlapping-name orca-gradle-home), a real live
-  # listening Unix domain socket, and a real flock-held lock file survive even
-  # when the global /tmp sweep deletes aged unexcluded files.
+  # subtests share one 2s aging window): scale 1d, 2d, 3d, and 7d all to 1s to
+  # prove exclusions (including claude-*, copilot-*, and overlapping-name
+  # orca-gradle-home), a real live listening Unix domain socket, and a real
+  # flock-held lock file survive even when the global /tmp and /var/tmp sweeps
+  # delete aged unexcluded files.
   scaled_global_conf="$tmp_dir/tmp-scaled-global.conf"
   sed -E \
-    -e 's/([[:space:]])(1d|10d|30d)$/\11s/' \
+    -e 's/([[:space:]])(1d|2d|3d|7d)$/\11s/' \
     "$TMPFILES" > "$scaled_global_conf" || die "failed to write $scaled_global_conf"
 
   global_root="$tmp_dir/global-root"
@@ -313,10 +343,12 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     "$global_root/tmp/.orca-daemon-1000" \
     "$global_root/tmp/oacp-1000/run" \
     "$global_root/tmp/codex-daemon-1000" \
+    "$global_root/tmp/claude-1000" \
+    "$global_root/tmp/copilot-1000" \
     "$global_root/tmp/ssh-agent-1234" \
     "$global_root/tmp/tmux-1000" \
     "$global_root/tmp/scoped_dirAbC123" \
-    "$global_root/var/tmp" || die "mkdir global_root fixtures failed"
+    "$global_root/var/tmp/go-build" || die "mkdir global_root fixtures failed"
 
   for f in \
     "$global_root/tmp/stale-unexcluded.txt" \
@@ -326,9 +358,13 @@ if [ "$(uname -s)" = Linux ] && command -v systemd-tmpfiles >/dev/null 2>&1; the
     "$global_root/tmp/.orca-daemon-1000/meta" \
     "$global_root/tmp/oacp-1000/run/adb.log" \
     "$global_root/tmp/codex-daemon-1000/pid" \
+    "$global_root/tmp/claude-1000/session" \
+    "$global_root/tmp/copilot-1000/state" \
     "$global_root/tmp/ssh-agent-1234/info" \
     "$global_root/tmp/tmux-1000/default" \
-    "$global_root/tmp/scoped_dirAbC123/cache"; do
+    "$global_root/tmp/scoped_dirAbC123/cache" \
+    "$global_root/var/tmp/stale-var.txt" \
+    "$global_root/var/tmp/go-build/stale.a"; do
     printf 'fixture\n' > "$f" || die "failed to write fixture $f"
   done
 
@@ -406,26 +442,28 @@ PY
   printf 'fresh\n' > "$age_root/tmp/konmori-gradle-home/fresh.jar" || die "write fresh fixture failed"
 
   if clean_out=$(systemd-tmpfiles --root="$age_root" --clean "$scaled_1d_conf" 2>&1); then
-    report "1d-vs-10d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" ok
+    report "1d-vs-2d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" ok
   else
-    report "1d-vs-10d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$clean_out"
+    report "1d-vs-2d scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$clean_out"
   fi
 
   stale_remaining=""
   for p in \
     "$age_root/tmp/konmori-gradle-home/caches/dep.jar" \
     "$age_root/tmp/robolectric-nativeruntime-assets/icu/data.dat" \
-    "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log"; do
+    "$age_root/tmp/pytest-of-sauyon/pytest-0/case.log" \
+    "$age_root/tmp/go-build/00/obj.a"; do
     [ -e "$p" ] && stale_remaining="${stale_remaining:+$stale_remaining, }${p#"$age_root"}"
   done
   if [ -z "$stale_remaining" ]; then
-    report "aged exact literal dedicated dirs (konmori-gradle-home, robolectric, pytest-of-sauyon) are cleaned at 1d" ok
+    report "aged exact literal 1d dedicated dirs (konmori-gradle-home, robolectric, pytest-of-sauyon, /tmp/go-build) are cleaned at 1d" ok
   else
-    report "aged exact literal dedicated dirs (konmori-gradle-home, robolectric, pytest-of-sauyon) are cleaned at 1d" no "still present: $stale_remaining"
+    report "aged exact literal 1d dedicated dirs (konmori-gradle-home, robolectric, pytest-of-sauyon, /tmp/go-build) are cleaned at 1d" no "still present: $stale_remaining"
   fi
 
   missing_preserved=""
   for p in \
+    "$age_root/var/tmp/go-build/00/keep.a" \
     "$age_root/tmp/nix-build-my notes.drv-0/keep.txt" \
     "$age_root/tmp/cargo-install2notes/keep.txt" \
     "$age_root/tmp/rustc1notes/keep.txt" \
@@ -446,9 +484,9 @@ PY
     [ -e "$p" ] || missing_preserved="${missing_preserved:+$missing_preserved, }${p#"$age_root"}"
   done
   if [ -z "$missing_preserved" ]; then
-    report "aged fnmatch-trap dirs (nix-build-my notes.drv-0, cargo-install2notes, rustc1notes, rustcBackup), near-misses, mktemp, PID/lock, and fresh files survive 1d" ok
+    report "aged /var/tmp/go-build (3d), fnmatch-trap dirs, near-misses, mktemp, PID/lock, and fresh files survive 1d" ok
   else
-    report "aged fnmatch-trap dirs (nix-build-my notes.drv-0, cargo-install2notes, rustc1notes, rustcBackup), near-misses, mktemp, PID/lock, and fresh files survive 1d" no "unexpectedly removed: $missing_preserved"
+    report "aged /var/tmp/go-build (3d), fnmatch-trap dirs, near-misses, mktemp, PID/lock, and fresh files survive 1d" no "unexpectedly removed: $missing_preserved"
   fi
 
   if global_out=$(systemd-tmpfiles --root="$global_root" --clean "$scaled_global_conf" 2>&1); then
@@ -457,10 +495,13 @@ PY
     report "past-global-age scaled tmp.conf runs cleanly under systemd-tmpfiles --clean" no "$global_out"
   fi
 
-  if [ ! -e "$global_root/tmp/stale-unexcluded.txt" ] && [ ! -e "$global_root/tmp/konmori-gradle-home/caches/global.jar" ]; then
-    report "past global /tmp age: unexcluded stale file and aged dedicated cache are removed" ok
+  if [ ! -e "$global_root/tmp/stale-unexcluded.txt" ] \
+    && [ ! -e "$global_root/tmp/konmori-gradle-home/caches/global.jar" ] \
+    && [ ! -e "$global_root/var/tmp/stale-var.txt" ] \
+    && [ ! -e "$global_root/var/tmp/go-build/stale.a" ]; then
+    report "past global /tmp and /var/tmp ages: unexcluded stale files and aged dedicated caches are removed" ok
   else
-    report "past global /tmp age: unexcluded stale file and aged dedicated cache are removed" no "stale control files survived global clean"
+    report "past global /tmp and /var/tmp ages: unexcluded stale files and aged dedicated caches are removed" no "stale control files survived global clean"
   fi
 
   excl_missing=""
@@ -470,15 +511,17 @@ PY
     "$global_root/tmp/.orca-daemon-1000/meta" \
     "$global_root/tmp/oacp-1000/run/adb.log" \
     "$global_root/tmp/codex-daemon-1000/pid" \
+    "$global_root/tmp/claude-1000/session" \
+    "$global_root/tmp/copilot-1000/state" \
     "$global_root/tmp/ssh-agent-1234/info" \
     "$global_root/tmp/tmux-1000/default" \
     "$global_root/tmp/scoped_dirAbC123/cache"; do
     [ -e "$p" ] || excl_missing="${excl_missing:+$excl_missing, }${p#"$global_root"}"
   done
   if [ -z "$excl_missing" ]; then
-    report "past global /tmp age: all x-excluded dirs (including orca-gradle-home) are preserved" ok
+    report "past global /tmp age: all x-excluded dirs (including claude-*, copilot-*, orca-gradle-home) are preserved" ok
   else
-    report "past global /tmp age: all x-excluded dirs (including orca-gradle-home) are preserved" no "unexpectedly removed: $excl_missing"
+    report "past global /tmp age: all x-excluded dirs (including claude-*, copilot-*, orca-gradle-home) are preserved" no "unexpectedly removed: $excl_missing"
   fi
 
   if [ "$sock_ready" -eq 1 ] && [ -S "$live_sock" ] && probe_unix_socket "$live_sock" 2>/dev/null; then
@@ -575,9 +618,12 @@ expected_sudo=(
   "install -Dvm644 hosts/fujiwara/etc/sysctl.d/90-vm-tuning.conf /etc/sysctl.d/90-vm-tuning.conf"
   "rm -f /etc/sysctl.d/70-zram-swappiness.conf"
   "install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/tmp.conf /etc/tmpfiles.d/tmp.conf"
+  "install -Dvm644 hosts/fujiwara/etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf /etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf"
   "install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/90-disable-zswap.conf /etc/tmpfiles.d/90-disable-zswap.conf"
   "install -Dvm644 hosts/fujiwara/etc/cmdline.d/zswap.conf /etc/cmdline.d/zswap.conf"
   "rm -f /etc/systemd/system/user.slice.d/60-workstation-reserve.conf"
+  "systemctl daemon-reload"
+  "systemctl restart systemd-tmpfiles-clean.timer"
 )
 if [ -e /proc/sys/vm/swappiness ]; then
   expected_sudo+=("sysctl -q -p /etc/sysctl.d/90-vm-tuning.conf")

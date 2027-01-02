@@ -384,6 +384,9 @@ fujiwara)
 
   sudo install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/tmp.conf \
     /etc/tmpfiles.d/tmp.conf
+  sudo install -Dvm644 \
+    hosts/fujiwara/etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf \
+    /etc/systemd/system/systemd-tmpfiles-clean.timer.d/10-fujiwara.conf
   sudo install -Dvm644 hosts/fujiwara/etc/tmpfiles.d/90-disable-zswap.conf \
     /etc/tmpfiles.d/90-disable-zswap.conf
   if [ -e /sys/module/zswap/parameters/enabled ]; then
@@ -397,8 +400,11 @@ fujiwara)
     /etc/cmdline.d/zswap.conf
 
   # Remove the retired RKE2 cluster reserve drop-in (CPUQuota=2600%,
-  # MemoryMin=16G); the systemctl daemon-reload below applies the removal.
+  # MemoryMin=16G); the systemctl daemon-reload below applies the removal and
+  # picks up the 6h systemd-tmpfiles-clean.timer drop-in immediately.
   sudo rm -f /etc/systemd/system/user.slice.d/60-workstation-reserve.conf
+  sudo systemctl daemon-reload
+  sudo systemctl restart systemd-tmpfiles-clean.timer
   ;;
 esac
 

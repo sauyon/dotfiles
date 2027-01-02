@@ -27,6 +27,10 @@ rec {
   GC_DISABLE_USAGE_METRICS = "1";
 
   GOPATH = "${home}/devel/go";
+  # Keep Go compiler/linker build scratch off RAM-backed /tmp tmpfs while
+  # leaving TMPDIR untouched so Unix domain sockets stay within the 108-byte
+  # sun_path limit. home.activation.ensureGoTmpDir creates this directory.
+  GOTMPDIR = "${xdg.cacheHome}/go-tmp";
 
   # Prepend the home-manager profile bin so it lands in environment.d too. Login
   # shells get it from hm-session-vars.sh, but the systemd user manager (and thus

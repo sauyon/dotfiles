@@ -75,6 +75,14 @@ covers() {
 }
 
 checked=""
+tmp_dirs=()
+cleanup_tmp_dirs() {
+  [ "${#tmp_dirs[@]}" -eq 0 ] || rm -rf -- "${tmp_dirs[@]}"
+}
+trap cleanup_tmp_dirs EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 for h in $hosts; do
   sys=$(jq -r --arg h "$h" '.[$h]' <<<"$systems")
   # The gap font's drv, then the drvs of what it yields to, one per line; and
@@ -168,7 +176,8 @@ for h in $hosts; do
   dirs=$(jq -r '.yieldToOut[]' <<<"$info")
   fc=$(nix build --no-link --print-out-paths "$FLAKE#homeConfigurations.$h.pkgs.fontconfig.out" 2>/dev/null) \
     || { fail "$h: fallback" "could not realise fontconfig"; continue; }
-  T=$(mktemp -d)
+  T=$(mktemp -d) || { fail "$h: fallback" "mktemp -d failed"; continue; }
+  tmp_dirs+=("$T")
   {
     echo '<?xml version="1.0"?>'
     echo '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">'
@@ -197,7 +206,7 @@ for h in $hosts; do
       fi
     done
   done
-  rm -rf "$T"
+  rm -rf -- "$T"
 done
 
 printf '\n%d/%d passed\n' "$((n-fails))" "$n"
